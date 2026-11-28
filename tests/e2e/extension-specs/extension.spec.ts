@@ -2037,7 +2037,7 @@ test('re-recognizes the page after SPA navigation without reload', async () => {
   await page.close();
 });
 
-test('selected episode in the embedded player supersedes the stale host attribute', async () => {
+test('embedded player resumes the new episode on the same source without changing the prior episode position', async () => {
   const page = await context.newPage();
   try {
     const url = `${siteBase}/shadow-anime.html`;
@@ -2053,13 +2053,33 @@ test('selected episode in the embedded player supersedes the stale host attribut
       video.dispatchEvent(new Event('seeked'));
     });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
+    const position = (episode: number) => worker.evaluate(async (episode) => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const record = Object.values(history?.records || {}).find((row: any) => row.episode === episode) as any;
+      return record?.position;
+    }, episode);
+    await expect.poll(() => position(3)).toBeCloseTo(8, 0);
+    const originalPosition = await position(3);
+    const source = await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc);
+    expect(source).toBeTruthy();
     await frame.locator('#shadow-video').evaluate(video => {
       document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
       video.dispatchEvent(new Event('seeked'));
     });
-    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 0, paused: true });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 120, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(5);
+    expect(await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc)).toBe(source);
+    await expect.poll(() => position(5)).toBeCloseTo(120, 1);
+    expect(await position(3)).toBe(originalPosition);
+
+    // A paused seek across the completion threshold must not mark the new
+    // episode watched before actual playback resumes.
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 280, paused: true });
+    await expect.poll(() => position(5)).toBeCloseTo(280, 1);
+    expect((await storedTabState(tabId))?.player?.watched).toBe(false);
+    expect(await position(3)).toBe(originalPosition);
   } finally {
     await page.close();
   }

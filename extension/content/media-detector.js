@@ -330,7 +330,13 @@
       && rect.height >= 16;
   }
 
-  function reportPlayerState(video, reason, seek = null) {
+  function selectedEmbeddedEpisode() {
+    if (window === window.top) return null;
+    const buttons = Array.from(document.querySelectorAll('button.chip--episode[aria-expanded]')).filter(isLocallyVisible);
+    return buttons.length === 1 ? recognitionApi.uniqueSelectedEpisode([buttons[0].textContent.trim()]) : null;
+  }
+
+  function reportPlayerState(video, reason, seek = null, seekEpisode = null) {
     handleUrlChangeIfAny();
     const now = Date.now();
     const runtime = videoRuntime.get(video) || { lastReportAt: 0, watchedEpisode: null };
@@ -340,16 +346,25 @@
     if (!dreamCast && reason === 'timeupdate' && !rawWatched && now - runtime.lastReportAt < 5000) return;
     // The embedded player updates its selected episode button while the
     // outer web component can retain the episode it was initialized with.
-    const episodeButtons = window === window.top ? []
-      : Array.from(document.querySelectorAll('button.chip--episode[aria-expanded]')).filter(isLocallyVisible);
-    const selectedEpisode = episodeButtons.length === 1
-      ? recognitionApi.uniqueSelectedEpisode([episodeButtons[0].textContent.trim()])
-      : null;
+    const selectedEpisode = selectedEmbeddedEpisode();
     const sameSource = runtime.reportedSource === video.currentSrc;
     const retainedSelection = sameSource ? runtime.reportedSelection : null;
     const episode = selectedEpisode ?? retainedSelection ?? readEpisode(true);
-    if (selectedEpisode !== null && sameSource
-      && runtime.reportedEpisode !== episode && video.currentTime > 1) return;
+    // A completed seek can establish the resumed position on a reused source.
+    // A changed label alone must not attach the old position to the new episode.
+    const resumedAfterSeek = reason === 'seeked' && seek && !video.seeking && seekEpisode === selectedEpisode
+      && Math.abs(seek.to - seek.from) > 0.05;
+    const changedOnSameSource = selectedEpisode !== null && sameSource && runtime.reportedEpisode !== episode;
+    if (changedOnSameSource && video.currentTime > 1 && !resumedAfterSeek) return;
+    if (!sameSource) runtime.pendingEpisodePlayback = null;
+    if (changedOnSameSource) runtime.pendingEpisodePlayback = { position: video.currentTime };
+    if (runtime.pendingEpisodePlayback && reason === 'seeked') {
+      runtime.pendingEpisodePlayback.position = video.currentTime;
+    }
+    if (runtime.pendingEpisodePlayback && reason === 'timeupdate' && !video.paused && !video.seeking
+      && video.currentTime > runtime.pendingEpisodePlayback.position + 0.05) {
+      runtime.pendingEpisodePlayback = null;
+    }
     if (dreamCast) {
       const videos = [...document.querySelectorAll('#player video')];
       const current = videos.length === 1 && videos[0].isConnected ? videos[0] : null;
@@ -364,7 +379,7 @@
     }
     const unavailable = dreamCast && (episode === null || video !== dreamCastProof?.video);
     const reportedEpisode = unavailable ? null : episode;
-    const watched = !unavailable && rawWatched;
+    const watched = !unavailable && !runtime.pendingEpisodePlayback && rawWatched;
     // Cheap pre-throttle BEFORE the episode scan: readEpisode() walks the DOM
     // (incl. shadow roots) and must not run on every discarded tick.
     if (reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
@@ -431,15 +446,20 @@
     // background can log the skipped segment (from → to).
     video.addEventListener('seeking', () => {
       const runtime = videoRuntimeOf(video);
-      runtime.seekFrom ??= runtime.lastMediaTime ?? 0;
+      if (runtime.seekFrom == null) {
+        runtime.seekFrom = runtime.lastMediaTime ?? 0;
+        runtime.seekEpisode = selectedEmbeddedEpisode();
+      }
       reportPlayerState(video, 'seeking');
     }, { passive: true });
     video.addEventListener('seeked', () => {
       const runtime = videoRuntimeOf(video);
       const from = Number.isFinite(runtime.seekFrom) ? runtime.seekFrom : null;
+      const seekEpisode = runtime.seekEpisode ?? null;
       runtime.seekFrom = null;
+      runtime.seekEpisode = null;
       runtime.lastMediaTime = video.currentTime;
-      reportPlayerState(video, 'seeked', from === null ? null : { from, to: video.currentTime });
+      reportPlayerState(video, 'seeked', from === null ? null : { from, to: video.currentTime }, seekEpisode);
     }, { passive: true });
     video.addEventListener('timeupdate', () => {
       if (!video.seeking) videoRuntimeOf(video).lastMediaTime = video.currentTime;
