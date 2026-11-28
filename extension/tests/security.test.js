@@ -349,7 +349,7 @@ test('public API contract and client action allowlist stay aligned', () => {
   assert.deepEqual([...new Set(clientActions)].sort(), Object.keys(contract.actions).sort());
   assert.deepEqual(Object.keys(contract.actions).sort(), [
     'diagnostic', 'history-command', 'history-initialize', 'history-read', 'history-select', 'history-settle',
-    'progress-all', 'progress-write', 'search', 'session-info',
+    'progress-all', 'progress-import', 'progress-write', 'search', 'session-info',
     'status-get', 'status-write', 'taste-match',
   ]);
 });

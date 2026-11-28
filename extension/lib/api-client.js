@@ -262,6 +262,16 @@
           };
           break;
         }
+        case 'progress-import': {
+          const expectedUserId = positiveInt(input.expectedUserId);
+          if (expectedUserId === null || !['preview', 'apply'].includes(input.operation)
+            || !Array.isArray(input.positions) || input.positions.length > 50) throw new Error('payload_invalid');
+          path = '/api/extension/progress-import.php';
+          init = { ...init, method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ expected_user_id: expectedUserId,
+              operation: input.operation, positions: input.positions }) };
+          break;
+        }
         case 'progress-all': {
           const expectedUserId = positiveInt(input.expectedUserId);
           if (expectedUserId === null) throw new Error('payload_invalid');

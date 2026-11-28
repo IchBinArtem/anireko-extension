@@ -3925,6 +3925,73 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite()) {
   };
 }
 
+const progressImportPreviews = new Map();
+
+function collectProgressImport(history, now) {
+  const latest = new Map();
+  for (const record of Object.values(history.records || {})) {
+    const { animeId, episode, lastWatchedAt, title, voice } = record;
+    const position = Math.round(record.position);
+    const duration = Math.round(record.duration);
+    if (!Number.isSafeInteger(animeId) || animeId < 1 || animeId > 2147483647
+      || (episode != null && (!Number.isInteger(episode) || episode < 1 || episode > 5000))
+      || !Number.isInteger(position) || !Number.isInteger(duration) || position < 1 || position > duration
+      || duration < 300 || duration > 259200 || !Number.isSafeInteger(lastWatchedAt)
+      || lastWatchedAt < 1577836800000 || lastWatchedAt > now || !(record.watchedSeconds >= 60)
+      || (latest.get(animeId)?.position.observed_at_ms ?? 0) >= lastWatchedAt) continue;
+    latest.set(animeId, { title: String(title || '').slice(0, 200),
+      position: { anime_id: animeId, episode: episode ?? null, position_sec: position,
+        duration_sec: duration, voice: String(voice || '').slice(0, 100), observed_at_ms: lastWatchedAt } });
+  }
+  return [...latest.values()].sort((left, right) =>
+    right.position.observed_at_ms - left.position.observed_at_ms);
+}
+
+async function importLocalProgress(message, binding) {
+  const rejected = { ok: false, status: 409 };
+  const account = await activeSyncAccount(binding);
+  if (!account || account.userId !== message.expectedUserId || !localWriteCurrent(binding)) return rejected;
+  const operation = message.type === 'popup-import-progress-preview' ? 'preview' : 'apply';
+  let selected;
+  const now = Date.now();
+  if (operation === 'preview') {
+    for (const [key, preview] of progressImportPreviews) {
+      if (preview.expiresAt <= now || preview.revision !== binding.revision) progressImportPreviews.delete(key);
+    }
+    if (progressImportPreviews.size >= 8) return rejected;
+    selected = collectProgressImport(await loadHistory(binding), now);
+  } else {
+    const preview = progressImportPreviews.get(message.previewId);
+    if (!preview || preview.userId !== account.userId || preview.revision !== binding.revision
+      || preview.expiresAt < now) return rejected;
+    progressImportPreviews.delete(message.previewId);
+    selected = preview.ready;
+  }
+  const results = [];
+  for (let index = 0; index < selected.length; index += 50) {
+    if (!localWriteCurrent(binding)) return rejected;
+    const batch = selected.slice(index, index + 50);
+    const response = await apiClient.request('progress-import', {
+      expectedUserId: account.userId, operation,
+      positions: batch.map(({ position }) => operation === 'preview'
+        ? { anime_id: position.anime_id, observed_at_ms: position.observed_at_ms } : position),
+    });
+    const rows = response.payload?.positions;
+    if (!localWriteCurrent(binding) || !response.ok || response.payload.user_id !== account.userId
+      || !Array.isArray(rows) || rows.length !== batch.length
+      || !rows.every((row, index) => row.anime_id === batch[index].position.anime_id)) return rejected;
+    results.push(...rows.map((row, index) => ({
+      ...batch[index], result: row.result, serverRevision: row.server_revision ?? null,
+    })));
+  }
+  if (operation === 'apply') return { ok: true, status: 200, payload: { results } };
+  const previewId = crypto.randomUUID();
+  progressImportPreviews.set(previewId, { revision: binding.revision, userId: account.userId,
+    expiresAt: Date.now() + 300_000, ready: results.filter(row => row.result === 'ready').map(row => ({ ...row,
+      position: { ...row.position, server_revision: row.serverRevision } })) });
+  return { ok: true, status: 200, payload: { results, previewId } };
+}
+
 async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
   if (message?.expectedRevision !== undefined && message.expectedRevision !== localWriteRevision) {
     return { ok: false, status: 409, payload: { error: 'write_binding_changed' } };
@@ -3953,6 +4020,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return bindPopupAnime(message, writeBinding);
     case 'popup-unbind-anime':
       return unbindPopupAnime(message, writeBinding);
+    case 'popup-import-progress-preview':
+    case 'popup-import-progress-apply':
+      return importLocalProgress(message, writeBinding);
     case 'popup-sync-current':
       return syncPopupCurrent(message, writeBinding);
     case 'popup-watch-history': {

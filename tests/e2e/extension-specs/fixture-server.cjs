@@ -788,6 +788,29 @@ const server = http.createServer((request, response) => {
     response.end(JSON.stringify(diagnosticPosts));
     return;
   }
+  if (request.url === '/api/extension/progress-import.php' && request.method === 'POST') {
+    let body = '';
+    request.on('data', chunk => { body += chunk; });
+    request.on('end', () => {
+      const { expected_user_id, operation, positions } = JSON.parse(body);
+      if (expected_user_id !== sessionUser?.id) {
+        response.writeHead(409).end();
+        return;
+      }
+      const results = positions.map(row => {
+        const newer = progressPosts.some(post => post.anime_id === row.anime_id
+          && Date.parse(progressSavedAt.get(post)) >= row.observed_at_ms);
+        if (newer) return { anime_id: row.anime_id, result: 'server_newer' };
+        if (operation === 'preview') return { anime_id: row.anime_id, result: 'ready' };
+        progressPosts.push(row);
+        progressSavedAt.set(row, new Date(row.observed_at_ms).toISOString());
+        return { anime_id: row.anime_id, result: 'imported' };
+      });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ user_id: expected_user_id, positions: results }));
+    });
+    return;
+  }
   if (request.url.startsWith('/api/extension/progress.php')) {
     if (request.method === 'GET') {
       progressReadCount++;

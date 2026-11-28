@@ -150,3 +150,13 @@ loopback environment, not installed or real browser-to-backend acceptance.
 When automatic catalog matching is not unique, the selected catalog ID and metadata are stored locally against the normalized recognized title. The binding contains no source URL or hostname and is revalidated through catalog search before it can authorize sync.
 An explicit season with an empty initial result may use one base-title search, followed by one catalog-alias search. Automatic selection requires a unique exact alias for the requested season that is also present among the base-title candidates; the first season is never selected merely because its base title matches.
 Recognition arrivals are fenced before asynchronous consent reads by the native top-document ID, detector token and exact page URL. A fresh page-observed receipt permits navigation even when its consent read finishes later; an old native document cannot revoke the new mapping. Popup/session recovery and publication cannot admit a tuple already superseded by a live recognition receipt. Same-native-document SPA changes remain supported. These receipts are volatile/local and are cleared with their tab; no new endpoint, timer or upload is introduced.
+
+### Explicit local progress import
+
+With an active account binding, the popup batches the latest eligible local position
+per recognized anime for an explicit preview. The named account and the server's
+eligibility decision are shown before Apply. Apply sends only the ready rows in that
+same in-memory preview for the same account and foreground preference revision.
+The site owns its atomic freshness check and skips titles already using cycle
+history. Import itself never changes watchlist status and excludes these rows from
+automatic completion. This endpoint requires the server release with migration 163.

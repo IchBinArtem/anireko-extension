@@ -246,5 +246,18 @@
   "activityHint": { "message": "Select a square for its date and recorded watch time." },
   "activityLegend": { "message": "Green: <15 / 15–29 / 30–59 / 60+ min. Striped: no record, not necessarily zero." },
   "activityUnknown": { "message": "No record" },
-  "activityEpisodesDetail": { "message": "Episodes with recorded activity, not necessarily completed episodes" }
+  "activityEpisodesDetail": { "message": "Episodes with recorded activity, not necessarily completed episodes" },
+  "importAccount": {"message":"Account $ACCOUNT$. Ready to import: $COUNT$. Watchlist statuses stay as they are.","placeholders":{"account":{"content":"$1"},"count":{"content":"$2"}}},
+  "importApply": {"message":"Import positions"},
+  "importFailed": {"message":"Import stopped. Run the preview again to check the result."},
+  "importFinished": {"message":"Positions imported: $COUNT$","placeholders":{"count":{"content":"$1"}}},
+  "importLoading": {"message":"Checking positions…"},
+  "importPreview": {"message":"Preview playback import"},
+  "importResult_busy": {"message":"Server busy"},
+  "importResult_cycle_history": {"message":"Server has watch cycle history"},
+  "importResult_imported": {"message":"Imported"},
+  "importResult_mapped_title": {"message":"Title ID has changed"},
+  "importResult_missing_title": {"message":"Title no longer exists"},
+  "importResult_ready": {"message":"Ready to import"},
+  "importResult_server_newer": {"message":"Server has the same or a newer position"}
 }

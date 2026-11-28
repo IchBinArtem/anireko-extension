@@ -5123,3 +5123,41 @@ test('manual sync for a stale tab catches the tabs.get rejection and performs no
   assert.equal(response.status, 404);
   assert.equal(response.payload.error, 'tab_not_found');
 });
+test('local progress import previews for the bound account and applies only the approved rows once', async () => {
+  const calls = [];
+  const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async (url, options) => {
+    assert.equal(new URL(url).pathname, '/api/extension/progress-import.php');
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    return { ok: true, status: 200, json: async () => ({
+      user_id: 18,
+      positions: body.positions.map(row => ({ anime_id: row.anime_id,
+        result: body.operation === 'apply' ? 'imported' : row.anime_id === 42 ? 'ready' : 'server_newer' })),
+    }) };
+  } });
+  const { send } = prepareController(context, chrome);
+  let account = 18;
+  context.activeSyncAccount = async () => ({ userId: account });
+  const now = Date.now();
+  const watched = { title: 'Example', watchedSeconds: 62, duration: 900, voice: 'Voice' };
+  await storage.local.set({ 'watch-history': { records: {
+    first: { ...watched, animeId: 42, episode: 1, position: 120, lastWatchedAt: now - 3000 },
+    latest: { ...watched, animeId: 42, episode: 2, position: 180, lastWatchedAt: now - 1000 },
+    remoteNewer: { ...watched, animeId: 51, episode: null, position: 75, lastWatchedAt: now - 2000 },
+    unrecognised: { ...watched, episode: 1, position: 90, lastWatchedAt: now - 1000 },
+  } } });
+  const preview = await send({ type: 'popup-import-progress-preview', expectedUserId: 18 });
+  assert.equal(preview.ok, true);
+  assert.deepEqual(calls.map(call => call.operation), ['preview']);
+  assert.deepEqual(calls[0].positions, [{ anime_id: 42, observed_at_ms: now - 1000 }, { anime_id: 51, observed_at_ms: now - 2000 }]);
+  assert.equal(Object.hasOwn(calls[0].positions[0], 'title'), false);
+  const apply = { type: 'popup-import-progress-apply', expectedUserId: 18, previewId: preview.payload.previewId };
+  account = 19;
+  assert.equal((await send(apply)).status, 409);
+  assert.equal(calls.length, 1);
+  account = 18;
+  assert.equal((await send(apply)).ok, true);
+  assert.deepEqual(calls[1].positions.map(row => [row.anime_id, row.position_sec]), [[42, 180]]);
+  assert.equal((await send(apply)).status, 409);
+  assert.equal(calls.length, 2);
+});

@@ -246,5 +246,18 @@
   "activityHint": { "message": "Выберите квадратик: дата и записанное время просмотра." },
   "activityLegend": { "message": "Зелёный: <15 / 15–29 / 30–59 / 60+ мин. Штриховка: нет записи, не обязательно ноль." },
   "activityUnknown": { "message": "Нет записи" },
-  "activityEpisodesDetail": { "message": "Серии с записанной активностью, не обязательно досмотренные" }
+  "activityEpisodesDetail": { "message": "Серии с записанной активностью, не обязательно досмотренные" },
+  "importAccount": {"message":"Аккаунт $ACCOUNT$. К импорту: $COUNT$. Статусы останутся как есть.","placeholders":{"account":{"content":"$1"},"count":{"content":"$2"}}},
+  "importApply": {"message":"Импортировать позиции"},
+  "importFailed": {"message":"Импорт прерван. Откройте предпросмотр заново, чтобы проверить результат."},
+  "importFinished": {"message":"Импортировано позиций: $COUNT$","placeholders":{"count":{"content":"$1"}}},
+  "importLoading": {"message":"Проверяем позиции…"},
+  "importPreview": {"message":"Предпросмотр импорта просмотров"},
+  "importResult_busy": {"message":"Сервер занят"},
+  "importResult_cycle_history": {"message":"На сервере есть история циклов"},
+  "importResult_imported": {"message":"Импортировано"},
+  "importResult_mapped_title": {"message":"ID тайтла изменился"},
+  "importResult_missing_title": {"message":"Тайтл отсутствует"},
+  "importResult_ready": {"message":"К импорту"},
+  "importResult_server_newer": {"message":"На сервере такая же или более свежая позиция"}
 }

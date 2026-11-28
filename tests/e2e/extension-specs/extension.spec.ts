@@ -2932,3 +2932,50 @@ test('deletes local history, caches, account binding, settings and tab state', a
   await popup.close();
   await page.close();
 });
+
+test('previews local progress and preserves a newer server position at apply time', async () => {
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+      'watch-history': { days: {}, records: {
+        saved: { animeId: 4242, title: 'Local episode', episode: 2, position: 180,
+          duration: 310, lastWatchedAt: Date.now() - 60000, watchedSeconds: 100 },
+        other: { animeId: 4343, title: 'Local movie', episode: null, position: 125,
+          duration: 820, lastWatchedAt: Date.now() - 120000, watchedSeconds: 100 },
+      } },
+    });
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+  });
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  const popup = await openPopup(tabId);
+  const preview = popup.locator('#progress-import-preview');
+  const apply = popup.locator('#progress-import-apply');
+  await expect(apply).toBeHidden();
+  await preview.click();
+  await expect(popup.locator('#progress-import-feedback')).toContainText('TestUser');
+  await expect(popup.locator('#progress-import-list')).toContainText('Local episode · #2 · 3:00');
+  await expect(popup.locator('#progress-import-list')).toContainText('Local movie · 2:05');
+  await worker.evaluate(async () => {
+    const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/api/extension/progress.php', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anime_id: 4242, episode: 3, position_sec: 200,
+        duration_sec: 310, expected_user_id: 18 }),
+    });
+    if (!response.ok) throw Error('Unable to create newer progress');
+  });
+  await apply.click();
+  await expect(popup.locator('#progress-import-feedback')).toHaveText('Импортировано позиций: 1');
+  await expect(popup.locator('#progress-import-list')).toContainText('На сервере такая же или более свежая позиция');
+  const progress = await worker.evaluate(async () => {
+    const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase
+      + '/api/extension/progress.php?all=1&expected_user_id=18');
+    return (await response.json()).progress_all;
+  });
+  expect(progress[4242]).toMatchObject({ episode: 3, position_sec: 200 });
+  expect(progress[4343]).toMatchObject({ episode: null, position_sec: 125 });
+  await popup.close();
+  await page.close();
+});
