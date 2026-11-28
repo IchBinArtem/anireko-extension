@@ -2052,6 +2052,8 @@ function updateDeferredWatchEnd(binding, id, value, expectedCommand, beforeRemov
           value = { ...value, predecessorConfirmed: true };
         }
       }
+      if (value.ordinaryProgress && stored[id] && (!stored[id].ordinaryProgress
+        || stored[id].observationAt > value.observationAt)) return false;
       stored[id] = value;
     } else {
       if (stored[id]?.request?.command_id !== expectedCommand) return false;
@@ -2130,10 +2132,29 @@ async function preserveDeferredWatchEnd(event, binding, target, predecessor) {
     document: { document_id: event.topDocumentId, navigation_token: event.navigationToken } });
 }
 
+async function deferProgressBehindPending(binding, journal, request, document, observationAt, current) {
+  const pending = await journal.pending();
+  const prior = pending?.request;
+  if (!current() || prior?.command !== 'progress' || pending.binding.document_id !== document.document_id
+    || pending.binding.navigation_token !== document.navigation_token
+    || ['expected_user_id', 'expected_effective_anime_id', 'history_id', 'anime_id',
+      'cycle_id', 'expected_foreground_generation', 'expected_version'].some(key => prior[key] !== request[key])) {
+    return false;
+  }
+  const id = `${request.expected_user_id}:${request.cycle_id}`;
+  await updateDeferredWatchEnd(binding, id, {
+    request, document, observationAt, ordinaryProgress: true, predecessorCommandId: prior.command_id,
+    predecessorConfirmed: pending.acknowledged,
+    predecessorPosition: prior.position_sec, predecessorEpisode: prior.episode,
+    predecessorDuration: prior.duration_sec, predecessorVoice: prior.voice,
+  });
+  return true;
+}
+
 async function recoverDeferredWatchEnd(binding, journal, account, id, entry, snapshot) {
   const catalog = snapshot.requested_catalog_completion;
   const request = { ...entry.request };
-  if (catalog) {
+  if (catalog && !entry.ordinaryProgress) {
     const totals = [catalog.episodes_total, catalog.release_episodes_total].filter(value => value !== null);
     const eligible = catalog.release_status === 'FINISHED'
       && totals.every(value => Number.isSafeInteger(value) && value > 0 && value <= 5000)
@@ -2159,9 +2180,10 @@ async function recoverDeferredWatchEnd(binding, journal, account, id, entry, sna
   if (origin.state.version > request.expected_version && (
     origin.state.version !== request.expected_version + 1
     || entry.predecessorConfirmed !== true || !Number.isSafeInteger(entry.predecessorPosition) || current.position_sec !== entry.predecessorPosition
-    || current.episode !== request.episode
-    || current.duration_sec !== request.duration_sec || current.voice !== request.voice
-    || current.position_sec > request.position_sec)) {
+    || current.episode !== (entry.ordinaryProgress ? entry.predecessorEpisode : request.episode)
+    || current.duration_sec !== (entry.ordinaryProgress ? entry.predecessorDuration : request.duration_sec)
+    || current.voice !== (entry.ordinaryProgress ? entry.predecessorVoice : request.voice)
+    || (!entry.ordinaryProgress && current.position_sec > request.position_sec))) {
     await updateDeferredWatchEnd(binding, id, null, request.command_id);
     return;
   }
@@ -2350,7 +2372,7 @@ function cycleProgressCapability(event, binding) {
 }
 
 function captureCycleProgress(event, binding, previousTarget = null) {
-  if (watchMutation || !event.playerIsLive || !event.player.playbackStarted || !Number.isFinite(event.player.currentTime)
+  if (!event.playerIsLive || !event.player.playbackStarted || !Number.isFinite(event.player.currentTime)
     || !Number.isFinite(event.player.duration) || event.player.duration < 300) return null;
   const capability = cycleProgressCapability(event, binding);
   if (!capability || (previousTarget && ['expected_user_id', 'expected_effective_anime_id', 'anime_id',
@@ -2512,10 +2534,6 @@ async function refreshCompletionMetadataForPlayback(state, writeBinding = captur
 // Resume-прогресс на сайт (KAN-2725): серия/позиция/озвучка → «Мой список».
 // То же согласие, что и auto-mark (один sync-тогл). Наружу уходит только
 // anime_id + episode + position + voice — без URL/домена источника.
-// Отправка: pause/ended/смена серии/80%-переход/закрытие таба — urgent;
-// периодика при непрерывном плейбэке — раз в 5 минут (это только страховка от
-// крэша браузера: штатные точки покрыты urgent-триггерами, чаще слать незачем).
-const PROGRESS_MIN_INTERVAL_MS = 300_000;
 // Кэш «где остановился» для попапа: карта anime_id → progress, заполняется
 // (а) bulk-GET `?all=1` из попапа (1 запрос / 30 мин на юзера, все аниме сразу)
 // и (б) нашими же POST-ами — после них серверный GET не нужен вовсе.
@@ -2738,8 +2756,7 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   const now = Date.now();
   const sync = state.progressSync || {};
   const key = `${match.animeId}:${player.episode ?? 'full'}`;
-  const progressThrottled = (!urgent && sync.key === key && now - (sync.at || 0) < PROGRESS_MIN_INTERVAL_MS)
-    || (sync.key === key && sync.position === Math.round(player.currentTime) && now - (sync.at || 0) < 10_000);
+  const skipProgressUpload = !urgent || (sync.key === key && sync.position === Math.round(player.currentTime));
   const position = Math.round(player.currentTime);
   if (cycleCapture?.intent.request.command === 'progress' && position > 0
     && position <= Math.round(player.duration) && progressEventCurrent(event, writeBinding)
@@ -2753,9 +2770,13 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
         documentId: event.topDocumentId, navigationToken: event.navigationToken } }).catch(() => {});
       if (!progressEventCurrent(event, writeBinding)) return;
     }
+    if (urgent && await deferProgressBehindPending(writeBinding, cycleCapture.journal, request, {
+      document_id: event.topDocumentId, navigation_token: event.navigationToken,
+    }, player.observedAt, () => progressEventCurrent(event, writeBinding))) return;
+    if (!progressEventCurrent(event, writeBinding)) return;
   }
   // Дребезг pause/seeked с той же позицией — не дублировать.
-  if (progressThrottled && cycleCapture?.intent.request.command === 'progress'
+  if (skipProgressUpload && cycleCapture?.intent.request.command === 'progress'
     && !(player.ended && player.reason === 'ended')) return;
   const trust = await trustedWriteContext(event);
   if (!progressEventCurrent(event, writeBinding)) return;
@@ -2789,7 +2810,7 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
     return;
   }
   if (cycleCapture) {
-    if (progressThrottled && cycleCapture.intent.request.command === 'progress') return;
+    if (skipProgressUpload && cycleCapture.intent.request.command === 'progress') return;
     try {
       if (await deliverCapturedCycle(cycleCapture, event, writeBinding, syncAccount.userId)
         && progressEventCurrent(event, writeBinding)) state.progressSync = { key, at: now, position };
@@ -2818,6 +2839,18 @@ function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), li
     && event.player.watched && AniRekoAutoMark.needsMetadataRefresh(event.match, event.player.episode);
   let cycleCapture = refreshOnEnd ? null : captureCycleProgress(event, writeBinding);
   const previous = progressSyncQueues.get(state);
+  const queuedCapture = cycleCapture;
+  const preserveWhileSending = urgent && watchMutation
+    && queuedCapture?.intent.request.command === 'progress' && (async () => {
+      const request = queuedCapture.intent.request;
+      const current = () => progressEventCurrent(event, writeBinding)
+        && queuedCapture.generation === watchControllerGeneration;
+      if (request.position_sec <= 0 || !current() || !(await trustedWriteContext(event)).ok
+        || !await verifyWatchDocument(event, writeBinding)) return false;
+      return deferProgressBehindPending(writeBinding, queuedCapture.journal, request, {
+        document_id: event.topDocumentId, navigation_token: event.navigationToken,
+      }, event.player.observedAt, current);
+    })().catch(() => false);
   let endedTarget = null;
   if (event.player?.ended === true && event.player.reason === 'ended') {
     const known = cycleProgressCapability(event, writeBinding)
@@ -2836,6 +2869,7 @@ function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), li
   queued = (previous || Promise.resolve())
     .catch(() => {})
     .then(async () => {
+      if (preserveWhileSending) await preserveWhileSending;
       requireLocalWrite(writeBinding);
       if (endedTarget) {
         const savedEnd = await preserved;
@@ -3571,6 +3605,11 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     );
     const sameMedia = previous?.mediaGeneration === message.mediaGeneration
       && (!dreamCast || previous?.episode === episodeResolution.episode);
+    if (previous && current.player === previous && (message.reason === 'player-close'
+      || !sameMedia || frameNavigated || previous.episode !== episodeResolution.episode)) {
+      await flushTabProgress(current.tabId, writeBinding, false).catch(() => {});
+      if (!stateMatchesLatestReceipt(tabId, current)) return;
+    }
     current.players[playerKey] = {
       ...previous,
       ...message,
@@ -3642,10 +3681,10 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     await queueHistoryUpdate(current, current.player, previousPlayer, writeBinding);
     if (!stateMatchesLatestReceipt(tabId, current)) return;
     // Fire-and-forget: не блокируем очередь сообщений таба.
-    const urgentSync = message.reason === 'pause' || message.reason === 'ended'
+    const urgentSync = ['pause', 'ended', 'pagehide'].includes(message.reason)
       || Boolean(message.watched && !previousPlayer?.watched)
-      || (previousPlayer?.episode != null && message.episode != null
-        && message.episode !== previousPlayer.episode);
+      || (previousPlayer?.episode != null && current.player.episode != null
+        && previousPlayer.episode !== current.player.episode);
     const previousForSync = !isDreamCastReleaseUrl(current.pageUrl) || current.player.frameId > 0
       || (previousPlayer?.episode === current.player.episode
         && previousPlayer?.mediaGeneration === current.player.mediaGeneration
@@ -4192,13 +4231,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .catch(() => {});
 });
 
-async function finalizeRemovedTab(tabId, writeBinding = captureLocalWrite()) {
+async function flushTabProgress(tabId, writeBinding, removed) {
   const id = String(tabId);
   const storageKey = `tab:${tabId}`;
   const closeKey = `tab-close-progress:${tabId}`;
   let restored = null;
   try {
-    await tabQueues[id]?.catch(() => {});
+    if (removed) await tabQueues[id]?.catch(() => {});
     let state = stateByTab[id];
     if (!state) {
       const stored = await chrome.storage.session.get([storageKey, closeKey]);
@@ -4226,7 +4265,17 @@ async function finalizeRemovedTab(tabId, writeBinding = captureLocalWrite()) {
     const stillCurrent = () => live ? progressEventCurrent(event, live.binding)
       : watchDocumentCurrent(event, writeBinding) && stateMatchesLatestReceipt(tabId, state)
         && closeProgressIdentity(captureProgressEvent(state)) === restoredIdentity;
-    if (!request || (live && request.position_sec === state.progressSync?.position) || !stillCurrent()) return;
+    if (!request || !stillCurrent()) return;
+    const key = `${event.match.animeId}:${request.episode ?? 'full'}`;
+    if (state.progressSync?.key === key && request.position_sec === state.progressSync.position) return;
+    const pendingJournal = createWatchJournal(writeBinding);
+    try {
+      if (await deferProgressBehindPending(writeBinding, pendingJournal, request, {
+        document_id: event.topDocumentId, navigation_token: event.navigationToken,
+      }, event.player.observedAt, stillCurrent)) return;
+    } finally {
+      watchCycleJournals.delete(pendingJournal);
+    }
     const account = await activeSyncAccount(writeBinding);
     if (account?.userId !== request.expected_user_id || watchMutation || !stillCurrent()) return;
     if (!live || live.generation !== watchControllerGeneration) {
@@ -4249,28 +4298,40 @@ async function finalizeRemovedTab(tabId, writeBinding = captureLocalWrite()) {
         revision: live?.generation ?? watchControllerGeneration,
       });
       await journal.admit(intent);
-      if ((await journal.deliver(account.userId)).acknowledged
-        && (await journal.refresh(account.userId)).refreshed) invalidateWatchController();
+      if (!(await journal.deliver(account.userId)).acknowledged) return;
+      await confirmDeferredEndPredecessor(writeBinding, request);
+      if ((await journal.refresh(account.userId)).refreshed) {
+        state.progressSync = { key, position: request.position_sec };
+        invalidateWatchController();
+      }
     } finally {
       watchCycleJournals.delete(journal);
       releaseWatchMutation(reservation);
     }
   } finally {
-    delete stateByTab[id];
-    delete tabQueues[id];
-    latestRecognitionByTab.delete(id);
-    latestTopDocumentByTab.delete(id);
-    latestDreamCastReceiptByTab.delete(id);
-    delete tabStateFlushAt[id];
-    invalidateActionPresentation(tabId);
-    if (localWriteCurrent(writeBinding)) {
-      await removeSession(writeBinding, [storageKey, closeKey]);
-      const stored = await chrome.storage.session.get(null);
-      const ownedStops = Object.keys(stored).filter(key => /^watch-manual-stop:\d+:\d+:\d+$/u.test(key)
-        && key.endsWith(`:${tabId}`));
-      if (ownedStops.length) await removeSession(writeBinding, ownedStops);
-    }
+    if (removed) await clearRemovedTab(tabId, writeBinding, id, storageKey, closeKey);
   }
+}
+
+async function clearRemovedTab(tabId, writeBinding, id, storageKey, closeKey) {
+  delete stateByTab[id];
+  delete tabQueues[id];
+  latestRecognitionByTab.delete(id);
+  latestTopDocumentByTab.delete(id);
+  latestDreamCastReceiptByTab.delete(id);
+  delete tabStateFlushAt[id];
+  invalidateActionPresentation(tabId);
+  if (localWriteCurrent(writeBinding)) {
+    await removeSession(writeBinding, [storageKey, closeKey]);
+    const stored = await chrome.storage.session.get(null);
+    const ownedStops = Object.keys(stored).filter(key => /^watch-manual-stop:\d+:\d+:\d+$/u.test(key)
+      && key.endsWith(`:${tabId}`));
+    if (ownedStops.length) await removeSession(writeBinding, ownedStops);
+  }
+}
+
+function finalizeRemovedTab(tabId, writeBinding = captureLocalWrite()) {
+  return flushTabProgress(tabId, writeBinding, true);
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {

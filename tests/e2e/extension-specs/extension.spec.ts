@@ -2690,16 +2690,18 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
   await waitForDetectorReady(tabId);
 
+  const readProgress = () => worker.evaluate(async () =>
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
     currentTime: 100,
     paused: false,
   });
   await waitForPlayerProgress(tabId, 100 / 310);
+  expect(await readProgress()).toHaveLength(0);
   await page.frameLocator('#main-player').locator('#main-video')
     .evaluate((video) => (video as HTMLVideoElement).pause());
 
-  const readProgress = () => worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
+
   await expect.poll(async () => {
     const progress = await readProgress();
     return progress[progress.length - 1]?.position_sec ?? null;
@@ -2725,15 +2727,17 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   const syncButton = popup.locator('#resume-sync');
   await expect(syncButton).toBeEnabled();
   const postsBeforeManualSync = (await readProgress()).length;
-  await worker.evaluate((id) => {
-    const state = (globalThis as any).AniRekoTestHooks.stateForTab(id);
-    state.progressSync.at = Date.now() - 20_000;
-  }, tabId);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
+    currentTime: 120,
+    paused: true,
+  });
+  await waitForPlayerProgress(tabId, 120 / 310);
+  expect(await readProgress()).toHaveLength(postsBeforeManualSync);
   await syncButton.click();
   await expect(syncButton).toHaveText('✓ обновлено');
   await expect(syncButton).toBeDisabled();
   await expect.poll(async () => (await readProgress()).length).toBeGreaterThan(postsBeforeManualSync);
-  expect((await readProgress()).at(-1)?.position_sec).toBeGreaterThanOrEqual(100);
+  expect((await readProgress()).at(-1)?.position_sec).toBe(120);
   // Кулдаун переживает переоткрытие попапа (timestamp в storage).
   const popup2 = await openPopup(tabId);
   await expect(popup2.locator('#resume-sync')).toBeDisabled();

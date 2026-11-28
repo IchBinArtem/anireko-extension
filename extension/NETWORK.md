@@ -81,8 +81,7 @@ Legacy context is unknown and is never backfilled from current media. Ambiguous 
 evidence fails closed. Neither local barrier data nor lineage hashes are uploaded.
 For multi-episode finished TV, the same final episode ending is not a whole-anime
 restart: a strictly earlier episode is required. Existing unique paused cycles
-resume without the new-Start opening gate. The five-minute progress-write throttle
-does not suppress lifecycle admission or terminal evidence. At full barrier capacity,
+resume without the new-Start opening gate. At full barrier capacity,
 an unrecorded title cannot automatically initialize/start, including after restart;
 no entry is evicted and existing cycle controls remain available.
 An explicit Cancel suppresses a new automatic cycle in the same live document
@@ -93,10 +92,18 @@ a tab removes only its own stops. A retry lacking the original live document con
 requires a new play for that account/title. This guard is local, never uploaded.
 Original retry/settlement revokes pre-command cycle capabilities; its receipt is
 not publication of current-document state, which requires an explicit fresh read.
+Ordinary playback checkpoints update local watch history without posting a playhead
+on a timer. Pause, native media end, page exit, player replacement and tab close can
+flush a verified position. Consecutive boundaries at the same saved position share
+one upload. Automatic start, resume and completion retain their own evidence checks.
 Pending commands retry their exact original UUID/body/CAS on eligible playback or popup
 events after a persisted delay, with exponential backoff from five minutes to six hours
 and the server's longer Retry-After. A fresh authorized matching account is required; unknown outcomes remain
-in the journal. Previously acknowledged results use a fresh read, not another command.
+in the journal. While a progress command is pending, the latest verified position in its
+document and cycle replaces the deferred position on disk. Recovery confirms the
+predecessor and checks the current cycle version before sending the deferred position.
+A completion waiting for recovery keeps priority. Previously acknowledged results
+use a fresh read, not another command.
 Day detail snapshots remain in local
 watch-history storage only: up to 32 observed identity/episode/voice tuples per day,
 with bounded title/voice, same accepted watched delta and latest observed endpoint.

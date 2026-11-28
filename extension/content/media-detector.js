@@ -4,6 +4,7 @@
   const progressApi = globalThis.AniRekoProgress;
   const recognitionApi = globalThis.AniRekoRecognition;
   const boundVideos = new WeakSet();
+  const connectedVideos = new Set();
   const videoIds = new WeakMap();
   const videoRuntime = new WeakMap();
   const observedShadowRoots = new WeakSet();
@@ -438,7 +439,12 @@
     return runtime;
   }
 
+  window.addEventListener('pagehide', () => {
+    for (const video of connectedVideos) reportPlayerState(video, 'pagehide');
+  }, { passive: true });
+
   function bindVideo(video) {
+    connectedVideos.add(video);
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
     ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange'].forEach((eventName) => {
@@ -764,6 +770,11 @@
     if (mediaObserver) return;
     mediaObserver = new MutationObserver((records) => {
       handleUrlChangeIfAny();
+      for (const video of connectedVideos) {
+        if (video.isConnected) continue;
+        reportPlayerState(video, 'player-close');
+        connectedVideos.delete(video);
+      }
       let mediaAdded = false;
       let episodeUiAdded = false;
       let visibilityChanged = false;

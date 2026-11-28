@@ -393,7 +393,7 @@ test('manual sync cold-loads the active cycle and prefers live position over sav
   assert.equal(posts[0].position_sec, 120);
 });
 
-test('ordinary watched ticks in an active cycle do not check the session or send progress while throttled', async () => {
+test('ordinary watched ticks in an active cycle stay local even after the previous sync is more than five minutes old', async () => {
   let reads = 0;
   const { context, chrome } = loadServiceWorker({
     fetchImpl: async () => { throw Error('unexpected_network'); },
@@ -405,7 +405,7 @@ test('ordinary watched ticks in an active cycle do not check the session or send
   });
   const { state } = prepareController(context, chrome);
   state.player = naturalPlayer(1000, Date.now(), { episode: 2, watched: true });
-  state.progressSync = { key: '101:2', at: Date.now(), position: 990 };
+  state.progressSync = { key: '101:2', at: Date.now() - 600_000, position: 990 };
   const binding = context.captureLocalWrite();
   await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
   let accountChecks = 0;
@@ -966,6 +966,101 @@ test('initial history POST Retry-After survives worker restart until the exact d
   assert.deepEqual(calls.map(call => call.method), ['GET', 'POST', 'POST', 'GET']);
   assert.equal(calls[2].body, calls[1].body);
   assert.equal((await restarted.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'], undefined);
+});
+
+test('restart honors Retry-After and then sends only the latest deferred position', async () => {
+  const calls = [];
+  const now = Date.now();
+  const deadline = now + 3_600_000;
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  let notifyFirstPost;
+  let releaseFirstPost;
+  const firstPost = new Promise(resolve => { notifyFirstPost = resolve; });
+  const pendingResponse = new Promise(resolve => { releaseFirstPost = resolve; });
+  const transport = {
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (_url, init) => {
+      const request = init.body && JSON.parse(init.body);
+      calls.push(request || 'read');
+      if (!request) return { ok: true, status: 200, json: async () => snapshot };
+      const attempt = calls.filter(call => call !== 'read').length;
+      if (attempt === 1) {
+        notifyFirstPost();
+        await pendingResponse;
+        return { ok: false, status: 429, headers: { get: key => key === 'Retry-After' ? '3600' : null },
+          json: async () => ({ error: 'rate_limited' }) };
+      }
+      if (attempt === 3) {
+        return { ok: false, status: 429, headers: { get: key => key === 'Retry-After' ? '7200' : null },
+          json: async () => ({ error: 'rate_limited' }) };
+      }
+      snapshot.start_state.version++;
+      Object.assign(snapshot.start_state.current, { episode: request.episode,
+        position_sec: request.position_sec, duration_sec: request.duration_sec, voice: request.voice });
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  };
+  function clock(subject, time) {
+    subject.context.testClock = time;
+    vm.runInContext('Date.now = () => testClock', subject.context);
+  }
+  const first = loadServiceWorker(transport);
+  clock(first, now);
+  const { state } = prepareController(first.context, first.chrome);
+  state.player = naturalPlayer(100, now, { reason: 'pause' });
+  const binding = first.context.captureLocalWrite();
+  await first.context.loadWatchController(first.context.captureProgressEvent(state), binding, 18);
+  const firstWrite = first.context.maybeSyncProgress(state, true, binding);
+  await firstPost;
+  state.player = naturalPlayer(105, now + 1, { reason: 'pause' });
+  const inFlightBoundary = first.context.maybeSyncProgress(state, true, binding);
+  for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve));
+  const deferredKey = 'watch-deferred-end-v1';
+  const deferred = (await first.storage.local.get(deferredKey))[deferredKey] || {};
+  releaseFirstPost();
+  await Promise.all([firstWrite, inFlightBoundary]);
+  assert.equal(Object.values(deferred)[0]?.request.position_sec, 105);
+  await vm.runInContext('watchRecoveryFlight', first.context);
+  const requests = () => calls.filter(call => call !== 'read');
+  for (const position of [110, 120, 130]) {
+    state.player = naturalPlayer(position, now + position, { reason: 'pause' });
+    await first.context.maybeSyncProgress(state, true, binding);
+  }
+  assert.deepEqual(requests().map(call => call.position_sec), [100]);
+
+  const restarted = loadServiceWorker({ ...transport, localStorage: first.storage.local });
+  clock(restarted, deadline - 1);
+  prepareController(restarted.context, restarted.chrome);
+  const recover = async (subject = restarted) => {
+    subject.context.recoverPendingWatch(subject.context.captureLocalWrite());
+    await vm.runInContext('watchRecoveryFlight', subject.context);
+  };
+  const before = calls.length;
+  for (let attempt = 0; attempt < 20; attempt++) await recover();
+  assert.equal(calls.length, before);
+
+  clock(restarted, deadline);
+  await recover();
+  assert.deepEqual(requests().map(call => call.position_sec), [100, 100, 130]);
+  assert.deepEqual(requests()[0], requests()[1]);
+  assert.equal(requests()[2].expected_version, requests()[1].expected_version + 1);
+  assert.notEqual(requests()[2].command_id, requests()[1].command_id);
+  const finalDeadline = deadline + 7_200_000;
+  const afterSecondRestart = loadServiceWorker({ ...transport, localStorage: restarted.storage.local });
+  prepareController(afterSecondRestart.context, afterSecondRestart.chrome);
+  clock(afterSecondRestart, finalDeadline - 1);
+  const throttled = calls.length;
+  for (let attempt = 0; attempt < 20; attempt++) await recover(afterSecondRestart);
+  assert.equal(calls.length, throttled);
+  clock(afterSecondRestart, finalDeadline);
+  await recover(afterSecondRestart);
+  assert.deepEqual(requests().map(call => call.position_sec), [100, 100, 130, 130]);
+  assert.deepEqual(requests()[2], requests()[3]);
+  const after = calls.length;
+  for (let attempt = 0; attempt < 20; attempt++) await recover(afterSecondRestart);
+  assert.equal(calls.length, after);
 });
 
 test('automatic recovery settles a 409 only with newer foreground or origin CAS in the original scope', async (t) => {
@@ -3178,7 +3273,7 @@ test('tab close cleans persisted state without uploading stale playback after a 
   assert.equal((await storage.session.get('tab:5'))['tab:5'], undefined);
 });
 
-for (const restart of [false, true]) test('tab close saves an attested observation '+ (restart ? 'after worker restart' : 'in the same worker'), async () => {
+for (const boundary of ['close', 'restart', 'pause then close', 'player close', 'pagehide then close']) test('attested progress is sent once at '+ boundary, async () => {
   const posts = [];
   const snapshot = completeControllerSnapshot(true);
   snapshot.history_adopted = true;
@@ -3199,8 +3294,16 @@ for (const restart of [false, true]) test('tab close saves an attested observati
   state.progressSync = { key: '101:1', at: Date.now(), position: 10 };
   await context.loadWatchController(context.captureProgressEvent(state), context.captureLocalWrite(), 18);
   await context.maybeSyncProgress(state, false);
-  assert.deepEqual(posts, [], 'periodic throttling retained the next exact live observation');
-  if (restart) {
+  assert.deepEqual(posts, [], 'ordinary playback retained the next exact live observation');
+  if (boundary === 'pause then close' || boundary === 'pagehide then close') {
+    state.player = { ...state.player, reason: boundary.split(' ')[0] };
+    await context.maybeSyncProgress(state, true);
+    assert.equal(posts.length, 1);
+  } else if (boundary === 'player close') {
+    await context.flushTabProgress(71, context.captureLocalWrite(), false);
+    assert.equal(posts.length, 1);
+  }
+  if (boundary === 'restart') {
     await storage.session.set({ 'tab:71': JSON.parse(JSON.stringify(state)) });
     ({ context, chrome, storage } = loadServiceWorker({ ...workerOptions,
       localStorage: storage.local, sessionStorage: storage.session }));
