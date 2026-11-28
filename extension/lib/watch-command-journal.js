@@ -72,7 +72,7 @@
     if (typeof global.AniRekoWatchRequestHash?.hash !== 'function') throw new Error('history_hash_unavailable');
     return proof.request_hash === await global.AniRekoWatchRequestHash.hash(record.action, record.request);
   }
-  function create({ storage, client, authorize }) {
+  function create({ storage, client, authorize, beforeAcknowledge, beforeReleaseAcceptedSettlement }) {
     let queue = Promise.resolve();
     let epoch = 0;
     let closed = false;
@@ -170,6 +170,8 @@
               : payload.snapshot?.user_id !== userId || !foreground(payload.snapshot.foreground))) {
             return { acknowledged: false, response };
           }
+          if (beforeAcknowledge) await beforeAcknowledge(freeze(clone(record)), payload);
+          current(admittedEpoch);
           await storage.set({ [KEY]: { ...record, acknowledged: true } });
           current(admittedEpoch);
           // The historical receipt is deliberately NOT published as current state.
@@ -231,12 +233,23 @@
             || !['ready', 'reconciliation_required'].includes(value.readiness)) {
             return { refreshed: false, response };
           }
-          if (beforeRelease) await beforeRelease(freeze(clone(record)));
+          if (beforeReleaseAcceptedSettlement && record.terminalOutcome?.outcome === 'accepted'
+            && record.request.expected_user_id === userId) {
+            await beforeReleaseAcceptedSettlement(freeze(clone(record)), value);
+            current(admittedEpoch);
+          }
+          const successor = beforeRelease && await beforeRelease(freeze(clone(record)), value);
           current(admittedEpoch);
-          await storage.remove(KEY);
+          if (successor) {
+            if (captures.get(successor) !== admittedEpoch
+              || successor.request.expected_user_id !== userId) throw new Error('journal_invalid');
+            await storage.set({ [KEY]: storedRecord(successor) });
+          } else {
+            await storage.remove(KEY);
+          }
           current(admittedEpoch);
           // Caller still verifies foreground/document/revision before event admission.
-          return { refreshed: true, snapshot: value };
+          return { refreshed: true, snapshot: value, ...(successor ? { successor: true } : {}) };
         });
       },
       invalidate() { epoch++; },

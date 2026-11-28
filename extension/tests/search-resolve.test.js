@@ -7,7 +7,7 @@ const test = require('node:test');
 const extensionDir = path.join(__dirname, '..');
 const serviceWorkerPath = process.env.ANIREKO_SW_UNDER_TEST || path.join(extensionDir, 'service-worker.js');
 
-function dreamCastSensorFixture() {
+function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621-test') {
   const listeners=new Map(), sent=[];let selected='Серия 1', playerVideos=[];
   function video(src,inside) {const handlers=new Map();return {tagName:'VIDEO',isConnected:true,src,currentSrc:src,
     readyState:4,currentTime:100,duration:1000,paused:false,ended:false,seeking:false,muted:false,volume:1,
@@ -21,7 +21,6 @@ function dreamCastSensorFixture() {
       if(selector==='#player .pjs-player-active-pl')return [{textContent:selected}];return [];},
     querySelector(selector){return selector==='#player video'?playerVideos[0]||null:selector==='video'?old:null;}};
   const window={addEventListener(){},navigation:{addEventListener(){}}};window.top=window;
-  const url='https://dreamerscast.com/home/release/621-test';
   const context=vm.createContext({document,window,location:new URL(url),
     chrome:{runtime:{id:'test-extension-id',onMessage:{addListener(){}},sendMessage(m){sent.push(m);return Promise.resolve();}}},
     getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'}),MutationObserver:class{observe(){} disconnect(){}},
@@ -32,6 +31,20 @@ function dreamCastSensorFixture() {
     replace(){old.isConnected=false;next.inside=true;next.paused=true;playerVideos=[next];selected='Серия 2';},
     progress(){return sent.filter(m=>m.type==='player-progress');}};
 }
+
+test('ordinary player reports a new media generation when the same element switches source', () => {
+  const sensor = dreamCastSensorFixture('https://player.example/watch');
+  sensor.old.emit('play');
+  const first = sensor.progress().at(-1);
+  sensor.old.emit('pause');
+  assert.equal(sensor.progress().at(-1).mediaGeneration, first.mediaGeneration);
+  sensor.old.src = sensor.old.currentSrc = 'blob:replacement';
+  sensor.old.emit('loadedmetadata');
+  const replacement = sensor.progress().at(-1);
+  assert.equal(replacement.playerInstanceId, first.playerInstanceId);
+  assert.ok(replacement.mediaGeneration > first.mediaGeneration);
+  assert.ok(!JSON.stringify(replacement).includes('blob:replacement'));
+});
 
 function clonedSessionStorage() {
   const storage=makeStorage();
@@ -100,8 +113,8 @@ test('Dream Cast stored display yields to a mismatched current receipt', () => {
 });
 
 test('cold Dream Cast selection rejects missing, malformed, stale and ambiguous saved identity', () => {
-  const {context}=loadServiceWorker({fetchImpl:async()=>({ok:true,status:200,json:async()=>({data:[]})})});
   const url='https://dreamerscast.com/home/release/621-test';
+  const {context}=loadServiceWorker({fetchImpl:async()=>({ok:true,status:200,json:async()=>({data:[]})})});
   const valid={documentId:'top',frameId:0,frameUrl:url,playerInstanceId:'video-1',playerSequence:1,mediaGeneration:1,episode:1};
   const state={tabId:7,topDocumentId:'top',navigationToken:'1234567890abcdef',pageUrl:url,player:valid,players:{one:{...valid}}};
   assert.equal(context.activePlayer(state),state.players.one);
@@ -137,7 +150,7 @@ test('cold worker retains paused Dream Cast display without authorizing old prog
   requests.length=0;
   await second.context.queueHistoryUpdate(state,state.player,null);
   await second.context.maybeSyncProgress(state,true);
-  await second.context.maybeAutoMark(state);
+  await second.context.refreshCompletionMetadataForPlayback(state);
   assert.equal((await second.storage.local.get('watch-history'))['watch-history'],undefined);
   assert.equal(requests.length,0);
   sensor.replace();sensor.proof(2);const newer=sensor.progress().at(-1);
@@ -348,6 +361,362 @@ function completeControllerSnapshot(started = false) {
   return snapshot;
 }
 
+test('manual sync cold-loads the active cycle and prefers live position over saved history', async () => {
+  const posts = [];
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome, storage } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') {
+        const request = JSON.parse(options.body);
+        posts.push(request);
+        snapshot.start_state.version++;
+        return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+          anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+      }
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  await storage.local.set({ 'watch-history': { records: {
+    'known anime::12': { animeId: 101, episode: 12, position: 1200, duration: 1200,
+      completed: true, lastWatchedAt: Date.now() },
+  }, days: {} } });
+  state.player = naturalPlayer(120, Date.now(), { episode: 5 });
+  const result = await context.syncCurrentOrHistoryFromPopup(state);
+  assert.equal(result.writeFailed, false);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].command, 'progress');
+  assert.equal(posts[0].cycle_id, snapshot.foreground.cycle_id);
+  assert.equal(posts[0].episode, 5);
+  assert.equal(posts[0].position_sec, 120);
+});
+
+test('ordinary watched ticks in an active cycle do not check the session or send progress while throttled', async () => {
+  let reads = 0;
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_network'); },
+    historyFetchImpl: async (_url, options) => {
+      assert.notEqual(options.method, 'POST');
+      reads++;
+      return { ok: true, status: 200, json: async () => completeControllerSnapshot(true) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(1000, Date.now(), { episode: 2, watched: true });
+  state.progressSync = { key: '101:2', at: Date.now(), position: 990 };
+  const binding = context.captureLocalWrite();
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  let accountChecks = 0;
+  context.activeSyncAccount = async () => { accountChecks++; return { userId: 18 }; };
+  for (let tick = 0; tick < 20; tick++) {
+    state.player = naturalPlayer(1000 + tick, Date.now(), { episode: 2, watched: true });
+    await context.maybeSyncProgress(state, false, binding);
+  }
+  assert.equal(reads, 1);
+  assert.equal(accountChecks, 0);
+});
+
+for (const mode of ['pending', 'replayed', 'not-applied', 'cooldown', 'accepted before restart', 'explicit settlement']) test('native end during '+mode+' progress preserves its original cycle', async () => {
+  const replay = mode !== 'pending';
+  const rejected = mode === 'not-applied';
+  const restarting = mode === 'accepted before restart';
+  const explicit = mode === 'explicit settlement';
+  const cooldown = mode === 'cooldown' || restarting;
+  let requestHash;
+  const posts = [];
+  let enterPost, releasePost;
+  const entered = new Promise(resolve => { enterPost = resolve; });
+  const released = new Promise(resolve => { releasePost = resolve; });
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const transport = {
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      const request = JSON.parse(options.body);
+      if (request.operation === 'settle') {
+        if (explicit) {
+          enterPost();
+          await released;
+          snapshot.start_state.version++;
+          snapshot.start_state.current.episode = posts[0].episode;
+          snapshot.start_state.current.position_sec = posts[0].position_sec;
+        }
+        return { ok: true, status: 200, json: async () => ({ settlement_version: 1, outcome: rejected ? 'not_applied' : 'accepted',
+          current_user_id: 18, history_id: request.history_id, anime_id: request.anime_id,
+          command_id: request.command_id, original_operation: 'command', command_kind: 'progress',
+          request_hash: requestHash }) };
+      }
+      posts.push(request);
+      if (replay && posts.length === 1) return { ok: false, status: 503, json: async () => ({}) };
+      if (!explicit && posts.length === (replay ? 2 : 1)) { enterPost(); await released; }
+      snapshot.start_state.version++;
+      snapshot.start_state.current.episode = posts.at(-1).episode;
+      snapshot.start_state.current.position_sec = posts.at(-1).position_sec;
+      if ((rejected || restarting) && posts.length === 2) return { ok: false, status: 409, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  };
+  const { context, chrome, storage } = loadServiceWorker(transport);
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(1198, Date.now(), { episode: 2, mediaGeneration: 1, watched: true });
+  const binding = context.captureLocalWrite();
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  let first = context.maybeSyncProgress(state, true, binding);
+  if (replay) {
+    await first;
+    await vm.runInContext('watchRecoveryFlight', context);
+    state.player = naturalPlayer(1199, Date.now(), { episode: 2, mediaGeneration: 1, watched: true });
+    await context.maybeSyncProgress(state, true, binding);
+    assert.equal(posts.length, 1, 'unadmitted local observation must not replace the journal witness');
+    const { operation: _operation, ...original } = posts[0];
+    requestHash = await context.AniRekoWatchRequestHash.hash('history-command', original);
+    if (explicit) {
+      context.testSettlement = { id: 'test-settlement', commandId: original.command_id,
+        userId: 18, revision: binding.revision };
+      vm.runInContext('watchSettlementCapability = { ...testSettlement, generation: watchControllerGeneration }', context);
+      first = context.settleWatchCommand(binding, 'test-settlement');
+    } else if (!cooldown) {
+      first = context.retryWatchCommand(binding, posts[0].command_id);
+    }
+  }
+  if (!cooldown) await entered;
+  state.player = naturalPlayer(1200, Date.now(), { episode: 2, mediaGeneration: 1, watched: true,
+    ended: true, playing: false, paused: true, reason: 'ended' });
+  const final = context.maybeSyncProgress(state, true, binding);
+  if (cooldown) {
+    await final;
+    const pendingEnd = await storage.local.get('watch-deferred-end-v1');
+    assert.equal(Object.keys(pendingEnd['watch-deferred-end-v1']).length, 1);
+    if (restarting) {
+      context.confirmDeferredEndPredecessor = async () => { throw Error('worker interrupted'); };
+    }
+    first = context.retryWatchCommand(binding, posts[0].command_id);
+    await entered;
+  }
+  releasePost();
+  if (restarting) {
+    await assert.rejects(first, /worker interrupted/);
+    const { 'watch-command-pending-v1': pending } = await storage.local.get('watch-command-pending-v1');
+    assert.equal(pending.version, 2);
+    assert.equal(pending.terminalOutcome.outcome, 'accepted');
+    const restarted = loadServiceWorker({ ...transport, localStorage: storage.local });
+    restarted.context.activeSyncAccount = async () => ({ userId: 18 });
+    const newBinding = restarted.context.captureLocalWrite();
+    assert.equal((await restarted.context.retryWatchCommand(newBinding, posts[0].command_id)).ok, true);
+    restarted.context.recoverPendingWatch(newBinding);
+    await vm.runInContext('watchRecoveryFlight', restarted.context);
+  } else {
+    await Promise.all([first, final]);
+  }
+  if (cooldown && !restarting) {
+    vm.runInContext('watchRecoveryCheckAt = 0', context);
+    context.recoverPendingWatch(binding);
+    await vm.runInContext('watchRecoveryFlight', context);
+  }
+  assert.deepEqual(posts.map(request => [request.cycle_id, request.position_sec]), [
+    [controllerCycleId, 1198], ...(replay && !explicit ? [[controllerCycleId, 1198]] : []), ...(rejected ? [] : [[controllerCycleId, 1200]]),
+  ]);
+  if (!rejected) assert.equal(posts.at(-1).expected_version, posts[0].expected_version + 1);
+});
+
+for (const mode of ['writing', 'replaying', 'failing', 'failing with a TV finale']) test('native movie end survives another tab '+mode+' progress', async () => {
+  const posts = [];
+  let signal, release;
+  const entered = new Promise(resolve => { signal = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  const first = completeControllerSnapshot(true);
+  const movie = completeControllerSnapshot(true);
+  const finale = mode === 'failing with a TV finale';
+  const failing = mode.startsWith('failing');
+  const episode = finale ? 12 : null;
+  movie.requested_catalog_completion = { type: finale ? 'TV' : 'MOVIE', release_status: 'FINISHED',
+    episodes_total: finale ? 12 : 1, release_episodes_total: finale ? 12 : 1 };
+  movie.requested_anime_id = movie.effective_anime_id = movie.start_anime_id = 102;
+  movie.foreground.anime_id = movie.catalog.anime_id = movie.start_state.anime_id = movie.origins[0].anime_id = 102;
+  const movieCycle = '44444444-4444-4444-8444-444444444444';
+  movie.foreground.cycle_id = movie.start_state.current.cycle_id = movieCycle;
+  const rows = { 101: first, 102: movie };
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (url, options) => {
+      if (options.method !== 'POST') {
+        return { ok: true, status: 200, json: async () => rows[new URL(url).searchParams.get('anime_id')] };
+      }
+      const request = JSON.parse(options.body);
+      posts.push(request);
+      if (request.anime_id === 101) {
+        signal(); await held;
+        if (failing && posts.length === 1) return { ok: false, status: 503, json: async () => ({}) };
+      }
+      const row = rows[request.anime_id];
+      row.start_state.version++;
+      if (request.command === 'complete') {
+        row.foreground.generation++;
+        row.foreground.cycle_id = null;
+        row.start_state.current = null;
+      }
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: request.anime_id, foreground: row.foreground, state: row.start_state }) };
+    },
+  });
+  const { state: tabA } = prepareController(context, chrome);
+  const tabB = { ...adoptionState(), tabId: 72, topDocumentId: 'native-document-b', navigationToken: 'navigation-b' };
+  tabB.match = { ...tabB.match, animeId: 102, type: finale ? 'TV' : 'MOVIE', totalEpisodes: episode };
+  context.tabB = tabB;
+  vm.runInContext('stateByTab[72] = tabB', context);
+  chrome.tabs.sendMessage = async (tabId, _message, options) => {
+    const tab = tabId === 71 ? tabA : tabB;
+    assert.equal(options.documentId, tab.topDocumentId);
+    return { ok: true, documentUrl: tab.pageUrl, documentToken: tab.navigationToken };
+  };
+  tabA.player = naturalPlayer(200, 11000, { episode: 2 });
+  tabB.player = naturalPlayer(599, 11000, { episode, duration: 600, watched: true });
+  const binding = context.captureLocalWrite();
+  await context.loadWatchController(context.captureProgressEvent(tabA), binding, 18);
+  await context.loadWatchController(context.captureProgressEvent(tabB), binding, 18);
+  let pendingA;
+  if (mode === 'replaying') {
+    const capture = context.captureCycleProgress(context.captureProgressEvent(tabA), binding);
+    await capture.journal.admit(capture.intent);
+    pendingA = context.retryWatchCommand(binding, capture.intent.request.command_id);
+  } else {
+    pendingA = context.maybeSyncProgress(tabA, true, binding);
+  }
+  await entered;
+  tabB.player = naturalPlayer(600, 12000, { episode, duration: 600, watched: true,
+    ended: true, playing: false, paused: true, reason: 'ended' });
+  const pendingB = context.maybeSyncProgress(tabB, true, binding);
+  await new Promise(setImmediate);
+  release();
+  await Promise.all([pendingA, pendingB]);
+  await context.finalizeRemovedTab(72, binding);
+  if (failing) {
+    assert.equal(posts.length, 1);
+    assert.equal((await context.retryWatchCommand(binding, posts[0].command_id)).ok, true);
+    vm.runInContext('watchRecoveryCheckAt = 0', context);
+    context.recoverPendingWatch(binding);
+    await vm.runInContext('watchRecoveryFlight', context);
+  }
+  assert.deepEqual(posts.map(request => [request.anime_id, request.command, request.position_sec]),
+    [[101, 'progress', 200], ...(failing ? [[101, 'progress', 200]] : []), [102, 'complete', 600]]);
+  assert.equal(posts.at(-1).cycle_id, movieCycle);
+  const terminal = (await context.readWatchTerminals(binding))['18:102'];
+  assert.equal(terminal.ended, true);
+  assert.match(terminal.lineage, /^[a-f0-9]{64}$/u);
+});
+
+test('a stale deferred recovery cannot consume a newer end for the same cycle', async () => {
+  const { context, storage } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_endpoint'); } });
+  const binding = context.captureLocalWrite();
+  const key = 'watch-deferred-end-v1';
+  const cycle = '18:cycle';
+  const old = { request: { command_id: 'old', episode: 2 } };
+  const replacement = { request: { command_id: 'new', episode: 3 } };
+  await context.updateDeferredWatchEnd(binding, cycle, old);
+  await context.updateDeferredWatchEnd(binding, cycle, replacement);
+  assert.equal(await context.updateDeferredWatchEnd(binding, cycle, null, 'old',
+    () => { throw Error('stale recovery must not admit a write'); }), false);
+  assert.deepEqual(JSON.parse(JSON.stringify((await storage.local.get(key))[key][cycle])), replacement);
+  assert.equal(await context.updateDeferredWatchEnd(binding, cycle, null, 'new'), true);
+  assert.equal((await storage.local.get(key))[key][cycle], undefined);
+});
+
+test('receipt confirmation is available to a deferred end saved after the receipt', async () => {
+  const { context, storage } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_endpoint'); } });
+  const binding = context.captureLocalWrite();
+  const first = { command: 'progress', command_id: 'admitted-progress', cycle_id: controllerCycleId, expected_user_id: 18 };
+  const key = 'watch-replay-progress-v1';
+  const deferred = 'watch-deferred-end-v1';
+  const cycle = '18:' + controllerCycleId;
+  await storage.session.set({ [key]: { commandId: first.command_id } });
+  await context.confirmDeferredEndPredecessor(binding, first);
+  await storage.session.set({ [key]: { commandId: 'unrelated-progress' } });
+  await context.confirmDeferredEndPredecessor(binding, { ...first, command_id: 'unrelated-progress',
+    cycle_id: '44444444-4444-4444-8444-444444444444' });
+  await context.updateDeferredWatchEnd(binding, cycle, { request: { command_id: 'end' },
+    predecessorCommandId: 'different-progress', predecessorConfirmed: false });
+  assert.equal((await storage.local.get(deferred))[deferred][cycle].predecessorConfirmed, false);
+  await context.updateDeferredWatchEnd(binding, cycle, { request: { command_id: 'end' },
+    predecessorCommandId: first.command_id, predecessorConfirmed: false });
+  assert.equal((await storage.local.get(deferred))[deferred][cycle].predecessorConfirmed, true);
+});
+
+test('stored end recovery rotates titles and preserves its cooldown across worker restart', async () => {
+  const reads = [];
+  const transport = {
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (url, options) => {
+      assert.notEqual(options.method, 'POST');
+      reads.push(new URL(url).searchParams.get('anime_id'));
+      return { ok: false, status: 503, json: async () => ({}) };
+    },
+  };
+  let subject = loadServiceWorker(transport);
+  const terminal = { ended: true, episode: 2, duration: 1200, lineage: 'a'.repeat(64),
+    finalProgress: { originalDocument: { document_id: 'doc', navigation_token: 'nav' } } };
+  await subject.storage.local.set({ 'watch-terminal-barriers-v1': { version: 1,
+    byScope: { '18:101': { ...terminal, finalProgress: { ...terminal.finalProgress, anime_id: 101 } },
+      '18:102': { ...terminal, finalProgress: { ...terminal.finalProgress, anime_id: 102 } } } } });
+  const run = async function (now) {
+    subject.context.activeSyncAccount = async () => ({ userId: 18 });
+    subject.context.testClock = now;
+    vm.runInContext('Date.now = () => testClock', subject.context);
+    subject.context.recoverPendingWatch(subject.context.captureLocalWrite());
+    await vm.runInContext('watchRecoveryFlight', subject.context);
+  };
+  const now = Date.now();
+  await run(now);
+  assert.deepEqual(reads, ['101']);
+  subject = loadServiceWorker({ ...transport, localStorage: subject.storage.local });
+  await run(now + 30000);
+  assert.deepEqual(reads, ['101']);
+  await run(now + 90000);
+  assert.deepEqual(reads, ['101', '102']);
+});
+
+test('cycle progress reuses the journal refresh instead of reading history twice after POST', async () => {
+  const methods = [];
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      methods.push(options.method || 'GET');
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      const request = JSON.parse(options.body);
+      assert.equal(request.command, 'progress');
+      snapshot.start_state.version++;
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(15, Date.now());
+  const binding = context.captureLocalWrite();
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  await context.maybeSyncProgress(state, true, binding);
+  assert.deepEqual(methods, ['GET', 'POST', 'GET']);
+});
+
+test('native play advancing to pause or end proves playback before the first timeupdate', () => {
+  const { context, chrome } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_network'); } });
+  const { state } = prepareController(context, chrome);
+  for (const reason of ['pause', 'ended']) {
+    state.player = naturalPlayer(reason === 'ended' ? 1200 : 1199, 13000, {
+      reason, paused: true, playing: false, ended: reason === 'ended', watched: true,
+    });
+    const previous = observedPlayer(context, state, 1197, 10000, { reason: 'play', watched: true });
+    const natural = context.naturalWatchInterval(context.captureProgressEvent(state), previous);
+    assert.equal(natural?.tail, true);
+    assert.equal(natural?.afterPlay, true);
+    assert.equal(context.naturalWatchInterval(context.captureProgressEvent(state), previous), null);
+  }
+});
+
 test('natural start proof rejects seek-open, pauses, synthetic media, replacements and an initial position', () => {
   const { context, chrome } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_network'); } });
   const { state } = prepareController(context, chrome);
@@ -423,6 +792,7 @@ test('automatic Start fails closed on partial origins, competing paused, reconci
 
 test('terminal barrier survives worker restart and prevents Complete80 backseek from starting the same episode', async () => {
   const posts = []; const snapshot = completeControllerSnapshot();
+  snapshot.history_adopted = true;
   const transport = { historyFetchImpl: async (_url, options) => {
     if (options.method === 'POST') posts.push(options.body);
     return { ok: true, status: 200, json: async () => snapshot };
@@ -844,12 +1214,12 @@ test('manual Complete and explicit original retry persist the barrier before POS
 
 test('Complete barrier-write/lost-ACK retry preserves original native proof and fences cached cycle authority before popup refresh', async () => {
   for (const failure of ['barrier-write', 'lost-ack']) for (const restart of [false, true]) {
-    let finished = false; let started = false; let firstAck = true;
+    let finished = false; let started = false; let firstAck = true; let refined = false;
     const posts = [];
     const snapshot = () => {
       const value = completeControllerSnapshot(!finished || started);
       value.history_adopted = true;
-      value.start_state.version = finished ? (started ? 3 : 2) : 1;
+      value.start_state.version = (finished ? (started ? 3 : 2) : 1) + Number(refined);
       value.foreground.generation = finished ? (started ? 3 : 2) : 1;
       value.totals.completed = finished ? 2 : 1;
       if (value.start_state.current) {
@@ -865,6 +1235,9 @@ test('Complete barrier-write/lost-ACK retry preserves original native proof and 
       if (request.command === 'complete') {
         finished = true;
         if (failure === 'lost-ack' && firstAck) { firstAck = false; throw Error('lost_ack'); }
+      } else if (request.command === 'progress' && finished && request.position_sec === 1200
+        && request.cycle_id === controllerCycleId) {
+        refined = true;
       } else if (request.command === 'start') started = true;
       else return { ok: false, status: 409, json: async () => ({ error: 'stale_progress' }) };
       const value = snapshot();
@@ -875,7 +1248,7 @@ test('Complete barrier-write/lost-ACK retry preserves original native proof and 
     let controller = prepareController(subject.context, subject.chrome);
     const setMovie = () => {
       controller.state.match.type = 'MOVIE'; controller.state.match.totalEpisodes = null;
-      controller.state.player = naturalPlayer(1000, 15000, { episode: null, watched: true });
+      controller.state.player = naturalPlayer(1000, 15000, { episode: null, watched: true, mediaGeneration: 1 });
     };
     setMovie();
     let revision = (await subject.context.handlePopupRequest({ type: 'popup-runtime-info' })).payload.localWriteRevision;
@@ -909,19 +1282,20 @@ test('Complete barrier-write/lost-ACK retry preserves original native proof and 
     // No current controller/popup GET is inserted here. Native media must not
     // rehydrate the cached pre-Complete foreground or leave stale progress pending.
     controller.state.player = naturalPlayer(1200, 20000, { episode: null, watched: true, playing: false,
-      paused: true, ended: true, reason: 'ended', playerInstanceId: 'replacement-video' });
+      paused: true, ended: true, reason: 'ended', mediaGeneration: 2 });
     await subject.context.maybeSyncProgress(controller.state, true);
     let barrier = (await subject.context.readWatchTerminals(subject.context.captureLocalWrite()))['18:101'];
     assert.equal(barrier.lineage, original.binding.media_lineage); assert.equal(barrier.ended, false);
+    assert.equal(posts.filter(request => request.command === 'progress').length, 0);
     controller.state.player = naturalPlayer(1200, 25000, { episode: null, watched: true, playing: false,
-      paused: true, ended: true, reason: 'ended' });
+      paused: true, ended: true, reason: 'ended', mediaGeneration: 1 });
     await subject.context.maybeSyncProgress(controller.state, true);
     barrier = (await subject.context.readWatchTerminals(subject.context.captureLocalWrite()))['18:101'];
     assert.equal(barrier.ended, true, 'only the original native media can complete its proof');
     controller.state.player = naturalPlayer(15, 35000, { episode: null });
     await subject.context.maybeSyncProgress(controller.state, true, undefined, controller.state,
       observedPlayer(subject.context, controller.state, 10, 30000, { episode: null }));
-    assert.deepEqual(posts.map(request => request.command), [...completePosts.map(() => 'complete'), 'start']);
+    assert.deepEqual(posts.map(request => request.command), [...completePosts.map(() => 'complete'), 'progress', 'start']);
     assert.equal((await subject.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'], undefined);
     assert.equal(snapshot().totals.completed, 2, 'Start does not add another completion');
   }
@@ -1061,24 +1435,60 @@ test('full terminal capacity remains fail-closed for an unrecorded title after w
   assert.equal(Object.keys((await second.storage.local.get('watch-terminal-barriers-v1'))['watch-terminal-barriers-v1'].byScope).length, 500);
 });
 
-test('short movie Complete80 then ended and immediate natural restart bypasses only the progress throttle', async () => {
-  const posts = []; let completed = false;
-  const subject = loadServiceWorker({ historyFetchImpl: async (_url, options) => {
+for (const recovery of ['replay', 'settlement', 'off-page settlement']) test("short movie recovers an accepted completion by "+recovery+" after worker restart", async () => {
+  const posts = []; let completed = false; let finalSaved = false;
+  let settlements = 0; let completionHash; let restart = true;
+  const historyFetchImpl = async (url, options) => {
     let snapshot = completeControllerSnapshot(!completed);
     snapshot.history_adopted = true;
-    if (completed) { snapshot.foreground.generation = 2; snapshot.start_state.version = 2; }
+    if (completed) {
+      snapshot.foreground.generation = 2;
+      snapshot.start_state.version = finalSaved ? 3 : 2;
+      snapshot.origins = [{ history_id: controllerHistoryId, anime_id: 101, state: snapshot.start_state }];
+      snapshot.page.origins_total = 1;
+    }
     if (options.method === 'POST') {
-      const request = JSON.parse(options.body); posts.push(request);
+      const request = JSON.parse(options.body);
+      if (request.operation === 'settle') {
+        settlements++;
+        return { ok: true, status: 200, json: async () => ({ settlement_version: 1, outcome: 'accepted',
+          current_user_id: 18, history_id: request.history_id, anime_id: request.anime_id,
+          command_id: request.command_id, original_operation: 'command', command_kind: 'complete',
+          request_hash: completionHash }) };
+      }
+      posts.push(request);
       if (request.command === 'complete') {
+        const first = !completed;
         completed = true; snapshot = completeControllerSnapshot(); snapshot.history_adopted = true;
         snapshot.foreground.generation = 2; snapshot.start_state.version = 2;
+        if (first) return { ok: false, status: 503, json: async () => ({}) };
+        if (recovery !== 'replay') return { ok: false, status: 409, json: async () => ({}) };
+      } else if (request.command === 'progress' && request.position_sec === request.duration_sec) {
+        finalSaved = true; snapshot.start_state.version = 3;
       } else throw Error('retain_start');
       return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
         anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
     }
+    if (completed && !finalSaved && recovery === 'off-page settlement') {
+      const page = new URL(url).searchParams.get('page');
+      const origin = snapshot.origins[0];
+      if (page) {
+        assert.equal(JSON.parse(page).selected_cycle_id, controllerCycleId);
+        if (restart) {
+          restart = false;
+          return { ok: false, status: 409, json: async () => ({ error: 'history_page_restart_required' }) };
+        }
+        snapshot.selected_origin = origin;
+      }
+      snapshot.origins = [];
+      snapshot.page.has_more = true;
+      snapshot.page.origins_total = 51;
+    }
     return { ok: true, status: 200, json: async () => snapshot };
-  }, fetchImpl: async () => { throw Error('unexpected_endpoint'); } });
-  const { state } = prepareController(subject.context, subject.chrome);
+  };
+  const fetchImpl = async () => { throw Error('unexpected_endpoint'); };
+  let subject = loadServiceWorker({ historyFetchImpl, fetchImpl });
+  let { state } = prepareController(subject.context, subject.chrome);
   state.match.type = 'MOVIE'; state.match.totalEpisodes = null;
   subject.context.testClock = Date.now();
   vm.runInContext('Date.now = () => testClock', subject.context);
@@ -1086,16 +1496,137 @@ test('short movie Complete80 then ended and immediate natural restart bypasses o
   await subject.context.loadWatchController(subject.context.captureProgressEvent(state), subject.context.captureLocalWrite(), 18);
   await subject.context.maybeSyncProgress(state, true);
   assert.deepEqual(posts.map(request => request.command), ['complete']);
-  const completedSync = { ...state.progressSync };
-  subject.context.testClock += 120000;
-  state.player = naturalPlayer(600, 130000, { episode: null, duration: 600, watched: true, ended: true, playing: false, reason: 'ended' });
+  state.player = naturalPlayer(600, 110000, {
+    episode: null, duration: 600, watched: true, ended: true, playing: false, reason: 'ended',
+  });
   await subject.context.maybeSyncProgress(state, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(state.progressSync)), completedSync, 'do not clear or fake old accepted progress');
+  assert.deepEqual(posts.map(request => request.command), ['complete'], 'the original completion still owns the journal');
+  const savedState = JSON.parse(JSON.stringify(state));
+  subject = loadServiceWorker({ historyFetchImpl, fetchImpl, localStorage: subject.storage.local,
+    sessionStorage: subject.storage.session });
+  ({ state } = prepareController(subject.context, subject.chrome));
+  Object.assign(state, savedState);
+  subject.context.testClock = Date.now() + 120000;
+  vm.runInContext('Date.now = () => testClock', subject.context);
+  const { operation: _operation, ...original } = posts[0];
+  completionHash = await subject.context.AniRekoWatchRequestHash.hash('history-command', original);
+  if (recovery === 'off-page settlement') {
+    await assert.rejects(subject.context.retryWatchCommand(subject.context.captureLocalWrite(), posts[0].command_id),
+      /history_completion_origin_unavailable/);
+    const pending = (await subject.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'];
+    assert.equal(pending.terminalOutcome.outcome, 'accepted');
+  }
+  const retry = await subject.context.retryWatchCommand(subject.context.captureLocalWrite(), posts[0].command_id);
+  assert.equal(retry.ok, true);
+  assert.deepEqual(posts[1], posts[0], 'recovery sends the original completion intent');
+  assert.deepEqual(posts.map(request => request.command), ['complete', 'complete', 'progress']);
+  assert.equal(settlements, recovery !== 'replay' ? 1 : 0);
+  assert.equal(posts[2].cycle_id, posts[0].cycle_id);
+  assert.equal(posts[2].position_sec, 600);
   subject.context.testClock += 5000;
   state.player = naturalPlayer(15, 140000, { episode: null, duration: 600 });
   await subject.context.maybeSyncProgress(state, false, undefined, state,
     observedPlayer(subject.context, state, 10, 135000, { episode: null, duration: 600 }));
-  assert.deepEqual(posts.map(request => request.command), ['complete', 'start']);
+  assert.deepEqual(posts.map(request => request.command), ['complete', 'complete', 'progress', 'start']);
+});
+
+test('native end of the same movie survives its in-flight Complete80', async () => {
+  const posts = [];
+  let entered, release;
+  const holding = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  let snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      const request = JSON.parse(options.body);
+      posts.push(request);
+      if (request.command === 'complete') {
+        entered();
+        await held;
+        snapshot = completeControllerSnapshot();
+        snapshot.history_adopted = true;
+        snapshot.foreground.generation = snapshot.start_state.version = 2;
+      } else {
+        snapshot.start_state.version++;
+      }
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  Object.assign(state.match, { type: 'MOVIE', releaseStatus: 'FINISHED', totalEpisodes: 1 });
+  const binding = context.captureLocalWrite();
+  state.player = naturalPlayer(480, 10000, { episode: null, duration: 600, watched: true });
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  const complete = context.maybeSyncProgress(state, true, binding);
+  await holding;
+  state.player = naturalPlayer(600, 20000, { episode: null, duration: 600, watched: true,
+    ended: true, playing: false, paused: true, reason: 'ended' });
+  const end = context.maybeSyncProgress(state, true, binding);
+  release();
+  await Promise.all([complete, end]);
+  await vm.runInContext('watchRecoveryFlight', context);
+  assert.deepEqual(posts.map(request => [request.command, request.position_sec]), [['complete', 480], ['progress', 600]]);
+  assert.equal(posts[1].cycle_id, posts[0].cycle_id);
+});
+
+test('an ended position survives a busy journal after Complete was already acknowledged', async () => {
+  const posts = [];
+  let snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      const request = JSON.parse(options.body);
+      posts.push(request);
+      if (request.command === 'complete') {
+        snapshot = completeControllerSnapshot();
+        snapshot.history_adopted = true;
+        snapshot.foreground.generation = snapshot.start_state.version = 2;
+      } else {
+        assert.equal(request.command, 'progress');
+        snapshot.start_state.version++;
+      }
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  Object.assign(state.match, { type: 'MOVIE', releaseStatus: 'FINISHED', totalEpisodes: 1 });
+  const binding = context.captureLocalWrite();
+  state.player = naturalPlayer(600, 9000, {
+    episode: null, duration: 600, watched: true, ended: true, playing: false, reason: 'ended',
+  });
+  await context.rememberWatchTerminal(binding, {
+    expected_user_id: 18, expected_effective_anime_id: 101, episode: null, duration_sec: 600,
+    command_id: '2ff99aa4-1234-4567-a9be-86213be97474',
+  }, context.captureProgressEvent(state));
+  state.player = naturalPlayer(480, 10000, { episode: null, duration: 600, watched: true });
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  await context.maybeSyncProgress(state, true);
+  assert.deepEqual(posts.map(request => request.command), ['complete']);
+  await vm.runInContext('watchRecoveryFlight', context);
+  vm.runInContext('watchRecoveryCheckAt = 0', context);
+  context.recoverPendingWatch(binding);
+  await vm.runInContext('watchRecoveryFlight', context);
+  assert.deepEqual(posts.map(request => request.command), ['complete'],
+    'an earlier cycle ending does not advance the repeat to its duration');
+  vm.runInContext('watchMutation = Object.freeze({})', context);
+  state.player = naturalPlayer(600, 20000, {
+    episode: null, duration: 600, watched: true, ended: true, playing: false, reason: 'ended',
+  });
+  await context.maybeSyncProgress(state, true);
+  assert.deepEqual(posts.map(request => request.command), ['complete']);
+  vm.runInContext('watchMutation = null; watchRecoveryCheckAt = 0', context);
+  context.recoverPendingWatch(binding);
+  await vm.runInContext('watchRecoveryFlight', context);
+  assert.deepEqual(posts.map(request => request.command), ['complete', 'progress']);
+  assert.equal(posts[1].cycle_id, posts[0].cycle_id);
+  assert.equal(posts[1].position_sec, 600);
 });
 
 test('explicit Cancel survives worker restart on the same page; only a new play may start a fresh cycle', async () => {
@@ -1214,7 +1745,7 @@ test('disabling sync during recovery of a saved Cancel stop prevents another POS
   const getSession = restarted.storage.session.get;
   restarted.storage.session.get = async keys => {
     const values = await getSession(keys);
-    if (keys === null) { enterLookup(values[stopKey]); await blocked; }
+    if (keys === null && enterLookup) { const notify = enterLookup; enterLookup = null; notify(values[stopKey]); await blocked; }
     return values;
   };
   restarted.context.recoverPendingWatch(restarted.context.captureLocalWrite());
@@ -1600,15 +2131,59 @@ test('retained unconsumed ONGOING result cannot complete a cycle in actual produ
   state.player.episode = 12;
   const revision = (await context.handlePopupRequest({ type: 'popup-runtime-info' })).payload.localWriteRevision;
   assert.equal((await send({ type: 'popup-watch-history', tabId: 71, expectedRevision: revision })).ok, true);
-  const old = context.maybeAutoMark(state);
+  const old = context.refreshCompletionMetadataForPlayback(state);
   await entered;
   state.player = { ...state.player, currentTime: 1001 };
   releaseSearch(); await old;
   assert.equal(state.match.releaseStatus, 'FINISHED', 'result retained but old observation cannot publish');
-  await Promise.all([context.maybeSyncProgress(state, true), context.maybeAutoMark(state)]);
+  await Promise.all([context.maybeSyncProgress(state, true), context.refreshCompletionMetadataForPlayback(state)]);
   assert.equal(state.match.releaseStatus, 'ONGOING');
   assert.ok(posts.length > 0, 'actual cycle producer reaches POST');
   assert.equal(posts.some((request) => request.command === 'complete'), false);
+});
+
+test('native ended waits for final-episode metadata and completes without another player event', async () => {
+  const posts = [];
+  let snapshot = completeControllerSnapshot(true);
+  let releaseSearch;
+  let searchStarted;
+  const entered = new Promise(resolve => { searchStarted = resolve; });
+  const waitSearch = new Promise(resolve => { releaseSearch = resolve; });
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async (url) => {
+      if (!url.includes('/api/search')) throw Error('unexpected_endpoint');
+      searchStarted();
+      await waitSearch;
+      const payload = freshFinishedSearchPayload();
+      Object.assign(payload.data[0], { id: 101, title: 'Known anime', episodes: 12, release_status: 'FINISHED' });
+      return { ok: true, status: 200, json: async () => payload };
+    },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      posts.push(JSON.parse(options.body));
+      snapshot = completeControllerSnapshot();
+      snapshot.history_adopted = true;
+      snapshot.start_state.version = snapshot.foreground.generation = 2;
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  state.match = { ...state.match, releaseStatus: 'ONGOING', completionMetadataReady: false };
+  state.player = naturalPlayer(1200, Date.now(), {
+    episode: 12, ended: true, watched: true, paused: true, playing: false, reason: 'ended',
+  });
+  const binding = context.captureLocalWrite();
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  const pending = context.maybeSyncProgress(state, true);
+  await entered;
+  assert.deepEqual(posts, []);
+  releaseSearch();
+  await pending;
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].command, 'complete');
+  assert.equal(posts[0].episode, 12);
+  assert.equal(posts[0].position_sec, 1200);
 });
 
 test('actual controller explicit start uses one immutable admission and fresh snapshot, not receipt', async () => {
@@ -1888,8 +2463,8 @@ test('actual controller clear drains entered journal persistence and rejects old
   assert.deepEqual(posts, [], 'invalidated admission never starts network mutation');
 });
 
-test('actual progress and auto-mark require strict owner-bound unadopted history', async () => {
-  for (const [name, snapshot, allowed] of [
+test('playback never falls back to legacy writes for history responses', async () => {
+  for (const [name, snapshot] of [
     ['false', adoptionSnapshot(false), true],
     ['true even with zero totals', { ...adoptionSnapshot(true), totals: { started: 0, completed: 0 } }, false],
     ['unsupported', {}, false],
@@ -1912,70 +2487,10 @@ test('actual progress and auto-mark require strict owner-bound unadopted history
     });
     context.activeSyncAccount = async () => ({ userId: 18 });
     const state = adoptionState();
-    await Promise.all([context.maybeSyncProgress(state, true), context.maybeAutoMark(state)]);
+    await Promise.all([context.maybeSyncProgress(state, true), context.refreshCompletionMetadataForPlayback(state)]);
     assert.equal(reads, 1, `${name}: producers share one exact-binding read`);
-    assert.equal(posts.length, allowed ? 2 : 0, `${name}: actual legacy writers`);
+    assert.equal(posts.length, 0, `${name}: no legacy write`);
   }
-});
-
-test('progress conflict fences auto-mark already awaiting the old status read', async () => {
-  let release; let entered;
-  const blocked = new Promise((resolve) => { release = resolve; });
-  const waiting = new Promise((resolve) => { entered = resolve; });
-  const posts = [];
-  const { context } = loadServiceWorker({ fetchImpl: async (url, options) => {
-    if (new URL(url).pathname === '/api/anime/status.php' && options.method !== 'POST') {
-      entered(); await blocked;
-      return { ok: true, status: 200, json: async () => ({ success: true, data: { status: null } }) };
-    }
-    if (options.method === 'POST') posts.push(url);
-    return { ok: false, status: 409, json: async () => ({ error: 'history_adopted' }) };
-  } });
-  context.activeSyncAccount = async () => ({ userId: 18 });
-  const state = adoptionState();
-  const marking = context.maybeAutoMark(state);
-  await waiting;
-  await context.maybeSyncProgress(state, true);
-  release(); await marking;
-  assert.equal(posts.length, 1);
-  assert.ok(posts[0].includes('/progress.php'), 'status POST must not cross the observed adoption fence');
-});
-
-test('actual status conflict cannot be crossed by a queued progress admission continuation', async () => {
-  const violations = [];
-  for (let microtaskDelay = 0; microtaskDelay < 12; microtaskDelay++) {
-    let release; let entered;
-    const blocked = new Promise((resolve) => { release = resolve; });
-    const waiting = new Promise((resolve) => { entered = resolve; });
-    let state; let binding;
-    const { context } = loadServiceWorker({ fetchImpl: async (url, options) => {
-      if (new URL(url).pathname === '/api/anime/status.php') {
-        if (options.method !== 'POST') return {
-          ok: true, status: 200, json: async () => ({ success: true, data: { status: null } }),
-        };
-        entered(); await blocked;
-        return { ok: false, status: 409, json: async () => ({ error: 'history_adopted' }) };
-      }
-      if (options.method === 'POST'
-        && !context.legacyWatchWriteStillAllowed(context.captureProgressEvent(state), binding, 18)) {
-        violations.push(microtaskDelay);
-      }
-      return { ok: true, status: 204, json: async () => null };
-    } });
-    context.activeSyncAccount = async () => ({ userId: 18 });
-    state = adoptionState(); binding = context.captureLocalWrite();
-    await context.readWatchHistory(context.captureProgressEvent(state), binding, 18);
-    const marking = context.maybeAutoMark(state, binding);
-    await waiting;
-    const progress = context.maybeSyncProgress(state, true, binding);
-    const settleAfter = (remaining) => {
-      if (remaining === 0) release();
-      else queueMicrotask(() => settleAfter(remaining - 1));
-    };
-    settleAfter(microtaskDelay);
-    await Promise.all([marking, progress]);
-  }
-  assert.deepEqual(violations, [], 'no actual progress POST after the shared admission has closed');
 });
 
 test('popup history survives a player update without authorizing a stale progress event', async () => {
@@ -2018,29 +2533,6 @@ test('overlapping popup history refreshes share the same live read', async () =>
   assert.deepEqual(snapshots.map(snapshot => snapshot?.history_adopted), [false, false]);
   await context.readWatchHistory(event, binding, 18, true);
   assert.equal(reads, 2, 'refresh after completion still fetches a new snapshot');
-});
-
-test('server conflict closes cached false adoption until explicit fresh read', async () => {
-  let reads = 0; let posts = 0;
-  const { context } = loadServiceWorker({
-    historyFetchImpl: async () => { reads++; return { ok: true, status: 200, json: async () => adoptionSnapshot(false) }; },
-    fetchImpl: async (_url, options) => {
-      if (options.method === 'POST') posts++;
-      return { ok: false, status: 409, json: async () => ({ error: 'history_adopted' }) };
-    },
-  });
-  context.activeSyncAccount = async () => ({ userId: 18 });
-  const state = adoptionState();
-  await context.maybeSyncProgress(state, true);
-  state.player.currentTime = 1100;
-  await context.maybeSyncProgress(state, true);
-  assert.equal(posts, 1, 'no next-media-tick retry after adoption conflict');
-  assert.equal(reads, 1, 'no automatic history polling after conflict');
-  const event = context.captureProgressEvent(state);
-  await context.readWatchHistory(event, context.captureLocalWrite(), 18, true);
-  await context.maybeSyncProgress(state, true);
-  assert.equal(reads, 2);
-  assert.equal(posts, 2, 'explicit read is required; actual server fence still decides the write');
 });
 
 test('delayed adoption read cannot authorize a changed document or manual match', async () => {
@@ -2288,13 +2780,18 @@ test('queued progress cannot substitute a replacement anime and player', async (
 
 test('stable queued identity uses the event media values captured before the queue', async () => {
   const sent = [];
-  const { context } = loadServiceWorker({ fetchImpl: async (_url, options) => {
-    sent.push(JSON.parse(options.body));
-    return { ok: true, status: 200, json: async () => ({}) };
-  } });
-  context.activeSyncAccount = async () => ({ userId: 18 });
-  const state = { sourceOrigin: 'https://source.example', match: { status: 'ok', exact: true, animeId: 101 },
-    player: { playbackStarted: true, episode: 1, currentTime: 10, duration: 1200, voice: 'Original' } };
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome } = loadServiceWorker({
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') sent.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+    fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+  });
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(10, Date.now(), { voice: 'Original' });
+  await context.loadWatchController(context.captureProgressEvent(state), context.captureLocalWrite(), 18);
   const queued = context.maybeSyncProgress(state, true);
   state.player.currentTime = 250;
   state.player.voice = 'Later';
@@ -2304,23 +2801,32 @@ test('stable queued identity uses the event media values captured before the que
   assert.equal(sent[0].voice, 'Original');
 });
 
-test('late progress ACK after actual clear cannot recreate resume cache', async () => {
+test('late cycle progress ACK after local clear cannot recreate the journal', async () => {
   let resolvePost;
   const response = new Promise((resolve) => { resolvePost = resolve; });
   let enteredPost;
   const entered = new Promise((resolve) => { enteredPost = resolve; });
-  const { context, storage } = loadServiceWorker({ fetchImpl: async () => {
-    enteredPost();
-    return response;
-  } });
-  context.activeSyncAccount = async () => ({ userId: 18 });
-  const state = { sourceOrigin: 'https://source.example', match: { status: 'ok', exact: true, animeId: 101 },
-    player: { playbackStarted: true, episode: 1, currentTime: 10, duration: 1200 } };
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome, storage } = loadServiceWorker({
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') { enteredPost(); return response; }
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+    fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+  });
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(10, Date.now());
+  const binding = context.captureLocalWrite();
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
   const queued = context.maybeSyncProgress(state, true);
   await entered;
-  assert.equal((await context.handlePopupRequest({ type: 'popup-delete-local-data' })).status, 200);
-  resolvePost({ ok: true, status: 200, json: async () => ({}) });
+  const clearing = context.handlePopupRequest({ type: 'popup-delete-local-data' });
+  while (context.localWriteCurrent(binding)) await new Promise(setImmediate);
+  resolvePost({ ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+    anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) });
   await queued;
+  assert.equal((await clearing).status, 200);
   assert.deepEqual(await storage.local.get(null), {});
 });
 
@@ -2560,7 +3066,7 @@ test('metadata response for a replaced player cannot publish or write completion
     match: { status: 'ok', exact: true, animeId: 101, completionMetadataReady: false },
     player: { episode: 12, watched: true, currentTime: 1200, duration: 1200 } };
   const originalMatch = state.match;
-  const pending = context.maybeAutoMark(state);
+  const pending = context.refreshCompletionMetadataForPlayback(state);
   await entered;
   state.player = { episode: 1, watched: false, currentTime: 10, duration: 1200 };
   releaseResolve({ status: 'ok', exact: true, animeId: 101, completionMetadataReady: true,
@@ -2571,23 +3077,34 @@ test('metadata response for a replaced player cannot publish or write completion
   assert.equal(vm.runInContext("completionMetadataRefreshedInSession.has('101:12')", context), false);
 });
 
-test('observed account replacement invalidates a late progress ACK', async () => {
+test('observed account replacement prevents publishing a late cycle progress ACK', async () => {
   let releasePost;
   const delayed = new Promise((resolve) => { releasePost = resolve; });
   let enteredPost;
   const entered = new Promise((resolve) => { enteredPost = resolve; });
-  const { context, storage } = loadServiceWorker({ fetchImpl: async () => { enteredPost(); return delayed; } });
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome, storage } = loadServiceWorker({
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') { enteredPost(); return delayed; }
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+    fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+  });
   const session = (id) => ({ ok: true, payload: { success: true, user: { id } } });
   context.noteSessionIdentity(session(18));
-  context.activeSyncAccount = async () => ({ userId: 18 });
-  const state = { sourceOrigin: 'https://anime.example', match: { status: 'ok', exact: true, animeId: 101 },
-    player: { playbackStarted: true, episode: 1, currentTime: 10, duration: 1200 } };
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(10, Date.now());
+  await context.loadWatchController(context.captureProgressEvent(state), context.captureLocalWrite(), 18);
   const pending = context.maybeSyncProgress(state, true);
   await entered;
   context.noteSessionIdentity(session(19));
-  releasePost({ ok: true, status: 204, json: async () => null });
+  releasePost({ ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+    anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) });
   await pending;
-  assert.equal((await storage.local.get('resume-bulk'))['resume-bulk'], undefined);
+  const record = (await storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'];
+  assert.equal(record.acknowledged, false);
+  assert.equal(state.progressSync, undefined);
 });
 
 test('late taste response cannot repopulate a cache after clear', async () => {
@@ -2615,32 +3132,6 @@ test('a distinct concurrent control cannot borrow the first control success', as
   assert.equal(secondRan, false);
 });
 
-test('same-key auto mark can continue after an invalidated operation settles', async () => {
-  const sent = [];
-  const { context } = loadServiceWorker({ fetchImpl: async (_url, options) => {
-    sent.push(options?.method || 'GET');
-    return { ok: true, status: 200, json: async () => ({ success: true, data: { status: null } }) };
-  } });
-  let enter;
-  const entered = new Promise((resolve) => { enter = resolve; });
-  let release;
-  const delayed = new Promise((resolve) => { release = resolve; });
-  let accounts = 0;
-  context.activeSyncAccount = async () => { accounts++; if (accounts === 1) { enter(); await delayed; } return { userId: 18 }; };
-  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 18 } } });
-  const state = { recognition: { title: 'Retry Anime' }, sourceOrigin: 'https://anime.example',
-    match: { status: 'ok', exact: true, animeId: 101, type: 'TV', totalEpisodes: 12,
-      releaseStatus: 'FINISHED', completionMetadataReady: true }, player: { episode: 2, watched: true } };
-  const old = context.maybeAutoMark(state);
-  await entered;
-  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
-  release(); await old;
-  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 18 } } });
-  await context.maybeAutoMark(state);
-  assert.equal(accounts, 2);
-  assert.deepEqual(sent, ['GET', 'POST']);
-});
-
 test('old metadata cleanup cannot release a new same-key reservation', async () => {
   const { context } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_network'); } });
   const releases = [];
@@ -2651,10 +3142,10 @@ test('old metadata cleanup cannot release a new same-key reservation', async () 
     player: { episode: 12, watched: true } };
   const waitForEntry = () => new Promise((resolve) => entered.push(resolve));
   const firstEntered = waitForEntry();
-  const first = context.maybeAutoMark(state); await firstEntered;
+  const first = context.refreshCompletionMetadataForPlayback(state); await firstEntered;
   await context.handlePopupRequest({ type: 'popup-delete-local-data' });
   const secondEntered = waitForEntry();
-  const second = context.maybeAutoMark(state);
+  const second = context.refreshCompletionMetadataForPlayback(state);
   // One queued turn is enough to inspect admission: no timeout is the oracle.
   await new Promise((resolve) => setImmediate(resolve));
   try {
@@ -2663,7 +3154,7 @@ test('old metadata cleanup cannot release a new same-key reservation', async () 
     const reservation = vm.runInContext("completionMetadataRefreshInFlight.get('101:12')", context);
     releases[0]({ status: 'error' }); await first;
     assert.equal(vm.runInContext("completionMetadataRefreshInFlight.get('101:12')", context), reservation);
-    await context.maybeAutoMark(state);
+    await context.refreshCompletionMetadataForPlayback(state);
     assert.equal(releases.length, 2, 'concurrent current-epoch attempt must collapse');
   } finally {
     releases.forEach((release) => release({ status: 'error' }));
@@ -2672,7 +3163,7 @@ test('old metadata cleanup cannot release a new same-key reservation', async () 
   assert.equal(vm.runInContext('completionMetadataRefreshInFlight.size', context), 0);
 });
 
-test('tab close restores its own persisted state after a worker restart', async () => {
+test('tab close cleans persisted state without uploading stale playback after a worker restart', async () => {
   const sent = [];
   const { context, storage } = loadServiceWorker({ fetchImpl: async (_url, options) => {
     sent.push(JSON.parse(options.body)); return { ok: true, status: 204, json: async () => null };
@@ -2683,10 +3174,47 @@ test('tab close restores its own persisted state after a worker restart', async 
     match: { status: 'ok', exact: true, animeId: 101 },
     player: { playbackStarted: true, episode: 1, currentTime: 10, duration: 1200 } } });
   await context.finalizeRemovedTab(5);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].anime_id, 101);
-  assert.equal(sent[0].position_sec, 10);
+  assert.equal(sent.length, 0);
   assert.equal((await storage.session.get('tab:5'))['tab:5'], undefined);
+});
+
+for (const restart of [false, true]) test('tab close saves an attested observation '+ (restart ? 'after worker restart' : 'in the same worker'), async () => {
+  const posts = [];
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const workerOptions = {
+    fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') {
+        posts.push(JSON.parse(options.body));
+        return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+          anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+      }
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+  };
+  let { context, chrome, storage } = loadServiceWorker(workerOptions);
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(15, Date.now());
+  state.progressSync = { key: '101:1', at: Date.now(), position: 10 };
+  await context.loadWatchController(context.captureProgressEvent(state), context.captureLocalWrite(), 18);
+  await context.maybeSyncProgress(state, false);
+  assert.deepEqual(posts, [], 'periodic throttling retained the next exact live observation');
+  if (restart) {
+    await storage.session.set({ 'tab:71': JSON.parse(JSON.stringify(state)) });
+    ({ context, chrome, storage } = loadServiceWorker({ ...workerOptions,
+      localStorage: storage.local, sessionStorage: storage.session }));
+    context.activeSyncAccount = async () => ({ userId: 18 });
+  } else {
+    context.invalidateWatchController();
+  }
+  chrome.tabs.sendMessage = () => { throw Error('closed_document'); };
+  await context.finalizeRemovedTab(71);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].command, 'progress');
+  assert.equal(posts[0].cycle_id, controllerCycleId);
+  assert.equal(posts[0].position_sec, 15);
+  assert.equal((await storage.session.get('tab-close-progress:71'))['tab-close-progress:71'], undefined);
 });
 
 test('tab close cannot adopt another tab ID stored under its key', async () => {
@@ -2698,38 +3226,6 @@ test('tab close cannot adopt another tab ID stored under its key', async () => {
     player: { playbackStarted: true, episode: 1, currentTime: 10, duration: 1200 } } });
   await context.finalizeRemovedTab(5);
   assert.equal(authorizations, 0);
-});
-
-test('concurrent same-key auto-mark attempts keep a single current reservation', async () => {
-  const { context } = loadServiceWorker({ fetchImpl: async () => ({ ok: true, status: 200,
-    json: async () => ({ success: true, data: { status: 'watching' } }) }) });
-  let authorizations = 0;
-  context.activeSyncAccount = async () => { authorizations++; return { userId: 18 }; };
-  const state = { recognition: { title: 'Concurrent Anime' }, sourceOrigin: 'https://anime.example',
-    match: { status: 'ok', exact: true, animeId: 101, type: 'TV', totalEpisodes: 12,
-      releaseStatus: 'FINISHED', completionMetadataReady: true }, player: { episode: 2, watched: true } };
-  await Promise.all([context.maybeAutoMark(state), context.maybeAutoMark(state)]);
-  assert.equal(authorizations, 1);
-  assert.equal(vm.runInContext('autoMarkInFlight.size', context), 0);
-});
-
-test('a successful old-account mark cannot suppress the new account same-key check', async () => {
-  let reads = 0;
-  const { context } = loadServiceWorker({ fetchImpl: async (_url, options) => {
-    if (options?.method !== 'POST') reads++;
-    return { ok: true, status: 200, json: async () => ({ success: true, data: { status: 'watching' } }) };
-  } });
-  let userId = 18;
-  context.activeSyncAccount = async () => ({ userId });
-  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: userId } } });
-  const state = { recognition: { title: 'Account Anime' }, sourceOrigin: 'https://anime.example',
-    match: { status: 'ok', exact: true, animeId: 101, type: 'TV', totalEpisodes: 12,
-      releaseStatus: 'FINISHED', completionMetadataReady: true }, player: { episode: 2, watched: true } };
-  await context.maybeAutoMark(state);
-  userId = 19;
-  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: userId } } });
-  await context.maybeAutoMark(state);
-  assert.equal(reads, 2);
 });
 
 test('session response binds the newly shown account to a fresh popup capability', async () => {
@@ -2776,7 +3272,7 @@ test('guest session refresh keeps local clear available in the actual popup acco
   assert.equal((await storage.local.get('sentinel')).sentinel, undefined);
 });
 
-test('first manual sync after worker restart admits production-shaped persisted tab state', async () => {
+test('manual sync after worker restart requires a verifiable live document', async () => {
   const sent = [];
   const { context, storage } = loadServiceWorker({ fetchImpl: async (_url, options) => {
     sent.push(JSON.parse(options.body)); return { ok: true, status: 204, json: async () => null };
@@ -2788,10 +3284,8 @@ test('first manual sync after worker restart admits production-shaped persisted 
     player: { playbackStarted: true, episode: 1, currentTime: 10, duration: 1200 } } });
   const response = await context.syncPopupCurrent({ tabId: 5, expectedUserId: 18 });
   assert.equal(response.status, 200);
-  assert.equal(response.payload.progressSynced, true);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].anime_id, 101);
-  assert.equal(sent[0].position_sec, 10);
+  assert.equal(response.payload.progressSynced, false);
+  assert.equal(sent.length, 0);
 });
 
 test('popup recovery rejects a persisted state belonging to a different native tab', async () => {
@@ -3468,16 +3962,17 @@ test('same-episode tick retains scoped forced metadata without writing the old m
   const state = terminalEpisodeState();
   state.player.currentTime = 260;
   const originalMatch = state.match;
-  const pending = context.maybeAutoMark(state);
+  const pending = context.refreshCompletionMetadataForPlayback(state);
   await entered;
   state.player = { ...state.player, currentTime: 261 };
   releaseSearch();
   await pending;
   assert.equal(state.match, originalMatch, 'old observation does not publish');
   assert.equal(statusWrites(transport.calls).length, 0, 'old media cannot write');
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
   assert.equal(transport.searchAttempts(), 1, 'next current observation consumes this forced result');
-  assert.equal(statusWrites(transport.calls).length, 1);
+  assert.equal(state.match.completionMetadataReady, true);
+  assert.equal(statusWrites(transport.calls).length, 0, 'metadata refresh has no status side effect');
 });
 
 test('completion metadata freshness cannot be borrowed by another stale state', async () => {
@@ -3496,8 +3991,8 @@ test('completion metadata freshness cannot be borrowed by another stale state', 
   await bindSyncAccount(storage);
   const first = terminalEpisodeState();
   const second = terminalEpisodeState();
-  await context.maybeAutoMark(first);
-  await context.maybeAutoMark(second);
+  await context.refreshCompletionMetadataForPlayback(first);
+  await context.refreshCompletionMetadataForPlayback(second);
   assert.equal(statusWrites(transport.calls).length, 0, 'both states must consume fresh ONGOING metadata');
   assert.equal(second.match.releaseStatus, 'ONGOING');
   assert.equal(searches, 2, 'independent state cannot borrow a boolean freshness proof');
@@ -3517,7 +4012,7 @@ for (const change of ['episode', 'document', 'rematch', 'account']) {
     context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 7 } } });
     const state = terminalEpisodeState();
     state.topDocumentId = 'document-a';
-    const pending = context.maybeAutoMark(state);
+    const pending = context.refreshCompletionMetadataForPlayback(state);
     await entered;
     if (change === 'episode') state.player = { ...state.player, episode: 1 };
     if (change === 'document') state.topDocumentId = 'document-b';
@@ -3540,7 +4035,7 @@ test('maybeAutoMark does not complete from stale cache when forced refresh fails
   await bindSyncAccount(storage);
   const state = terminalEpisodeState();
 
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
 
   assert.equal(state.autoMark, undefined);
   assert.equal(statusWrites(calls).length, 0, 'no completed write from stale metadata');
@@ -3556,7 +4051,7 @@ test('maybeAutoMark does not complete from stale cache when forced refresh fails
   );
 
   const callsAfterFirstAttempt = calls.length;
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
   assert.equal(
     calls.length,
     callsAfterFirstAttempt,
@@ -3564,14 +4059,14 @@ test('maybeAutoMark does not complete from stale cache when forced refresh fails
   );
 });
 
-test('maybeAutoMark completes after the bounded retry gets fresh metadata', async () => {
+test('completion metadata becomes ready after a successful bounded retry', async () => {
   const { fetchImpl, calls, searchAttempts } = completionFetch({ failSearchCount: 1 });
   const { context, storage } = loadServiceWorker({ fetchImpl });
   await seedStaleCache({ context, storage });
   await bindSyncAccount(storage);
   const state = terminalEpisodeState();
 
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
 
   assert.equal(searchAttempts(), 1);
   assert.equal(statusWrites(calls).length, 0);
@@ -3580,11 +4075,11 @@ test('maybeAutoMark completes after the bounded retry gets fresh metadata', asyn
   // Advance only the internal retry/backoff clocks; production still waits
   // for the existing 120-second bounded retry window.
   vm.runInContext("searchBackoffUntil = 0; completionMetadataRefreshRetryAt['42:12'] = 0", context);
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
 
   assert.equal(searchAttempts(), 2);
-  assert.equal(statusWrites(calls).length, 1);
-  assert.equal(state.autoMark?.status, 'completed');
+  assert.equal(statusWrites(calls).length, 0);
+  assert.equal(state.match.completionMetadataReady, true);
   assert.equal(
     vm.runInContext("completionMetadataRefreshedInSession.has('42:12')", context),
     true,
@@ -3604,7 +4099,7 @@ test('maybeAutoMark does not complete from stale cache during global backoff', a
 
   const state = terminalEpisodeState();
   const callsBeforeBackoff = calls.length;
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
 
   assert.equal(state.autoMark, undefined);
   assert.equal(statusWrites(calls).length, 0);
@@ -3619,7 +4114,7 @@ test('maybeAutoMark does not complete from stale cache during global backoff', a
   );
 });
 
-test('maybeAutoMark completes when the forced refresh returns fresh finished metadata', async () => {
+test('forced refresh makes finished metadata available to the cycle command', async () => {
   const calls = [];
   async function fetchImpl(url, init) {
     calls.push({ url, init });
@@ -3657,16 +4152,11 @@ test('maybeAutoMark completes when the forced refresh returns fresh finished met
   const state = terminalEpisodeState();
   state.match = { ...staleCompletedMatch(), releaseStatus: 'ONGOING' };
 
-  await context.maybeAutoMark(state);
+  await context.refreshCompletionMetadataForPlayback(state);
 
-  const writes = statusWrites(calls);
-  assert.equal(writes.length, 1, 'fresh FINISHED metadata completes the title');
-  assert.deepEqual(JSON.parse(writes[0].init.body), {
-    anime_id: 42,
-    status: 'completed',
-    expected_user_id: 7,
-  });
-  assert.equal(state.autoMark?.status, 'completed');
+  assert.equal(statusWrites(calls).length, 0);
+  assert.equal(state.match.releaseStatus, 'FINISHED');
+  assert.equal(state.match.completionMetadataReady, true);
 });
 
 test('non-forceRefresh still falls back to a stale cache during global backoff', async () => {
@@ -4221,15 +4711,19 @@ test('revoked privacy consent blocks popup search and every account write gate',
   });
 
   const search = await context.popupSearchAnime('Три тысячи лет практики ци');
-  await context.maybeAutoMark(terminalEpisodeState());
+  await context.refreshCompletionMetadataForPlayback(terminalEpisodeState());
 
   assert.equal(search.status, 403);
   assert.equal(search.payload.error, 'privacy_consent_required');
   assert.equal(calls.length, 0);
 });
 
-test('manual selection immediately syncs current progress and terminal status', async () => {
+test('manual selection immediately completes the selected active cycle with the live position', async () => {
   const calls = [];
+  const posts = [];
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.requested_anime_id = snapshot.effective_anime_id = snapshot.start_anime_id = 19119;
+  snapshot.start_state.anime_id = snapshot.origins[0].anime_id = snapshot.foreground.anime_id = 19119;
   async function fetchImpl(url, init) {
     calls.push({ url, init });
     if (url.includes('/api/search')) {
@@ -4263,118 +4757,39 @@ test('manual selection immediately syncs current progress and terminal status', 
     }
     return { ok: false, status: 404, json: async () => ({}) };
   }
-  const { context, storage } = loadServiceWorker({ fetchImpl });
-  await bindSyncAccount(storage);
-  vm.runInContext(`stateByTab['5'] = {
-    recognition: { title: '3000 лет практики ци' },
-    sourceOrigin: 'https://anime.example',
-    player: {
-      watched: true,
-      playbackStarted: true,
-      episode: 16,
-      currentTime: 1260,
-      duration: 1260,
-      voice: 'АниСтар',
+  const { context, chrome } = loadServiceWorker({ fetchImpl, historyFetchImpl: async (_url, options) => {
+    if (options.method === 'POST') {
+      posts.push(JSON.parse(options.body));
+      snapshot.start_state.version++;
+      snapshot.start_state.current = null;
+      snapshot.foreground.cycle_id = null;
+      snapshot.foreground.generation++;
+      snapshot.origins = [];
+      snapshot.totals.open = snapshot.page.origins_total = 0;
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 19119, foreground: snapshot.foreground, state: snapshot.start_state }) };
     }
-  }`, context);
+    return { ok: true, status: 200, json: async () => snapshot };
+  } });
+  const { state } = prepareController(context, chrome);
+  state.recognition = { title: '3000 лет практики ци' };
+  state.player = naturalPlayer(1260, Date.now(), {
+    watched: true, episode: 16, duration: 1260, voice: 'АниСтар',
+  });
 
   const response = await context.bindPopupAnime({
-    tabId: 5,
+    tabId: 71,
     animeId: 19119,
     query: 'Три тысячи лет практики ци',
   });
 
   assert.equal(response.ok, true);
-  const progressWrites = calls.filter((call) => call.url.includes('/api/extension/progress.php')
-    && call.init?.method === 'POST');
-  const statusWritesForSelection = statusWrites(calls);
-  assert.equal(progressWrites.length, 1);
-  assert.equal(statusWritesForSelection.length, 1);
-  assert.equal(JSON.parse(progressWrites[0].init.body).anime_id, 19119);
-  assert.equal(JSON.parse(statusWritesForSelection[0].init.body).status, 'completed');
-});
-
-test('manual sync uses completed local history when a reloaded player is waiting to continue', async () => {
-  const calls = [];
-  async function fetchImpl(url, init) {
-    calls.push({ url, init });
-    if (url.includes('/api/search')) {
-      return { ok: true, status: 200, json: async () => ({ data: [{
-        id: 19119,
-        title: 'Three Thousand Years of Qi Practice',
-        slug: 'three-thousand-years-of-qi-practice',
-        year: 2022,
-        type: 'ONA',
-        episodes: 16,
-        release_status: 'FINISHED',
-      }] }) };
-    }
-    if (url.includes('/api/auth/session-info.php')) {
-      return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 7 } }) };
-    }
-    if (url.includes('/api/extension/progress.php')) {
-      return { ok: true, status: 204, json: async () => null };
-    }
-    if (url.includes('/api/anime/status.php')) {
-      return init?.method === 'POST'
-        ? { ok: true, status: 200, json: async () => ({ success: true }) }
-        : { ok: true, status: 200, json: async () => ({ success: true, data: { status: null } }) };
-    }
-    return { ok: false, status: 404, json: async () => ({}) };
-  }
-  const { context, storage } = loadServiceWorker({ fetchImpl });
-  await bindSyncAccount(storage);
-  await storage.local.set({
-    'watch-history': {
-      records: {
-        'three thousand years of qi practice::16': {
-          title: 'Three Thousand Years of Qi Practice',
-          episode: 16,
-          position: 1260,
-          duration: 1260,
-          progress: 1,
-          completed: true,
-          voice: 'AniStar',
-          lastWatchedAt: Date.now() - 60_000,
-        },
-      },
-      days: {},
-    },
-  });
-  vm.runInContext(`stateByTab['5'] = {
-    tabId: 5,
-    recognition: { title: 'Three Thousand Years of Qi Practice' },
-    sourceOrigin: 'https://anime.example',
-    match: {
-      status: 'ok', exact: true, animeId: 19119,
-      query: 'Three Thousand Years of Qi Practice',
-      title: 'Three Thousand Years of Qi Practice',
-      type: 'ONA', totalEpisodes: 16, releaseStatus: 'FINISHED',
-      completionMetadataReady: true, resolvedAt: Date.now()
-    },
-    player: { player: 'iframe-shell', episode: 16, playbackStarted: false }
-  }`, context);
-
-  const confirmation = await context.syncPopupCurrent({ tabId: 5, expectedUserId: 7 });
-  assert.equal(confirmation.payload.confirmationRequired, true);
-  assert.equal(calls.some((call) => call.init?.method === 'POST'), false);
-  const response = await context.syncPopupCurrent({
-    tabId: 5,
-    expectedUserId: 7,
-    confirmLegacyHistory: true,
-  });
-  const progressWrite = calls.find((call) => call.url.includes('/api/extension/progress.php')
-    && call.init?.method === 'POST');
-  const statusWrite = statusWrites(calls)[0];
-
-  assert.equal(response.ok, true);
-  assert.equal(response.payload.progressSynced, true);
-  assert.equal(response.payload.statusSynced, true);
-  assert.equal(JSON.parse(progressWrite.init.body).episode, 16);
-  assert.equal(JSON.parse(progressWrite.init.body).position_sec, 1260);
-  assert.equal(JSON.parse(statusWrite.init.body).status, 'completed');
-  const migratedHistory = (await storage.local.get('watch-history'))['watch-history'];
-  assert.equal(migratedHistory.records['three thousand years of qi practice::16'].animeId, 19119);
+  assert.equal(calls.filter((call) => call.init?.method === 'POST').length, 0);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].command, 'complete');
+  assert.equal(posts[0].anime_id, 19119);
+  assert.equal(posts[0].episode, 16);
+  assert.equal(posts[0].position_sec, 1260);
 });
 
 test('manual sync reports no writes when neither live nor saved progress is available', async () => {
@@ -4465,150 +4880,82 @@ test('manual sync never reuses a same-title history record bound to another anim
   assert.equal(selected, null);
 });
 
-test('manual sync sends a pre-bound full-length movie history record without an episode', async () => {
-  const calls = [];
-  const { context, storage } = loadServiceWorker({ fetchImpl: async (url, init) => {
-    calls.push({ url, init });
-    if (url.includes('/api/auth/session-info.php')) {
-      return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 7 } }) };
-    }
-    if (url.includes('/api/extension/progress.php')) {
-      return { ok: true, status: 204, json: async () => null };
-    }
-    return { ok: false, status: 404, json: async () => ({}) };
-  } });
-  await bindSyncAccount(storage);
-  await storage.local.set({
-    'watch-history': {
-      records: {
-        'history movie::full': {
-          animeId: 42,
-          episode: null,
-          position: 600,
-          duration: 1200,
-          completed: false,
-          lastWatchedAt: 2000,
-        },
+for (const [label, episode] of [['saved movie', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12], ['paused live episode', 5]]) {
+  test(`manual sync seeds the first cycle from a ${label} position`, async () => {
+    const posts = [];
+    let snapshot = completeControllerSnapshot();
+    const { context, chrome, storage } = loadServiceWorker({
+      fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+      historyFetchImpl: async (_url, options) => {
+        if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+        const request = JSON.parse(options.body);
+        posts.push(request);
+        if (request.command === 'start' && request.finish === true) {
+          snapshot = completeControllerSnapshot();
+          snapshot.history_adopted = true;
+          snapshot.foreground.generation = snapshot.start_state.version = 1;
+        } else if (request.command === 'start') {
+          snapshot = completeControllerSnapshot(true);
+          Object.assign(snapshot.start_state.current, {
+            episode: request.episode, position_sec: request.position_sec,
+            duration_sec: request.duration_sec, voice: request.voice,
+          });
+        } else throw Error('unexpected_command');
+        return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+          anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
       },
-      days: {},
+    });
+    const { state } = prepareController(context, chrome);
+    const live = episode === 5;
+    state.player = live ? naturalPlayer(120, Date.now(), { episode, paused: true, playing: false, voice: 'Live' })
+      : { player: 'iframe-shell', episode, playbackStarted: false };
+    if (episode === null) state.match.type = 'MOVIE';
+    const position = episode === null ? 600 : live || label === 'saved unfinished repeat' ? 120 : 1200;
+    await storage.local.set({ 'watch-history': { records: {
+      [`known anime::${episode ?? 'full'}`]: { title: 'Known anime',
+        ...(episode === null ? { animeId: 101 } : {}), episode, position, duration: 1200,
+        completed: episode !== null, voice: 'Saved', lastWatchedAt: Date.now() },
+    }, days: {} } });
+    if (episode === 12) {
+      const confirmation = await context.syncPopupCurrent({ tabId: 71, expectedUserId: 18 });
+      assert.equal(confirmation.payload.confirmationRequired, true);
+      assert.equal(posts.length, 0);
+    }
+    const result = await context.syncPopupCurrent({ tabId: 71, expectedUserId: 18, confirmLegacyHistory: true });
+    assert.equal(result.payload.writeFailed, false);
+    assert.equal(result.payload.progressSynced, true);
+    assert.deepEqual(posts.map(request => request.command), ['start']);
+    assert.equal(posts[0].finish, label === 'saved terminal episode' ? true : undefined);
+    assert.equal(posts[0].episode, episode);
+    assert.equal(posts[0].position_sec, position);
+    assert.equal(posts[0].voice, live ? 'Live' : 'Saved');
+  });
+}
+test('manual sync reports a failed cycle write and preserves the pending command', async () => {
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const posts = [];
+  const { context, chrome, storage } = loadServiceWorker({
+    fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') {
+        posts.push(JSON.parse(options.body));
+        return { ok: false, status: 503, json: async () => ({ error: 'temporary' }) };
+      }
+      return { ok: true, status: 200, json: async () => snapshot };
     },
   });
-  vm.runInContext(`stateByTab['5'] = {
-    recognition: { title: 'History Movie' },
-    sourceOrigin: 'https://anime.example',
-    match: { status: 'ok', exact: true, animeId: 42, type: 'MOVIE' },
-    player: { player: 'iframe-shell', playbackStarted: false }
-  }`, context);
-
-  const response = await context.syncPopupCurrent({ tabId: 5, expectedUserId: 7 });
-  const progressWrite = calls.find((call) => call.url.includes('/api/extension/progress.php')
-    && call.init?.method === 'POST');
-
-  assert.equal(response.payload.progressSynced, true);
-  assert.equal(JSON.parse(progressWrite.init.body).episode, null);
-  assert.equal(JSON.parse(progressWrite.init.body).position_sec, 600);
-});
-
-test('manual sync prefers a usable live player over completed saved history', async () => {
-  const calls = [];
-  const { context, storage } = loadServiceWorker({ fetchImpl: async (url, init) => {
-    calls.push({ url, init });
-    if (url.includes('/api/auth/session-info.php')) {
-      return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 7 } }) };
-    }
-    if (url.includes('/api/extension/progress.php')) {
-      return { ok: true, status: 204, json: async () => null };
-    }
-    return { ok: false, status: 404, json: async () => ({}) };
-  } });
-  await bindSyncAccount(storage);
-  await storage.local.set({
-    'watch-history': {
-      records: {
-        'rewatch anime::12': {
-          animeId: 42,
-          episode: 12,
-          position: 1260,
-          duration: 1260,
-          completed: true,
-          lastWatchedAt: 1000,
-        },
-      },
-      days: {},
-    },
-  });
-  vm.runInContext(`stateByTab['5'] = {
-    recognition: { title: 'Rewatch Anime' },
-    sourceOrigin: 'https://anime.example',
-    match: { status: 'ok', exact: true, animeId: 42 },
-    player: {
-      player: 'html5', episode: 12, playbackStarted: true,
-      currentTime: 300, duration: 1260, watched: false
-    }
-  }`, context);
-
-  const response = await context.syncPopupCurrent({ tabId: 5, expectedUserId: 7 });
-  const progressWrite = calls.find((call) => call.url.includes('/api/extension/progress.php')
-    && call.init?.method === 'POST');
-
-  assert.equal(response.payload.progressSynced, true);
-  assert.equal(response.payload.statusSynced, false);
-  assert.equal(JSON.parse(progressWrite.init.body).position_sec, 300);
-  assert.equal(statusWrites(calls).length, 0);
-});
-
-test('manual sync reports a failed eligible write instead of no new data', async () => {
-  const calls = [];
-  const { context, storage } = loadServiceWorker({ fetchImpl: async (url, init) => {
-    calls.push({ url, init });
-    if (url.includes('/api/auth/session-info.php')) {
-      return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 7 } }) };
-    }
-    if (url.includes('/api/extension/progress.php')) {
-      return { ok: false, status: 500, json: async () => ({ error: 'temporary' }) };
-    }
-    if (url.includes('/api/anime/status.php')) {
-      return { ok: true, status: 200, json: async () => ({
-        success: true,
-        data: { status: 'completed' },
-      }) };
-    }
-    return { ok: false, status: 404, json: async () => ({}) };
-  } });
-  await bindSyncAccount(storage);
-  await storage.local.set({
-    'watch-history': {
-      records: {
-        'failed sync anime::12': {
-          animeId: 42,
-          episode: 12,
-          position: 1260,
-          duration: 1260,
-          completed: true,
-          lastWatchedAt: 2000,
-        },
-      },
-      days: {},
-    },
-  });
-  vm.runInContext(`stateByTab['5'] = {
-    recognition: { title: 'Failed Sync Anime' },
-    sourceOrigin: 'https://anime.example',
-    match: {
-      status: 'ok', exact: true, animeId: 42, totalEpisodes: 12,
-      releaseStatus: 'FINISHED', completionMetadataReady: true
-    },
-    player: { player: 'iframe-shell', episode: 12, playbackStarted: false }
-  }`, context);
-
-  const response = await context.syncPopupCurrent({ tabId: 5, expectedUserId: 7 });
-
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(120, Date.now(), { episode: 5 });
+  const response = await context.syncPopupCurrent({ tabId: 71, expectedUserId: 18 });
+  assert.equal(response.status, 200);
   assert.equal(response.payload.progressSynced, false);
   assert.equal(response.payload.writeFailed, true);
-  assert.equal(calls.some((call) => call.url.includes('/api/extension/progress.php')
-    && call.init?.method === 'POST'), true);
+  assert.equal(posts.length, 1);
+  const pending = (await storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'];
+  assert.equal(pending.acknowledged, false);
+  assert.equal(pending.request.command_id, posts[0].command_id);
 });
-
 test('history fallback still fails closed for an untrusted source origin', async () => {
   const calls = [];
   const { context, storage } = loadServiceWorker({ fetchImpl: async (url, init) => {

@@ -379,9 +379,13 @@ test('actual cycle renderer retains completion and shows only component tracked 
   snapshot.start_state.lifetime_completed_count = 5;
   await context.run();
   assert.equal(elements.get('watch-completion').textContent, 'watchPreviouslyCompleted', 'unknown tracking totals are not lifetime estimates');
+  snapshot.watchlist_completed = false;
+  await context.run();
+  assert.equal(elements.get('watch-completion').textContent, '', 'cleared manual status does not render historical evidence as completion');
   snapshot.totals = { completed: 1 };
   await context.run();
   assert.equal(elements.get('watch-completion').textContent, 'watchPreviouslyCompleted');
+  delete snapshot.watchlist_completed;
   const retainedCurrent = { ...current, status: 'active', tracked_start_ordinal: 6 };
   snapshot.start_state.lifetime_completed_count = 1;
   snapshot.foreground.cycle_id = 'retained';

@@ -22,14 +22,17 @@
 
     // A movie is an explicit one-shot format contract from AniReko. The
     // caller invokes this only after the media itself crossed the 80% gate.
-    if (type === 'MOVIE') return 'completed';
+    if (type === 'MOVIE') {
+      return releaseStatus === 'FINISHED' && (currentEpisode == null || episode === 1)
+        && (totalEpisodes === null || totalEpisodes === 1) ? 'completed' : 'watching';
+    }
 
     // Catching up with an ongoing title is not completion. Unknown totals or
     // finality fail closed as well: third-party DOM cannot prove "last ep".
     if (releaseStatus !== 'FINISHED' || totalEpisodes === null || episode === null) {
       return 'watching';
     }
-    return episode >= totalEpisodes ? 'completed' : 'watching';
+    return episode === totalEpisodes ? 'completed' : 'watching';
   }
 
   function needsMetadataRefresh(match, currentEpisode) {

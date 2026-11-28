@@ -45,8 +45,12 @@ function releasePopupReads(kind) {
   for (const finish of gate.pending.splice(0)) finish();
 }
 let cycleHistoryEnabled = false;
+let cycleImportEmpty = false;
+let failCycleWrites = false;
 let cycleMovie = false;
 let cycleCompleted = 1;
+let lastCycleCompletion = null;
+let finalPositionReceipt = null;
 let cycleRepairEnabled = false;
 let cycleLoseNextAck = false;
 let cycleLoseSettlementAck = false;
@@ -61,13 +65,13 @@ const cycleHistoryId = '22222222-2222-4222-8222-222222222222';
 const cycleId = '33333333-3333-4333-8333-333333333333';
 function cycleSnapshot(animeId, page = null) {
   const state = { anime_id: animeId, version: cycleVersion, current: cycleCurrent,
-    previously_completed: true, history_before_tracking_unknown: false,
+    previously_completed: !cycleImportEmpty, history_before_tracking_unknown: false,
     lifetime_completed_count: cycleCompleted, tracked_completed_count: cycleCompleted, completed_count_lower_bound: cycleCompleted };
   const snapshot = { user_id: sessionUser.id, requested_anime_id: animeId, effective_anime_id: animeId,
-    history_adopted: cycleHistoryEnabled, readiness: 'ready',
+    history_adopted: cycleHistoryEnabled && !cycleImportEmpty, readiness: 'ready',
     foreground: { anime_id: animeId, generation: cycleGeneration, cycle_id: cycleCurrent?.status === 'active' ? cycleId : null },
     ...(cycleHistoryEnabled ? { primary_history_id: cycleHistoryId, start_anime_id: animeId,
-      start_state: state, previously_completed: true, reconciliation_token: 'a'.repeat(64),
+      start_state: state, previously_completed: !cycleImportEmpty, reconciliation_token: 'a'.repeat(64),
       origins: cycleCurrent ? [{ history_id: cycleHistoryId, anime_id: animeId, state }] : [],
       totals: { started: cycleCurrent ? 2 : 1, completed: cycleCompleted, cancelled: 0, open: cycleCurrent ? 1 : 0 },
       page: { has_more: false, next: null, origins_total: cycleCurrent ? 1 : 0 } } : {}) };
@@ -448,6 +452,8 @@ const server = http.createServer((request, response) => {
   if (request.url.startsWith('/__test/cycle-history')) {
     cycleHistoryEnabled = true;
     const settings = new URL(request.url, 'http://localhost').searchParams;
+    if (settings.has('empty')) cycleImportEmpty = true;
+    if (settings.has('fail')) failCycleWrites = true;
     if (['active', 'paused'].includes(settings.get('resume'))) {
       cycleCurrent = { cycle_id: cycleId, status: settings.get('resume'), kind: settings.has('firstWatch') ? 'watching' : 'rewatching',
         tracked_start_ordinal: 2, episode: 1, position_sec: 1371, duration_sec: 1500, voice: 'Dream Cast' };
@@ -515,39 +521,66 @@ const server = http.createServer((request, response) => {
           foreground: snapshot.foreground, snapshot }));
         return;
       }
+      if (sessionUser?.id === payload.expected_user_id
+        && finalPositionReceipt && JSON.stringify(payload) === finalPositionReceipt.request) {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(finalPositionReceipt.result);
+        return;
+      }
       if (!sessionUser || payload.expected_user_id !== sessionUser.id || !cycleHistoryEnabled
         || payload.history_id !== cycleHistoryId || payload.expected_version !== cycleVersion
         || payload.expected_foreground_generation !== cycleGeneration) {
         response.writeHead(409, { 'content-type': 'application/json' }); response.end('{}'); return;
       }
+      if (failCycleWrites) {
+        response.writeHead(503, { 'content-type': 'application/json' });
+        response.end('{}');
+        return;
+      }
       cyclePosts.push(payload);
+      const finalPosition = payload.command === 'progress' && cycleCurrent === null;
       if (payload.command === 'start' && cycleCurrent === null) {
+        lastCycleCompletion = null;
+        cycleImportEmpty = false;
         cycleCurrent = { cycle_id: cycleId, status: 'active', kind: 'rewatching', tracked_start_ordinal: 2,
-          episode: null, position_sec: 0, duration_sec: null, voice: null };
+          episode: payload.episode ?? null, position_sec: payload.position_sec ?? 0,
+          duration_sec: payload.duration_sec ?? null, voice: payload.voice ?? null };
+        if (payload.finish === true) {
+          cycleCurrent = null;
+          cycleCompleted++;
+        }
         cycleGeneration++;
       } else if (payload.command === 'pause' && cycleCurrent?.status === 'active') {
         cycleCurrent = { ...cycleCurrent, status: 'paused' }; cycleGeneration++;
       } else if (payload.command === 'cancel' && cycleCurrent !== null) {
         cycleCurrent = null; cycleGeneration++;
       } else if (payload.command === 'complete' && cycleCurrent?.status === 'active') {
+        lastCycleCompletion = payload;
         cycleCurrent = null; cycleGeneration++; cycleCompleted++;
       } else if (payload.command === 'resume' && cycleCurrent?.status === 'paused') {
         cycleCurrent = { ...cycleCurrent, status: 'active' }; cycleGeneration++;
       } else if (payload.command === 'progress' && cycleCurrent?.status === 'active') {
         cycleCurrent = { ...cycleCurrent, episode: payload.episode, position_sec: payload.position_sec,
           duration_sec: payload.duration_sec, voice: payload.voice };
+      } else if (payload.command === 'progress' && cycleCurrent === null && lastCycleCompletion
+        && payload.cycle_id === lastCycleCompletion.cycle_id && payload.episode === lastCycleCompletion.episode
+        && payload.duration_sec === lastCycleCompletion.duration_sec && payload.position_sec === payload.duration_sec
+        && payload.position_sec > lastCycleCompletion.position_sec) {
+        lastCycleCompletion = payload;
       } else {
         response.writeHead(409, { 'content-type': 'application/json' }); response.end('{}'); return;
       }
       cycleVersion++;
       cycleUpdatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
       const snapshot = cycleSnapshot(payload.anime_id);
+      const result = JSON.stringify({ history_id: cycleHistoryId, anime_id: payload.anime_id,
+        foreground: snapshot.foreground, state: snapshot.start_state });
+      if (finalPosition) finalPositionReceipt = { request: JSON.stringify(payload), result };
       if (cycleLoseNextAck) {
         cycleLoseNextAck = false; response.writeHead(500); response.end('{}'); return;
       }
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ history_id: cycleHistoryId, anime_id: payload.anime_id,
-        foreground: snapshot.foreground, state: snapshot.start_state }));
+      response.end(result);
     });
     return;
   }
@@ -867,6 +900,10 @@ const server = http.createServer((request, response) => {
       popupReadGates[kind].status = 200;
     }
     cycleHistoryEnabled = false; cycleMovie = false; cycleCompleted = 1;
+    cycleImportEmpty = false;
+    failCycleWrites = false;
+    lastCycleCompletion = null;
+    finalPositionReceipt = null;
     cycleRepairEnabled = false; cycleCurrent = null; cycleVersion = 0; cycleGeneration = 0; cyclePosts.length = 0;
     cycleUpdatedAt = null; cycleOmitDate = false;
     cycleLoseNextAck = false; cycleLoseSettlementAck = false; cycleSettlementPosts.length = 0;

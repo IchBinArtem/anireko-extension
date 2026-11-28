@@ -40,6 +40,12 @@ test('actual PHP producer byte/hash vectors for every original action', async ()
   }
   assert.equal(vectors.length, 37);
 });
+test('a seeded start hashes the saved media exactly as the PHP producer', async () => {
+  const request = { ...vectors[0].request, expected_version: 0, expected_foreground_generation: 0,
+    episode: null, position_sec: 600, duration_sec: 1200, voice: 'Saved' };
+  assert.equal(await fixture().hash('history-command', request),
+    '7a861a67518695131decfd52ac81c21c7e718ddb81974693db514e0662cdc33e');
+});
 test('account and key order excluded, omission and choice order retained', () => {
   for (let index = 0; index < 36; index += 2) assert.equal(vectors[index].hash, vectors[index + 1].hash);
   assert.notEqual(vectors[28].hash, vectors[30].hash);

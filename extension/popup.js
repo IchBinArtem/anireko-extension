@@ -881,7 +881,8 @@
       const currentOrigin = origins.find((origin) => origin.state?.current?.cycle_id === snapshot.foreground?.cycle_id);
       const count = snapshot.totals?.completed;
       const completed = Number.isSafeInteger(count) && count > 0;
-      const completion = snapshot.previously_completed || completed ? t('watchPreviouslyCompleted') : '';
+      const watchlistCompleted = snapshot.watchlist_completed ?? snapshot.previously_completed;
+      const completion = watchlistCompleted === true || completed ? t('watchPreviouslyCompleted') : '';
       set('watch-completion', completion);
       const current = currentOrigin?.state?.current;
       const parts = [];

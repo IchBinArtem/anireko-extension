@@ -24,7 +24,7 @@
     && recognitionApi.dreamCastRelease(location.hostname, location.pathname);
   let dreamCastNavigatedAway = false;
   let dreamCastSequence = 0;
-  let dreamCastMediaGeneration = 0;
+  let mediaGeneration = 0;
   let dreamCastLastValidVideo = null;
   let extensionContextAlive = true;
   const documentToken = globalThis.__anirekoDocumentToken ||= globalThis.crypto?.randomUUID?.()
@@ -372,10 +372,12 @@
       // lost, but must not supersede an already valid replacement.
       if (video !== current && (video !== dreamCastLastValidVideo || episode !== null)) return;
     }
-    if (dreamCast && (runtime.dreamCastSrc !== video.src || runtime.dreamCastCurrentSrc !== video.currentSrc)) {
-      runtime.dreamCastSrc = video.src;
-      runtime.dreamCastCurrentSrc = video.currentSrc;
-      runtime.dreamCastMediaGeneration = ++dreamCastMediaGeneration;
+    if (runtime.src !== video.src || runtime.currentSrc !== video.currentSrc || runtime.srcObject !== video.srcObject || !runtime.mediaGeneration) {
+      runtime.src = video.src;
+      runtime.currentSrc = video.currentSrc;
+      runtime.srcObject = video.srcObject;
+      runtime.mediaGeneration = ++mediaGeneration;
+      runtime.watchedEpisode = null;
     }
     const unavailable = dreamCast && (episode === null || video !== dreamCastProof?.video);
     const reportedEpisode = unavailable ? null : episode;
@@ -405,7 +407,7 @@
       frameUrl: location.href,
       episode: reportedEpisode,
       playerSequence: dreamCast ? ++dreamCastSequence : undefined,
-      mediaGeneration: dreamCast ? runtime.dreamCastMediaGeneration : undefined,
+      mediaGeneration: runtime.mediaGeneration,
       episodeAuthoritative: dreamCast ? true : undefined,
       currentTime: !unavailable && Number.isFinite(video.currentTime) ? video.currentTime : null,
       duration: !unavailable && Number.isFinite(video.duration) ? video.duration : null,

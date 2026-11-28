@@ -15,6 +15,7 @@ test('completed is selected only for an authoritative finished final episode', (
   const finished = { type: 'TV', totalEpisodes: 12, releaseStatus: 'FINISHED' };
   assert.equal(autoMark.desiredStatus(finished, 12), 'completed');
   assert.equal(autoMark.desiredStatus(finished, 11), 'watching');
+  assert.equal(autoMark.desiredStatus(finished, 13), 'watching');
   assert.equal(autoMark.desiredStatus({ ...finished, releaseStatus: 'ONGOING' }, 12), 'watching');
   assert.equal(autoMark.desiredStatus({ ...finished, totalEpisodes: null }, 12), 'watching');
   assert.equal(autoMark.desiredStatus({ ...finished, releaseStatus: null }, 12), 'watching');

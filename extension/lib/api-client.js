@@ -34,17 +34,24 @@
       const kind = input?.command;
       if (!['start', 'progress', 'complete', 'cancel', 'pause', 'resume'].includes(kind)) throw new Error('payload_invalid');
       const fields = [...identity, 'expected_foreground_generation', 'expected_version', 'command'];
+      const initialPosition = kind === 'start' && Object.hasOwn(input, 'position_sec');
+      if (initialPosition && Object.hasOwn(input, 'finish')) {
+        if (input.finish !== true) throw new Error('payload_invalid');
+        fields.push('finish');
+      }
       if (kind !== 'start') fields.push('cycle_id');
-      if (kind === 'progress' || kind === 'complete') fields.push('episode', 'position_sec', 'duration_sec', 'voice');
+      if (kind === 'progress' || kind === 'complete' || initialPosition) fields.push('episode', 'position_sec', 'duration_sec', 'voice');
       historyFields(input, fields);
       if (!historyInt(input.expected_version, 9007199254740990, 0)
         || !historyInt(input.expected_foreground_generation, 9007199254740990, 0)
         || (kind !== 'start' && (typeof input.cycle_id !== 'string' || !UUID.test(input.cycle_id)))) throw new Error('payload_invalid');
-      if (kind === 'progress' || kind === 'complete') {
+      if (kind === 'progress' || kind === 'complete' || initialPosition) {
         if ((input.episode !== null && !historyInt(input.episode, 5000))
           || !historyInt(input.position_sec, 259200, 0)
           || (input.duration_sec !== null && !historyInt(input.duration_sec, 259200))
           || (input.voice !== null && (typeof input.voice !== 'string' || Array.from(input.voice).length > 100))) throw new Error('payload_invalid');
+        if (initialPosition && (input.duration_sec === null
+          || input.position_sec < 1 || input.position_sec > input.duration_sec)) throw new Error('payload_invalid');
       }
     }
     if (!historyInt(input.expected_user_id) || !historyInt(input.anime_id) || !historyInt(input.expected_effective_anime_id)
