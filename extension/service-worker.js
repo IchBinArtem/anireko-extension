@@ -2188,7 +2188,8 @@ async function recoverDeferredWatchEnd(binding, journal, account, id, entry, sna
     return;
   }
   if (request.command === 'progress' && origin.state.current.episode === request.episode
-    && origin.state.current.position_sec === request.position_sec) {
+    && origin.state.current.position_sec === request.position_sec
+    && (origin.state.current.voice ?? null) === (request.voice ?? null)) {
     await updateDeferredWatchEnd(binding, id, null, request.command_id);
     return;
   }
@@ -2756,7 +2757,9 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   const now = Date.now();
   const sync = state.progressSync || {};
   const key = `${match.animeId}:${player.episode ?? 'full'}`;
-  const skipProgressUpload = !urgent || (sync.key === key && sync.position === Math.round(player.currentTime));
+  const voice = player.voice || event.topVoice || event.recognition?.voice || null;
+  const skipProgressUpload = !urgent || (sync.key === key && sync.position === Math.round(player.currentTime)
+    && (sync.voice ?? null) === voice);
   const position = Math.round(player.currentTime);
   if (cycleCapture?.intent.request.command === 'progress' && position > 0
     && position <= Math.round(player.duration) && progressEventCurrent(event, writeBinding)
@@ -2813,7 +2816,7 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
     if (skipProgressUpload && cycleCapture.intent.request.command === 'progress') return;
     try {
       if (await deliverCapturedCycle(cycleCapture, event, writeBinding, syncAccount.userId)
-        && progressEventCurrent(event, writeBinding)) state.progressSync = { key, at: now, position };
+        && progressEventCurrent(event, writeBinding)) state.progressSync = { key, at: now, position, voice };
     } catch {
       if (progressEventCurrent(event, writeBinding)) state.syncWriteFailed = true;
     }
@@ -3258,7 +3261,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
     });
     if (!result.ok) return failed;
     if (!watchDocumentCurrent(event, writeBinding)) return noWrite;
-    state.progressSync = { key: `${event.match.animeId}:${player.episode ?? 'full'}`, at: Date.now(), position };
+    state.progressSync = { key: `${event.match.animeId}:${player.episode ?? 'full'}`, at: Date.now(), position, voice: player.voice || event.topVoice || null };
     const complete = canComplete && !finish && result.payload.actions.find(action => action.command === 'complete');
     if (complete && (!liveUsable || progressEventCurrent(event, writeBinding))) {
       const completion = await executeWatchCapability(complete.capabilityId, writeBinding, undefined, liveEvent);
@@ -4346,7 +4349,8 @@ async function flushTabProgress(tabId, writeBinding, removed) {
         && closeProgressIdentity(captureProgressEvent(state)) === restoredIdentity;
     if (!request || !stillCurrent()) return;
     const key = `${event.match.animeId}:${request.episode ?? 'full'}`;
-    if (state.progressSync?.key === key && request.position_sec === state.progressSync.position) return;
+    if (state.progressSync?.key === key && request.position_sec === state.progressSync.position
+      && (state.progressSync.voice ?? null) === (request.voice ?? null)) return;
     const pendingJournal = createWatchJournal(writeBinding);
     try {
       if (await deferProgressBehindPending(writeBinding, pendingJournal, request, {
@@ -4365,7 +4369,8 @@ async function flushTabProgress(tabId, writeBinding, removed) {
         || snapshot.foreground.generation !== request.expected_foreground_generation
         || origin?.state.version !== request.expected_version || watchMutation || !stillCurrent()) return;
       const current = origin.state.current;
-      if (!live && current.episode === request.episode && current.position_sec === request.position_sec) return;
+      if (!live && current.episode === request.episode && current.position_sec === request.position_sec
+        && (current.voice ?? null) === (request.voice ?? null)) return;
     }
     const reservation = reserveWatchMutation();
     const journal = createWatchJournal(writeBinding);
@@ -4380,7 +4385,7 @@ async function flushTabProgress(tabId, writeBinding, removed) {
       if (!(await journal.deliver(account.userId)).acknowledged) return;
       await confirmDeferredEndPredecessor(writeBinding, request);
       if ((await journal.refresh(account.userId)).refreshed) {
-        state.progressSync = { key, position: request.position_sec };
+        state.progressSync = { key, position: request.position_sec, voice: request.voice };
         invalidateWatchController();
       }
     } finally {

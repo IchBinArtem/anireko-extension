@@ -1024,8 +1024,8 @@ test('restart honors Retry-After and then sends only the latest deferred positio
   assert.equal(Object.values(deferred)[0]?.request.position_sec, 105);
   await vm.runInContext('watchRecoveryFlight', first.context);
   const requests = () => calls.filter(call => call !== 'read');
-  for (const position of [110, 120, 130]) {
-    state.player = naturalPlayer(position, now + position, { reason: 'pause' });
+  for (const position of [110, 120, 100]) {
+    state.player = naturalPlayer(position, now + 200, { reason: 'pause', voice: 'Alternate Voice' });
     await first.context.maybeSyncProgress(state, true, binding);
   }
   assert.deepEqual(requests().map(call => call.position_sec), [100]);
@@ -1043,10 +1043,11 @@ test('restart honors Retry-After and then sends only the latest deferred positio
 
   clock(restarted, deadline);
   await recover();
-  assert.deepEqual(requests().map(call => call.position_sec), [100, 100, 130]);
+  assert.deepEqual(requests().map(call => call.position_sec), [100, 100, 100]);
   assert.deepEqual(requests()[0], requests()[1]);
   assert.equal(requests()[2].expected_version, requests()[1].expected_version + 1);
   assert.notEqual(requests()[2].command_id, requests()[1].command_id);
+  assert.equal(requests()[2].voice, 'Alternate Voice');
   const finalDeadline = deadline + 7_200_000;
   const afterSecondRestart = loadServiceWorker({ ...transport, localStorage: restarted.storage.local });
   prepareController(afterSecondRestart.context, afterSecondRestart.chrome);
@@ -1056,7 +1057,7 @@ test('restart honors Retry-After and then sends only the latest deferred positio
   assert.equal(calls.length, throttled);
   clock(afterSecondRestart, finalDeadline);
   await recover(afterSecondRestart);
-  assert.deepEqual(requests().map(call => call.position_sec), [100, 100, 130, 130]);
+  assert.deepEqual(requests().map(call => call.position_sec), [100, 100, 100, 100]);
   assert.deepEqual(requests()[2], requests()[3]);
   const after = calls.length;
   for (let attempt = 0; attempt < 20; attempt++) await recover(afterSecondRestart);

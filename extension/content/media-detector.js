@@ -910,6 +910,9 @@
         capture: true,
         passive: true
       });
+    }
+    if (isTop || looksLikePlayerDocument) {
+      document.addEventListener('change', reportVoiceIfChanged, { capture: true, passive: true });
       document.addEventListener('click', () => queueMicrotask(reportVoiceIfChanged), {
         capture: true,
         passive: true

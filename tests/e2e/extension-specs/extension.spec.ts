@@ -2972,3 +2972,54 @@ test('manual sync imports old positions without a separate popup panel', async (
   await popup.close();
   await page.close();
 });
+for (const control of ['click', 'select', 'reload'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+    });
+    const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
+    await fetch(base + '/__test/session?on=1&user=18');
+    await fetch(base + '/__test/cycle-history?resume=active&firstWatch=1');
+  });
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  await waitForDetectorReady(tabId);
+  const player = page.frameLocator('#main-player');
+  const voice = page.locator('.b-translator__item');
+  if (control === 'select') await voice.evaluate(element => {
+    const select = document.createElement('select');
+    select.name = 'translation';
+    select.append(new Option('AniTime Voice'), new Option('Alternate Voice'));
+    element.replaceChildren(select);
+    element.classList.remove('active');
+  });
+  const translations = voice.locator('select');
+  const latestSave = async () => {
+    const fixture = await (await fetch(apiBase + '/__test/cycle-history')).json();
+    return fixture.posts.filter((row: any) => row.command === 'progress').at(-1);
+  };
+  for (const [name, position] of [['AniTime Voice', 80], ['Alternate Voice', 80], ['AniTime Voice', 160]] as const) {
+    if (control === 'reload' && name === 'Alternate Voice') {
+      await page.reload();
+      await waitForDetectorReady(tabId);
+    }
+    if (control === 'select') {
+      await translations.selectOption({ label: name });
+    } else {
+      await voice.evaluate((element, label) => { element.textContent = label; }, name);
+      await voice.click();
+    }
+    await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
+    await waitForPlayerProgress(tabId, position / 310);
+    await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: position, voice: name });
+  }
+  const popup = await openPopup(tabId);
+  await expect(popup.locator('#resume')).toContainText('Серия 2 · 2:40');
+  await expect(popup.locator('#resume')).toContainText('AniTime Voice');
+  await expect(popup.locator('#resume')).not.toContainText('Alternate Voice');
+  await popup.close();
+  await page.close();
+});
