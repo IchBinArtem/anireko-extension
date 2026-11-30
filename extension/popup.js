@@ -475,84 +475,12 @@
     statsInitialized = true;
   }
 
-  const importPanel = document.getElementById('progress-import');
-  const importPreview = document.getElementById('progress-import-preview');
-  const importApply = document.getElementById('progress-import-apply');
-  const importFeedback = document.getElementById('progress-import-feedback');
-  const importList = document.getElementById('progress-import-list');
-  let pendingImport = null;
-  let previewRows = [];
-  function refreshImportPanel() {
-    const records = Object.values(stored['watch-history']?.records || {});
-    importPanel.hidden = !syncAccountActive || !records.some(record =>
-      Number.isSafeInteger(record.animeId) && record.watchedSeconds >= 60 && record.position > 0);
-    pendingImport = null;
-    previewRows = [];
-    importApply.hidden = true;
-    importList.hidden = true;
-    importList.replaceChildren();
-    importFeedback.textContent = '';
-  }
-  function renderImportedPositions(results) {
-    importList.replaceChildren(...results.map(({ title, position, result }) => {
-      const resultLabel = {
-        ready: 'importResult_ready', imported: 'importResult_imported',
-        server_newer: 'importResult_server_newer', cycle_history: 'importResult_cycle_history',
-        mapped_title: 'importResult_mapped_title', missing_title: 'importResult_missing_title',
-        busy: 'importResult_busy',
-      }[result] || 'importFailed';
-      const item = document.createElement('li');
-      const time = `${Math.floor(position.position_sec / 60)}:${String(position.position_sec % 60).padStart(2, '0')}`;
-      const episode = position.episode == null ? '' : ` · #${position.episode}`;
-      item.textContent = `${title || '#' + position.anime_id}${episode} · ${time} · ${t(resultLabel)}`;
-      return item;
-    }));
-    importList.hidden = results.length === 0;
-  }
-  async function runProgressImport(operation) {
-    if (!syncAccountActive || (operation === 'apply' && !pendingImport)) return;
-    const expectedUserId = currentUserId;
-    const epoch = accountActivityEpoch;
-    const previewId = pendingImport;
-    pendingImport = null;
-    importApply.hidden = true;
-    importPreview.disabled = true;
-    importFeedback.textContent = t('importLoading');
-    try {
-      const response = await requestBackground('popup-import-progress-' + operation, { expectedUserId, previewId });
-      if (epoch !== accountActivityEpoch || expectedUserId !== currentUserId) return;
-      if (!response?.ok || !Array.isArray(response.payload?.results)) throw new Error('import_failed');
-      const results = response.payload.results;
-      if (operation === 'preview') {
-        previewRows = results;
-        renderImportedPositions(results);
-        const eligible = response.payload.results.filter(row => row.result === 'ready').length;
-        pendingImport = eligible ? response.payload.previewId : null;
-        importApply.hidden = !pendingImport;
-        const name = document.querySelector('#account-label .profile-link')?.textContent || String(expectedUserId);
-        importFeedback.textContent = t('importAccount', [name, String(eligible)]);
-      } else {
-        const applied = new Map(results.map(row => [row.position.anime_id, row]));
-        renderImportedPositions(previewRows.map(row => applied.get(row.position.anime_id) || row));
-        importFeedback.textContent = t('importFinished', String(
-          response.payload.results.filter(row => row.result === 'imported').length));
-      }
-    } catch {
-      if (epoch === accountActivityEpoch) importFeedback.textContent = t('importFailed');
-    } finally {
-      importPreview.disabled = false;
-    }
-  }
-  importPreview.addEventListener('click', () => runProgressImport('preview'));
-  importApply.addEventListener('click', () => runProgressImport('apply'));
-
   const reportSection = document.getElementById('not-found-report');
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || ![SYNC_ACCOUNT_KEY, PRIVACY_CONSENT_KEY, 'auto-mark'].some(key => Object.hasOwn(changes, key))) return;
     accountActivityEpoch++;
     accountActivityCache = null;
     syncAccountActive = false;
-    refreshImportPanel();
     document.getElementById('resume').hidden = true;
     document.getElementById('resume').textContent = '';
     document.getElementById('resume-label').hidden = true;
@@ -876,7 +804,6 @@
     : t('catalogMatchNotConfirmed'));
 
   await renderAccount();
-  refreshImportPanel();
   void refreshAccountActivity();
   const taste = state.taste;
   const tasteAccountCurrent = Number.isInteger(currentUserId) && currentUserId > 0

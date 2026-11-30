@@ -5123,7 +5123,7 @@ test('manual sync for a stale tab catches the tabs.get rejection and performs no
   assert.equal(response.status, 404);
   assert.equal(response.payload.error, 'tab_not_found');
 });
-test('local progress import previews for the bound account and applies only the approved rows once', async () => {
+test('manual sync imports eligible local progress for the bound account without confirmation', async () => {
   const calls = [];
   const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async (url, options) => {
     assert.equal(new URL(url).pathname, '/api/extension/progress-import.php');
@@ -5146,18 +5146,18 @@ test('local progress import previews for the bound account and applies only the 
     remoteNewer: { ...watched, animeId: 51, episode: null, position: 75, lastWatchedAt: now - 2000 },
     unrecognised: { ...watched, episode: 1, position: 90, lastWatchedAt: now - 1000 },
   } } });
-  const preview = await send({ type: 'popup-import-progress-preview', expectedUserId: 18 });
-  assert.equal(preview.ok, true);
-  assert.deepEqual(calls.map(call => call.operation), ['preview']);
-  assert.deepEqual(calls[0].positions, [{ anime_id: 42, observed_at_ms: now - 1000 }, { anime_id: 51, observed_at_ms: now - 2000 }]);
-  assert.equal(Object.hasOwn(calls[0].positions[0], 'title'), false);
-  const apply = { type: 'popup-import-progress-apply', expectedUserId: 18, previewId: preview.payload.previewId };
+  const sync = { type: 'popup-sync-current', expectedUserId: 18 };
   account = 19;
-  assert.equal((await send(apply)).status, 409);
-  assert.equal(calls.length, 1);
+  assert.equal((await send(sync)).ok, false);
+  assert.equal(calls.length, 0);
   account = 18;
-  assert.equal((await send(apply)).ok, true);
+  const result = await send(sync);
+  assert.equal(result.payload.progressSynced, true);
+  assert.deepEqual(calls.map(call => call.operation), ['preview', 'apply']);
+  assert.deepEqual(calls[0].positions, [
+    { anime_id: 42, observed_at_ms: now - 1000 }, { anime_id: 51, observed_at_ms: now - 2000 },
+  ]);
   assert.deepEqual(calls[1].positions.map(row => [row.anime_id, row.position_sec]), [[42, 180]]);
-  assert.equal((await send(apply)).status, 409);
+  await send(sync);
   assert.equal(calls.length, 2);
 });

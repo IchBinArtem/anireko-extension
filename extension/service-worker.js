@@ -3194,6 +3194,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
     && Number.isFinite(livePlayer.currentTime)
     && Number.isFinite(livePlayer.duration)
     && livePlayer.duration >= 300;
+  if (!liveUsable && options.skipSavedHistory) return { writeFailed: false, confirmationRequired: false };
   if (!liveUsable) {
     const legacyRecord = legacyCurrentHistoryRecord(state, history);
     if (legacyRecord && options.confirmLegacyHistory !== true) {
@@ -3892,7 +3893,7 @@ async function unbindPopupAnime(message, writeBinding = captureLocalWrite()) {
   return { ok: true, status: 200, payload: { match: state.match } };
 }
 
-async function syncPopupCurrent(message, writeBinding = captureLocalWrite()) {
+async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), checkedStoredIds) {
   const tabId = Number(message.tabId);
   const expectedUserId = Number(message.expectedUserId);
   const state = await popupTabState(tabId, writeBinding);
@@ -3910,6 +3911,7 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite()) {
   const progressAt = Number(state.progressSync?.at || 0);
   const syncOutcome = await syncCurrentOrHistoryFromPopup(state, {
     confirmLegacyHistory: message.confirmLegacyHistory === true,
+    skipSavedHistory: checkedStoredIds?.has(Number(state.match.animeId)),
   }, writeBinding);
   await persistPopupTabState(tabId, state, writeBinding);
   return {
@@ -3924,8 +3926,6 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite()) {
     },
   };
 }
-
-const progressImportPreviews = new Map();
 
 function collectProgressImport(history, now) {
   const latest = new Map();
@@ -3947,49 +3947,60 @@ function collectProgressImport(history, now) {
     right.position.observed_at_ms - left.position.observed_at_ms);
 }
 
-async function importLocalProgress(message, binding) {
-  const rejected = { ok: false, status: 409 };
+let localProgressSync = null;
+
+async function syncStoredPositions(expectedUserId, binding) {
   const account = await activeSyncAccount(binding);
-  if (!account || account.userId !== message.expectedUserId || !localWriteCurrent(binding)) return rejected;
-  const operation = message.type === 'popup-import-progress-preview' ? 'preview' : 'apply';
-  let selected;
-  const now = Date.now();
-  if (operation === 'preview') {
-    for (const [key, preview] of progressImportPreviews) {
-      if (preview.expiresAt <= now || preview.revision !== binding.revision) progressImportPreviews.delete(key);
+  if (!account || account.userId !== expectedUserId || !localWriteCurrent(binding)) return null;
+  const key = 'legacy-progress-sync-v1';
+  const previous = (await chrome.storage.local.get(key))[key];
+  if (Array.isArray(previous?.animeIds)) return { imported: false, animeIds: new Set(previous.animeIds) };
+  const positions = collectProgressImport(await loadHistory(binding), Date.now());
+  const outcome = { imported: false, animeIds: new Set() };
+  let busy = false;
+  for (let index = 0; index < positions.length; index += 50) {
+    const batch = positions.slice(index, index + 50).map(row => row.position);
+    const request = async (operation, rows) => {
+      requireLocalWrite(binding);
+      const response = await apiClient.request('progress-import', {
+        expectedUserId: account.userId, operation, positions: rows,
+      });
+      requireLocalWrite(binding);
+      const results = response.payload?.positions;
+      if (!response.ok || response.payload.user_id !== account.userId || !Array.isArray(results)
+        || results.length !== rows.length || !results.every((row, i) => row.anime_id === rows[i].anime_id)) {
+        throw new Error('progress_import_unavailable');
+      }
+      return results;
+    };
+    const checked = await request('preview', batch.map(({ anime_id, observed_at_ms }) => ({ anime_id, observed_at_ms })));
+    busy ||= checked.some(row => row.result === 'busy');
+    const ready = batch.flatMap((position, i) => checked[i].result === 'ready'
+      ? [{ ...position, server_revision: checked[i].server_revision ?? null }] : []);
+    if (ready.length) {
+      const results = await request('apply', ready);
+      busy ||= results.some(row => row.result === 'busy');
+      outcome.imported ||= results.some(row => row.result === 'imported');
     }
-    if (progressImportPreviews.size >= 8) return rejected;
-    selected = collectProgressImport(await loadHistory(binding), now);
-  } else {
-    const preview = progressImportPreviews.get(message.previewId);
-    if (!preview || preview.userId !== account.userId || preview.revision !== binding.revision
-      || preview.expiresAt < now) return rejected;
-    progressImportPreviews.delete(message.previewId);
-    selected = preview.ready;
+    for (const position of batch) outcome.animeIds.add(position.anime_id);
   }
-  const results = [];
-  for (let index = 0; index < selected.length; index += 50) {
-    if (!localWriteCurrent(binding)) return rejected;
-    const batch = selected.slice(index, index + 50);
-    const response = await apiClient.request('progress-import', {
-      expectedUserId: account.userId, operation,
-      positions: batch.map(({ position }) => operation === 'preview'
-        ? { anime_id: position.anime_id, observed_at_ms: position.observed_at_ms } : position),
-    });
-    const rows = response.payload?.positions;
-    if (!localWriteCurrent(binding) || !response.ok || response.payload.user_id !== account.userId
-      || !Array.isArray(rows) || rows.length !== batch.length
-      || !rows.every((row, index) => row.anime_id === batch[index].position.anime_id)) return rejected;
-    results.push(...rows.map((row, index) => ({
-      ...batch[index], result: row.result, serverRevision: row.server_revision ?? null,
-    })));
+  if (!busy && outcome.animeIds.size) {
+    await setLocal(binding, { [key]: { animeIds: [...outcome.animeIds] } });
   }
-  if (operation === 'apply') return { ok: true, status: 200, payload: { results } };
-  const previewId = crypto.randomUUID();
-  progressImportPreviews.set(previewId, { revision: binding.revision, userId: account.userId,
-    expiresAt: Date.now() + 300_000, ready: results.filter(row => row.result === 'ready').map(row => ({ ...row,
-      position: { ...row.position, server_revision: row.serverRevision } })) });
-  return { ok: true, status: 200, payload: { results, previewId } };
+  return outcome;
+}
+
+async function syncPopupPositions(message, binding) {
+  if (localProgressSync) return { ok: false, status: 409 };
+  localProgressSync = (async () => {
+    const stored = await syncStoredPositions(Number(message.expectedUserId), binding).catch(() => null);
+    requireLocalWrite(binding);
+    const current = await syncPopupCurrent(message, binding, stored?.animeIds);
+    if (!stored?.imported) return current;
+    if (!current.ok) return { ok: true, status: 200, payload: { progressSynced: true } };
+    return { ...current, payload: { ...current.payload, progressSynced: true } };
+  })();
+  try { return await localProgressSync; } finally { localProgressSync = null; }
 }
 
 async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
@@ -4020,11 +4031,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return bindPopupAnime(message, writeBinding);
     case 'popup-unbind-anime':
       return unbindPopupAnime(message, writeBinding);
-    case 'popup-import-progress-preview':
-    case 'popup-import-progress-apply':
-      return importLocalProgress(message, writeBinding);
     case 'popup-sync-current':
-      return syncPopupCurrent(message, writeBinding);
+      return message.confirmLegacyHistory === true
+        ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding);
     case 'popup-watch-history': {
       if (message.expectedRevision !== localWriteRevision || !Number.isInteger(message.tabId)) {
         return { ok: false, status: 409, payload: { error: 'write_binding_changed' } };

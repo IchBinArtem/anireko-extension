@@ -2933,7 +2933,7 @@ test('deletes local history, caches, account binding, settings and tab state', a
   await page.close();
 });
 
-test('previews local progress and preserves a newer server position at apply time', async () => {
+test('manual sync imports old positions without a separate popup panel', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
       'privacy-consent': { version: 1, acceptedAt: Date.now() },
@@ -2951,13 +2951,6 @@ test('previews local progress and preserves a newer server position at apply tim
   await page.goto(`${siteBase}/anime.html`);
   const tabId = await extensionTabId(`${siteBase}/anime.html`);
   const popup = await openPopup(tabId);
-  const preview = popup.locator('#progress-import-preview');
-  const apply = popup.locator('#progress-import-apply');
-  await expect(apply).toBeHidden();
-  await preview.click();
-  await expect(popup.locator('#progress-import-feedback')).toContainText('TestUser');
-  await expect(popup.locator('#progress-import-list')).toContainText('Local episode · #2 · 3:00');
-  await expect(popup.locator('#progress-import-list')).toContainText('Local movie · 2:05');
   await worker.evaluate(async () => {
     const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/api/extension/progress.php', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2966,9 +2959,9 @@ test('previews local progress and preserves a newer server position at apply tim
     });
     if (!response.ok) throw Error('Unable to create newer progress');
   });
-  await apply.click();
-  await expect(popup.locator('#progress-import-feedback')).toHaveText('Импортировано позиций: 1');
-  await expect(popup.locator('#progress-import-list')).toContainText('На сервере такая же или более свежая позиция');
+  await expect(popup.locator('#progress-import')).toHaveCount(0);
+  await popup.locator('#resume-sync').click();
+  await expect(popup.locator('#resume-sync')).toHaveText('✓ обновлено');
   const progress = await worker.evaluate(async () => {
     const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase
       + '/api/extension/progress.php?all=1&expected_user_id=18');
