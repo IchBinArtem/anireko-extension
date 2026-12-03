@@ -422,7 +422,7 @@ for (const kind of ['session', 'history'] as const) {
         await expect(popup.locator('#resume-sync')).toBeDisabled();
         if (kind === 'session') {
           await expect(popup.locator('#auto-mark')).toBeDisabled();
-          await expect(popup.locator('#taste-match')).toHaveText('—');
+          await expect(popup.locator('#taste-match')).toBeHidden();
           await expect(popup.locator('#watch-cycle-card')).toBeHidden();
         }
         const held = await popupReadGate(kind);
@@ -1516,8 +1516,8 @@ test('recognizes anime before playback and confirms player after playback starts
   await expect(popup.locator('#auto-mark')).toBeDisabled();
   // Fail closed: до явной привязки аккаунта синхронизация выключена.
   await expect(popup.locator('#auto-mark')).not.toBeChecked();
-  // Guest session → no % but a login hint instead.
-  await expect(popup.locator('#taste-match')).toHaveText('войди на сайте, чтобы увидеть %');
+  // Guests have no personalized recommendation.
+  await expect(popup.locator('#taste-match')).toBeHidden();
   const history = await worker.evaluate(async () => (await chrome.storage.local.get('watch-history'))['watch-history']);
   const record = Object.values(history.records)[0] as {
     voice?: string;

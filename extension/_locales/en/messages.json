@@ -172,8 +172,6 @@
   "verdictLikely": { "message": "you may like it" },
   "verdictMixed": { "message": "mixed signals" },
   "verdictUnlikely": { "message": "probably not for you" },
-  "loginForMatch": { "message": "sign in on the website to see your match %" },
-  "notEnoughTasteData": { "message": "not enough taste data" },
   "yesterday": { "message": "yesterday" },
   "daysAgo": {
     "message": "$COUNT$ days ago",

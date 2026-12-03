@@ -172,8 +172,6 @@
   "verdictLikely": { "message": "может понравиться" },
   "verdictMixed": { "message": "есть спорные моменты" },
   "verdictUnlikely": { "message": "скорее не твоё" },
-  "loginForMatch": { "message": "войди на сайте, чтобы увидеть %" },
-  "notEnoughTasteData": { "message": "мало данных о вкусе" },
   "yesterday": { "message": "вчера" },
   "daysAgo": {
     "message": "$COUNT$ дн. назад",

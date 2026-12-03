@@ -814,7 +814,9 @@
     && taste?.userKey === `user:${currentUserId}`
     && Number(taste.animeId) === Number(match?.animeId);
   const tasteElement = document.getElementById('taste-match');
-  if (tasteAccountCurrent && taste.status === 'ok' && Number.isFinite(taste.percent)) {
+  const showTaste = tasteAccountCurrent && taste.status === 'ok' && Number.isFinite(taste.percent);
+  tasteElement.hidden = !showTaste;
+  if (showTaste) {
     const verdicts = {
       very_likely: t('verdictVeryLikely'),
       likely: t('verdictLikely'),
@@ -832,9 +834,7 @@
     percent.textContent = `${taste.percent}%`;
     tasteElement.replaceChildren(percent, ` · ${verdicts[taste.labelKey] || verdicts.mixed}`);
   } else {
-    set('taste-match', taste?.status === 'guest' ? t('loginForMatch')
-      : tasteAccountCurrent && taste.status === 'no-data' ? t('notEnoughTasteData')
-        : null);
+    tasteElement.replaceChildren();
   }
   // «Где остановился» (KAN-2725): открыл это аниме на любом сайте → сразу видно
   // серию/позицию/озвучку. Источники по приоритету (щадим сервер):
