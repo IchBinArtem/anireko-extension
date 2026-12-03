@@ -7,6 +7,43 @@ const test = require('node:test');
 const extensionDir = path.join(__dirname, '..');
 const serviceWorkerPath = process.env.ANIREKO_SW_UNDER_TEST || path.join(extensionDir, 'service-worker.js');
 
+test('late cold history hydration cannot discard another tab’s locally saved position', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const originalGet = storage.local.get;
+  let readStarted;
+  let releaseRead;
+  const started = new Promise(resolve => { readStarted = resolve; });
+  const held = new Promise(resolve => { releaseRead = resolve; });
+  let firstHistoryRead = true;
+  storage.local.get = async keys => {
+    if (keys !== 'watch-history' || !firstHistoryRead) return originalGet(keys);
+    firstHistoryRead = false;
+    const snapshot = await originalGet(keys);
+    readStarted();
+    await held;
+    return snapshot;
+  };
+  const makeState = (title, animeId, position) => ({
+    recognition: { title }, match: { status: 'ok', exact: true, animeId },
+    player: { episode: 1, currentTime: position, duration: 1200, observedAt: Date.now(), reason: 'pause' },
+  });
+  const slow = context.loadHistory(context.captureLocalWrite());
+  await started;
+  try {
+    const first = makeState('First tab', 42, 105);
+    await context.queueHistoryUpdate(first, first.player, null);
+  } finally {
+    releaseRead();
+    await slow;
+  }
+
+  const second = makeState('Second tab', 51, 42);
+  await context.queueHistoryUpdate(second, second.player, null);
+  const history = (await originalGet('watch-history'))['watch-history'];
+  assert.equal(history.records['first tab::1']?.position, 105);
+  assert.equal(history.records['second tab::1']?.position, 42);
+});
+
 function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621-test') {
   const listeners=new Map(), sent=[];let selected='Серия 1', playerVideos=[];
   function video(src,inside) {const handlers=new Map();return {tagName:'VIDEO',isConnected:true,src,currentSrc:src,

@@ -3204,6 +3204,7 @@ async function loadHistory(writeBinding = captureLocalWrite()) {
   if (!historyCache) {
     const stored = await chrome.storage.local.get('watch-history');
     requireLocalWrite(writeBinding);
+    if (historyCache) return historyCache;
     historyCache = stored['watch-history'] || { records: {}, days: {} };
     for (const record of Object.values(historyCache.records || {})) {
       delete record.mediaSeconds;
