@@ -363,7 +363,7 @@
       runtime.pendingEpisodePlayback.position = video.currentTime;
     }
     if (runtime.pendingEpisodePlayback && reason === 'timeupdate' && !video.paused && !video.seeking
-      && video.currentTime > runtime.pendingEpisodePlayback.position + 0.05) {
+      && runtime.seekFrom == null && video.currentTime > runtime.pendingEpisodePlayback.position + 0.05) {
       runtime.pendingEpisodePlayback = null;
     }
     if (dreamCast) {
@@ -450,6 +450,12 @@
     ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange'].forEach((eventName) => {
       video.addEventListener(eventName, () => reportPlayerState(video, eventName), { passive: true });
     });
+    video.addEventListener('emptied', () => {
+      const runtime = videoRuntimeOf(video);
+      runtime.seekFrom = null;
+      runtime.seekEpisode = null;
+      runtime.lastMediaTime = null;
+    }, { passive: true });
     // Seek tracking: remember where playback was BEFORE the jump so the
     // background can log the skipped segment (from → to).
     video.addEventListener('seeking', () => {

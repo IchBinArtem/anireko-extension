@@ -2155,11 +2155,12 @@ test('embedded player resumes the new episode on the same source without changin
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
-    const position = (episode: number) => worker.evaluate(async (episode) => {
+    const storedEpisode = (episode: number) => worker.evaluate(async (episode) => {
       const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
       const record = Object.values(history?.records || {}).find((row: any) => row.episode === episode) as any;
-      return record?.position;
+      return record;
     }, episode);
+    const position = async (episode: number) => (await storedEpisode(episode))?.position;
     await expect.poll(() => position(3)).toBeCloseTo(8, 0);
     const originalPosition = await position(3);
     const source = await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc);
@@ -2176,9 +2177,32 @@ test('embedded player resumes the new episode on the same source without changin
 
     // A paused seek across the completion threshold must not mark the new
     // episode watched before actual playback resumes.
-    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 280, paused: true });
+    // The browser can deliver the destination timeupdate before seeked.
+    const destinationTickBeforeSeeked = await frame.locator('#shadow-video').evaluate(video => {
+      const media = video as HTMLVideoElement;
+      return new Promise<boolean>((resolve, reject) => {
+        let destinationTick = false;
+        const onTimeUpdate = () => {
+          if (!media.paused && !media.seeking && media.currentTime >= 280) destinationTick = true;
+        };
+        media.addEventListener('timeupdate', onTimeUpdate);
+        media.addEventListener('seeked', () => {
+          media.removeEventListener('timeupdate', onTimeUpdate);
+          media.pause();
+          resolve(destinationTick);
+        }, { once: true });
+        void media.play().catch(reject);
+        media.currentTime = 280;
+      });
+    });
+    expect(destinationTickBeforeSeeked).toBe(true);
+    await expect.poll(async () => {
+      const player = (await storedTabState(tabId))?.player;
+      return player?.reason === 'pause' ? Math.round(player.currentTime) : null;
+    }).toBe(280);
     await expect.poll(() => position(5)).toBeCloseTo(280, 1);
     expect((await storedTabState(tabId))?.player?.watched).toBe(false);
+    expect((await storedEpisode(5))?.completed).toBe(false);
     expect(await position(3)).toBe(originalPosition);
   } finally {
     await page.close();
