@@ -407,7 +407,11 @@
       }
       const accountRecords = (day.accountRecords || []).filter(record => !localObservations.some(detail =>
         detail.animeId === record.animeId && (detail.episode ?? null) === (record.episode ?? null)
-        && (detail.voice ?? null) === (record.voice ?? null)));
+        && (detail.voice ?? null) === (record.voice ?? null)
+        && Number.isFinite(detail.position) && Math.round(detail.position) === record.position
+        && (Number.isFinite(detail.duration) ? Math.round(detail.duration) : null) === (record.duration ?? null)
+        && Number.isFinite(detail.observedAt)
+        && Math.abs(detail.observedAt - Date.parse(record.savedAt)) < 1000));
       if (accountRecords.length) {
         const note = document.createElement('p');
         note.className = 'activity-account-note';

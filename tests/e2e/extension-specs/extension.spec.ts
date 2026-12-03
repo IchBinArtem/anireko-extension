@@ -1143,13 +1143,18 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     await popup.setViewportSize({ width: 390, height: 850 });
     await popup.screenshot({ path: testInfo.outputPath('account-calendar-ru.png'), fullPage: true });
     await worker.evaluate(async () => {
-      const now = new Date();
+      const cache = (await chrome.storage.local.get('resume-bulk'))['resume-bulk'];
+      const now = new Date(cache.byAnime['4343'].watched_at);
+      // The server stores save times at whole-second precision.
+      now.setMilliseconds(0);
+      cache.byAnime['4343'].watched_at = now.toISOString();
+      await chrome.storage.local.set({ 'resume-bulk': cache });
       const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
         .map((part) => String(part).padStart(2, '0')).join('-');
       await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ records: {}, days: {
         [day]: { watchedSeconds: 120, episodeKeys: ['local::7'], details: [
           { animeId: 4343, title: 'Аниме из аккаунта', episode: 7, voice: 'Account Voice',
-            watchedSeconds: 120, position: 1259, duration: 1440 },
+            watchedSeconds: 120, position: 1259.6, duration: 1440, observedAt: now.getTime() - 150 },
         ] },
       } });
     });
@@ -1157,6 +1162,27 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     await expect(popup.locator('#activity-heading')).toContainText('браузер + аккаунт');
     await expect(popup.locator('.activity-entry').filter({ hasText: 'Аниме из аккаунта' })).toHaveCount(1);
     await expect(popup.locator('.activity-account-entry')).toHaveCount(0);
+    await worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const [day] = Object.values(history.days) as { details: { position: number }[] }[];
+      day.details[0].position = 120;
+      await (globalThis as any).AniRekoTestHooks.seedLocalHistory(history);
+    });
+    await popup.close(); popup = await openPopup(tabId);
+    await expect(popup.locator('#activity-entries')).toContainText('Последняя позиция: 2:00 из 24:00');
+    await expect(popup.locator('.activity-account-entry')).toContainText('Сохранённая позиция: 21:00 из 24:00');
+    await worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const [day] = Object.values(history.days) as { details: { position: number; observedAt: number }[] }[];
+      const detail = day.details[0];
+      detail.position = 1260;
+      const observedAt = new Date(detail.observedAt);
+      observedAt.setHours(observedAt.getHours() < 12 ? 22 : 2, 0, 0, 0);
+      detail.observedAt = observedAt.getTime();
+      await (globalThis as any).AniRekoTestHooks.seedLocalHistory(history);
+    });
+    await popup.close(); popup = await openPopup(tabId);
+    await expect(popup.locator('.activity-entry').filter({ hasText: 'Аниме из аккаунта' })).toHaveCount(2);
     await worker.evaluate(async () => { await chrome.storage.local.set({ 'auto-mark': false }); });
     await expect(popup.locator('.activity-account-entry')).toHaveCount(0);
     await expect(popup.locator('#week-chart .has-account-records')).toHaveCount(0);
