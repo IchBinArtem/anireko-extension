@@ -5,8 +5,9 @@ All production requests are built by `lib/api-client.js` from the immutable `htt
 Popup renders the validated current document's local title/player/progress and
 browser activity before waiting for account/history reads. Account checks remain
 fresh; personalized taste requires the matching freshly checked user/anime tuple.
-Account/history/resume phases remain ordered, with no new request, POST or retry on
-popup open. Unknown/adopted history still suppresses legacy resume.
+Account, history and resume render in order. When a navigation interrupts the
+refresh after an acknowledged progress POST, the popup can finish the
+account-bound history GET described below. Unknown/adopted history still suppresses legacy resume.
 Adopted resume reads the existing account/anime-bound current-cycle projection:
 the exact active foreground, or one paused origin after a complete, count-consistent
 origin enumeration. Conflicts, pending commands and unknown history hide it.
@@ -55,7 +56,9 @@ the immutable local journal binding. The hash is not a wire field, request hash,
 credential, or playback sample. Original Retry may restore only that saved binding;
 missing legacy provenance is not backfilled from the current/replacement player.
 An acknowledged historical receipt does not release the slot until a fresh authorized
-history read succeeds. Explicit settlement sends the original immutable intent with
+history read succeeds. A popup for the same account and title can finish acknowledged
+playback progress after a reload via GET alone, using the command's persisted backoff
+and honoring Retry-After. Explicit settlement sends the original immutable intent with
 `operation=settle`; a separate `X-Anireko-Watch-Expected-User` header binds the current
 authenticated account, without rewriting the original owner expectation. Only an exact
 typed outcome/hash proof is persisted before the fresh original-root GET can release

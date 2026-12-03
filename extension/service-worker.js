@@ -35,6 +35,9 @@ const watchCycleCapabilities = new Map();
 const watchCycleJournals = new Set();
 const watchPreparedSnapshots = new WeakMap();
 let watchControllerGeneration = 0;
+let watchRefreshRevision = 0;
+const watchRefreshRevisions = new Map();
+const watchSnapshotRefreshRevisions = new WeakMap();
 let watchMutation = null;
 let watchSettlementCapability = null;
 const WATCH_RECOVERY_KEY = 'watch-recovery-v1';
@@ -44,6 +47,7 @@ const WATCH_RECOVERY_INTERVAL_MS = 5 * 60_000;
 const WATCH_RECOVERY_MAX_INTERVAL_MS = 6 * 60 * 60_000;
 let watchRecoveryCheckAt = 0;
 let watchRecoveryFlight = null;
+let watchProgressRefreshFlight = null;
 const WATCH_TERMINAL_KEY = 'watch-terminal-barriers-v1';
 const watchObservationScopes = new WeakMap();
 const watchPlayObservations = new WeakMap();
@@ -1180,6 +1184,7 @@ async function trustedWriteContext(state) {
 function watchHistoryBindingCurrent(entry, event, writeBinding, userId) {
   return entry?.userId === userId && entry.animeId === event.match.animeId
     && entry.generation === watchControllerGeneration
+    && watchRefreshCurrent(entry.refreshRevision, userId, entry.animeId, entry.snapshot?.effective_anime_id)
     && entry.revision === writeBinding.revision && entry.pageUrl === event.pageUrl
     && entry.documentId === event.topDocumentId && entry.navigationToken === event.navigationToken
     && entry.sourceOrigin === event.sourceOrigin
@@ -1206,7 +1211,7 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
   const sameBinding = watchHistoryBindingCurrent(entry, event, writeBinding, userId);
   if (!sameBinding || (refresh && !entry.pending)) {
     entry = { userId, animeId: event.match.animeId, revision: writeBinding.revision,
-      generation: watchControllerGeneration,
+      generation: watchControllerGeneration, refreshRevision: watchRefreshRevision,
       pageUrl: event.pageUrl, documentId: event.topDocumentId, navigationToken: event.navigationToken,
       sourceOrigin: event.sourceOrigin,
       snapshot: null, pending: null };
@@ -1219,9 +1224,11 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
         if (watchHistoryReads.get(event.liveState) !== entry
           || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return;
         if (response?.ok === true && response.status === 200
-          && validWatchHistorySnapshot(response.payload, userId, entry.animeId)) {
+          && validWatchHistorySnapshot(response.payload, userId, entry.animeId)
+          && watchRefreshCurrent(entry.refreshRevision, userId, entry.animeId, response.payload.effective_anime_id)) {
           // Copy to prevent an async consumer or popup from changing admission.
           entry.snapshot = JSON.parse(JSON.stringify(response.payload));
+          watchSnapshotRefreshRevisions.set(entry.snapshot, { generation: entry.generation, revision: entry.refreshRevision });
         }
       } catch { /* unavailable remains unknown, not an implicit legacy fallback */ }
       finally { entry.pending = null; }
@@ -1233,8 +1240,24 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
   return entry.snapshot;
 }
 
+function watchRefreshCurrent(revision, userId, animeId, effectiveAnimeId) {
+  return (watchRefreshRevisions.get(userId + ':' + animeId) ?? 0) <= revision
+    && (watchRefreshRevisions.get(userId + ':' + effectiveAnimeId) ?? 0) <= revision;
+}
+
+function watchSnapshotRefreshCurrent(snapshot, userId, animeId) {
+  const version = watchSnapshotRefreshRevisions.get(snapshot);
+  return !version || (version.generation === watchControllerGeneration
+    && watchRefreshCurrent(version.revision, userId, animeId, snapshot.effective_anime_id));
+}
+
+function watchRequestRefreshCurrent(revision, request) {
+  return watchRefreshCurrent(revision, request.expected_user_id, request.anime_id, request.expected_effective_anime_id);
+}
+
 function invalidateWatchController() {
   watchControllerGeneration++;
+  watchRefreshRevisions.clear();
   watchCycleCapabilities.clear();
   watchSettlementCapability = null;
   for (const journal of watchCycleJournals) journal.invalidate();
@@ -1515,13 +1538,18 @@ async function loadWatchRepairChoices(event, binding, userId, snapshot) {
 
 async function loadWatchController(event, binding, userId, suppliedSnapshot = null) {
   const generation = watchControllerGeneration;
+  const refreshRevision = watchRefreshRevision;
   const prepared = watchPreparedSnapshots.get(event.liveState);
   if (suppliedSnapshot && prepared?.snapshot === suppliedSnapshot && prepared.userId === userId
     && prepared.generation === watchControllerGeneration && prepared.revision === binding.revision
+    && watchRefreshCurrent(prepared.refreshRevision, userId, event.match.animeId, suppliedSnapshot.effective_anime_id)
     && watchDocumentCurrent(event, binding)) return prepared.projection;
   if (!await verifyWatchDocument(event, binding)) throw new Error('current_document_required');
-  let snapshot = suppliedSnapshot || await readWatchHistory(event, binding, userId, true, true);
+  const supplied = suppliedSnapshot && watchSnapshotRefreshCurrent(suppliedSnapshot, userId, event.match.animeId)
+    ? suppliedSnapshot : null;
+  let snapshot = supplied || await readWatchHistory(event, binding, userId, true, true);
   if (!snapshot || !watchDocumentCurrent(event, binding)) throw new Error('history_snapshot_unavailable');
+  const snapshotRevision = watchSnapshotRefreshRevisions.get(snapshot)?.revision ?? refreshRevision;
   const cycleId = snapshot.foreground.cycle_id;
   const visible = snapshot.origins?.some((origin) => origin.state?.current?.cycle_id === cycleId);
   if (cycleId && !visible) {
@@ -1538,12 +1566,15 @@ async function loadWatchController(event, binding, userId, suppliedSnapshot = nu
   const repair = snapshot.readiness === 'reconciliation_required'
     ? await loadWatchRepairChoices(event, binding, userId, snapshot) : null;
   if (!await verifyWatchDocument(event, binding)) throw new Error('current_document_required');
-  if (generation !== watchControllerGeneration) throw new Error('history_capability_changed');
+  if (generation !== watchControllerGeneration
+    || !watchRefreshCurrent(snapshotRevision, userId, event.match.animeId, snapshot.effective_anime_id)) {
+    throw new Error('history_capability_changed');
+  }
   const projection = publishWatchCapabilities(event, binding, userId, snapshot, repair);
   const pause = projection.actions.find(action => action.command === 'pause');
   watchPreparedSnapshots.set(event.liveState, { snapshot, projection, userId,
     progressCapability: pause && watchCycleCapabilities.get(pause.capabilityId),
-    generation: watchControllerGeneration, revision: binding.revision });
+    generation: watchControllerGeneration, refreshRevision, revision: binding.revision });
   return projection;
 }
 
@@ -1839,8 +1870,9 @@ async function automaticWatchLifecycle(event, binding, userId, natural, snapshot
       if (!natural.opening || (event.match.type !== 'MOVIE' && event.player.episode !== 1)) return false;
     }
   }
+  if (!watchSnapshotRefreshCurrent(snapshot, userId, event.match.animeId)) return false;
   const projection = await loadWatchController(event, binding, userId, snapshot);
-  if (!progressEventCurrent(event, binding)) return false;
+  if (!progressEventCurrent(event, binding) || !watchSnapshotRefreshCurrent(snapshot, userId, event.match.animeId)) return false;
   const actions = projection.actions.filter(action => action.command === command);
   if (actions.length !== 1) return false;
   const player = event.player;
@@ -2285,6 +2317,71 @@ async function recoverStoredWatchEnd(binding, journal) {
   }
 }
 
+async function recordWatchRecoveryAttempt(binding, commandId, previous, now) {
+  const attempt = previous?.commandId === commandId && Number.isSafeInteger(previous.attempt) && previous.attempt >= 0
+    ? Math.min(previous.attempt + 1, 5) : 1;
+  const delay = Math.min(WATCH_RECOVERY_MAX_INTERVAL_MS, WATCH_RECOVERY_INTERVAL_MS * (3 ** (attempt - 1)));
+  const nextAt = now + delay;
+  await setLocal(binding, { [WATCH_RECOVERY_KEY]: { commandId, nextAt, attempt } });
+  return { nextAt, delay };
+}
+
+async function refreshAcknowledgedWatchProgress(binding, userId, animeId, commandId) {
+  const inFlight = watchMutation;
+  if (inFlight) await inFlight.done;
+  if (watchMutation || !localWriteCurrent(binding)) return;
+  const reservation = reserveWatchMutation();
+  const journal = createWatchJournal(binding);
+  // This account-scoped GET can settle after unrelated tab navigation.
+  watchCycleJournals.delete(journal);
+  try {
+    const pending = await journal.pending();
+    if (pending?.version !== 1 || !pending.acknowledged
+      || pending.action !== 'history-command' || pending.request.command !== 'progress'
+      || pending.request.expected_user_id !== userId || pending.request.anime_id !== animeId
+      || pending.request.command_id !== commandId) return;
+    const stored = await chrome.storage.local.get(WATCH_RECOVERY_KEY);
+    const previous = stored[WATCH_RECOVERY_KEY];
+    const now = Date.now();
+    // A record without an attempt only schedules discovery by generic recovery.
+    // Respect real backoff (including attempt 0 from an explicit Retry-After).
+    if (previous?.commandId === commandId && Number.isSafeInteger(previous.attempt)
+      && Number.isFinite(previous.nextAt) && previous.nextAt > now) {
+      return { status: 429, retryAfterMs: previous.nextAt - now };
+    }
+    await recordWatchRecoveryAttempt(binding, commandId, previous, now);
+    const refreshed = await journal.refresh(userId, async (record, snapshot) => {
+      if (!validWatchHistorySnapshot(snapshot, userId, animeId)) throw new Error('history_snapshot_unavailable');
+      await confirmDeferredEndPredecessor(binding, record.request);
+    });
+    if (refreshed.refreshed) {
+      // The acknowledged POST advanced this history. Other titles can keep their
+      // reads, but no tab may reuse a write capability for the prior version.
+      const effectiveAnimeId = refreshed.snapshot.effective_anime_id;
+      const revision = ++watchRefreshRevision;
+      watchRefreshRevisions.set(`${userId}:${animeId}`, revision);
+      watchRefreshRevisions.set(`${userId}:${effectiveAnimeId}`, revision);
+      for (const [id, capability] of watchCycleCapabilities) {
+        if (capability.userId === userId && (capability.event.match.animeId === animeId
+          || capability.request.expected_effective_anime_id === effectiveAnimeId)) {
+          watchCycleCapabilities.delete(id);
+        }
+      }
+      if (watchSettlementCapability?.commandId === commandId) watchSettlementCapability = null;
+      watchSnapshotRefreshRevisions.set(refreshed.snapshot, { generation: watchControllerGeneration, revision });
+      return { snapshot: refreshed.snapshot, generation: watchControllerGeneration };
+    }
+    const retryAfterMs = refreshed.response?.retryAfterMs;
+    await rememberWatchRetryAfter(binding, commandId, retryAfterMs);
+    return { status: refreshed.response?.status === 429 ? 429 : 503, retryAfterMs };
+  } catch {
+    return { status: 503 };
+  } finally {
+    watchCycleJournals.delete(journal);
+    releaseWatchMutation(reservation);
+  }
+}
+
 // Recover only the original same-account intent, using the existing idempotent
 // journal. Persist admission before network so worker restarts cannot burst.
 function recoverPendingWatch(binding) {
@@ -2301,6 +2398,7 @@ function recoverPendingWatch(binding) {
       }
       const commandId = pending.request.command_id;
       const stored = await chrome.storage.local.get(WATCH_RECOVERY_KEY);
+      if (watchMutation || !localWriteCurrent(binding)) return;
       const previous = stored[WATCH_RECOVERY_KEY];
       const now = Date.now();
       if (!previous || previous.commandId !== commandId || !Number.isFinite(previous.nextAt)) {
@@ -2308,11 +2406,7 @@ function recoverPendingWatch(binding) {
         return;
       }
       if (now < previous.nextAt) { watchRecoveryCheckAt = Math.min(previous.nextAt, now + 60_000); return; }
-      const attempt = Number.isSafeInteger(previous.attempt) && previous.attempt >= 0
-        ? Math.min(previous.attempt + 1, 5) : 1;
-      const delay = Math.min(WATCH_RECOVERY_MAX_INTERVAL_MS, WATCH_RECOVERY_INTERVAL_MS * (3 ** (attempt - 1)));
-      const nextAt = now + delay;
-      await setLocal(binding, { [WATCH_RECOVERY_KEY]: { commandId, nextAt, attempt } });
+      const { nextAt, delay } = await recordWatchRecoveryAttempt(binding, commandId, previous, now);
       watchRecoveryCheckAt = Math.min(nextAt, now + 60_000);
       const outcome = await retryWatchCommand(binding, commandId);
       const retryAfter = outcome?.payload?.retryAfterMs;
@@ -2398,7 +2492,8 @@ function captureCycleProgress(event, binding, previousTarget = null) {
       voice: event.player.voice || event.topVoice || event.recognition.voice || null,
     }, { document_id: event.topDocumentId, navigation_token: event.navigationToken,
       revision: capability.generation });
-    return Object.freeze({ journal, intent, generation: capability.generation, userId: capability.userId });
+    return Object.freeze({ journal, intent, generation: capability.generation,
+      refreshRevision: watchRefreshRevision, userId: capability.userId });
   } catch {
     watchCycleJournals.delete(journal);
     return null;
@@ -2407,6 +2502,7 @@ function captureCycleProgress(event, binding, previousTarget = null) {
 
 async function deliverCapturedCycle(captured, event, binding, userId, terminal = null) {
   if (watchMutation || captured.generation !== watchControllerGeneration || captured.userId !== userId
+    || !watchRequestRefreshCurrent(captured.refreshRevision, captured.intent.request)
     || !progressEventCurrent(event, binding)) return false;
   const requestInFlight = captured.intent.request;
   const reservation = reserveWatchMutation(requestInFlight.command === 'progress'
@@ -2449,6 +2545,7 @@ async function deliverCapturedCycle(captured, event, binding, userId, terminal =
 async function syncCompletedMediaEnd(event, binding, userId, snapshot) {
   if (!snapshot || snapshot.foreground?.cycle_id !== null
     || event.player.ended !== true || event.player.reason !== 'ended') return false;
+  if (!watchSnapshotRefreshCurrent(snapshot, userId, event.match.animeId)) return false;
   const effectiveId = snapshot.effective_anime_id;
   const completion = (await readWatchTerminals(binding))[`${userId}:${effectiveId}`];
   const target = completion?.finalProgress;
@@ -2457,6 +2554,7 @@ async function syncCompletedMediaEnd(event, binding, userId, snapshot) {
   if (Math.round(event.player.currentTime) !== duration
     || !completion.lineage
     || await watchMediaLineage(event, binding, completion.episode, completion.duration) !== completion.lineage) return false;
+  if (!watchSnapshotRefreshCurrent(snapshot, userId, event.match.animeId)) return false;
   const journal = createWatchJournal(binding, event, true);
   try {
     const { originalDocument: _document, ...request } = target;
@@ -2465,7 +2563,7 @@ async function syncCompletedMediaEnd(event, binding, userId, snapshot) {
       episode: completion.episode, position_sec: duration, duration_sec: duration,
     }, { document_id: event.topDocumentId, navigation_token: event.navigationToken,
       revision: watchControllerGeneration });
-    await deliverCapturedCycle({ journal, intent, userId, generation: watchControllerGeneration },
+    await deliverCapturedCycle({ journal, intent, userId, generation: watchControllerGeneration, refreshRevision: watchRefreshRevision },
       event, binding, userId, completion);
     return true;
   } finally {
@@ -2764,9 +2862,11 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   if (cycleCapture?.intent.request.command === 'progress' && position > 0
     && position <= Math.round(player.duration) && progressEventCurrent(event, writeBinding)
     && (await trustedWriteContext(event)).ok && await verifyWatchDocument(event, writeBinding)
-    && progressEventCurrent(event, writeBinding) && cycleCapture.generation === watchControllerGeneration) {
+    && progressEventCurrent(event, writeBinding) && cycleCapture.generation === watchControllerGeneration
+    && watchRequestRefreshCurrent(cycleCapture.refreshRevision, cycleCapture.intent.request)) {
     const request = cycleCapture.intent.request;
-    lastLiveCyclePositions.set(state, { event, binding: writeBinding, request, generation: cycleCapture.generation });
+    lastLiveCyclePositions.set(state, { event, binding: writeBinding, request,
+      generation: cycleCapture.generation, refreshRevision: cycleCapture.refreshRevision });
     const identity = closeProgressIdentity(event);
     if (identity) {
       await setSession(writeBinding, { [`tab-close-progress:${event.tabId}`]: { identity, request,
@@ -2775,7 +2875,8 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
     }
     if (urgent && await deferProgressBehindPending(writeBinding, cycleCapture.journal, request, {
       document_id: event.topDocumentId, navigation_token: event.navigationToken,
-    }, player.observedAt, () => progressEventCurrent(event, writeBinding))) return;
+    }, player.observedAt, () => progressEventCurrent(event, writeBinding)
+      && watchRequestRefreshCurrent(cycleCapture.refreshRevision, request))) return;
     if (!progressEventCurrent(event, writeBinding)) return;
   }
   // Дребезг pause/seeked с той же позицией — не дублировать.
@@ -2847,7 +2948,8 @@ function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), li
     && queuedCapture?.intent.request.command === 'progress' && (async () => {
       const request = queuedCapture.intent.request;
       const current = () => progressEventCurrent(event, writeBinding)
-        && queuedCapture.generation === watchControllerGeneration;
+        && queuedCapture.generation === watchControllerGeneration
+        && watchRequestRefreshCurrent(queuedCapture.refreshRevision, request);
       if (request.position_sec <= 0 || !current() || !(await trustedWriteContext(event)).ok
         || !await verifyWatchDocument(event, writeBinding)) return false;
       return deferProgressBehindPending(writeBinding, queuedCapture.journal, request, {
@@ -4051,12 +4153,32 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       if (!syncAccount || !watchDocumentCurrent(event, writeBinding)) {
         return { ok: false, status: 409, payload: { error: 'sync_account_mismatch' } };
       }
-      const projection = await loadWatchController(event, writeBinding, syncAccount.userId);
-      const storedPending = await chrome.storage.local.get(AniRekoWatchCommandJournal.key);
+      const journalKey = AniRekoWatchCommandJournal.key;
+      const saved = (await chrome.storage.local.get(journalKey))[journalKey];
+      const userId = syncAccount.userId;
+      const animeId = event.match.animeId;
+      // Reload may invalidate the media journal after its POST was acknowledged.
+      // Retire that receipt before publishing the replacement document's view.
+      if (!watchProgressRefreshFlight && saved?.acknowledged === true && saved.request?.command === 'progress'
+        && saved.request.expected_user_id === userId && saved.request.anime_id === animeId) {
+        watchProgressRefreshFlight = { userId, animeId, revision: writeBinding.revision,
+          pending: refreshAcknowledgedWatchProgress(writeBinding, userId, animeId, saved.request.command_id)
+            .finally(() => { watchProgressRefreshFlight = null; }) };
+      }
+      const flight = watchProgressRefreshFlight;
+      const refreshed = flight?.userId === userId && flight.animeId === animeId && flight.revision === writeBinding.revision
+        ? await flight.pending : null;
+      if (refreshed?.status) {
+        if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
+        return { ok: false, status: refreshed.status, payload: { pending: true, retryAfterMs: refreshed.retryAfterMs } };
+      }
+      const snapshot = refreshed?.generation === watchControllerGeneration ? refreshed.snapshot : null;
+      const projection = await loadWatchController(event, writeBinding, userId, snapshot);
+      const storedPending = await chrome.storage.local.get(journalKey);
       if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
       let pendingIntent = null;
       let settlementCapabilityId = null;
-      if (Object.hasOwn(storedPending, AniRekoWatchCommandJournal.key)) {
+      if (Object.hasOwn(storedPending, journalKey)) {
         const journal = createWatchJournal(writeBinding);
         try {
           const pending = await journal.pending();
@@ -4075,7 +4197,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
       recoverPendingWatch(writeBinding);
       return { ok: true, status: 200, payload: { ...projection,
-        pending: Object.hasOwn(storedPending, AniRekoWatchCommandJournal.key), pendingIntent, settlementCapabilityId } };
+        pending: Object.hasOwn(storedPending, journalKey), pendingIntent, settlementCapabilityId } };
     }
     case 'popup-watch-command':
       if (message.expectedRevision !== localWriteRevision || typeof message.capabilityId !== 'string') {
@@ -4361,7 +4483,8 @@ async function flushTabProgress(tabId, writeBinding, removed) {
     }
     const account = await activeSyncAccount(writeBinding);
     if (account?.userId !== request.expected_user_id || watchMutation || !stillCurrent()) return;
-    if (!live || live.generation !== watchControllerGeneration) {
+    if (!live || live.generation !== watchControllerGeneration
+      || !watchRequestRefreshCurrent(live.refreshRevision, request)) {
       const snapshot = await readWatchHistory(event, writeBinding, account.userId, true, true);
       const origin = snapshot?.origins?.find(row => row.history_id === request.history_id
         && row.anime_id === request.anime_id && row.state?.current?.cycle_id === request.cycle_id);

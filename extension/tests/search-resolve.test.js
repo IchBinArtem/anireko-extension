@@ -2395,6 +2395,227 @@ test('actual acknowledged command survives restart and retries GET only', async 
   assert.equal(posts.length, 1);
 });
 
+test('popup restores acknowledged playback progress after the source document reloads', async () => {
+  const posts = [];
+  const snapshot = completeControllerSnapshot(true);
+  const { context, chrome, storage } = loadServiceWorker({
+    historyFetchImpl: async (_url, options) => {
+      if (options.method === 'POST') {
+        const request = JSON.parse(options.body);
+        posts.push(request);
+        snapshot.start_state.version++;
+        snapshot.start_state.current.position_sec = request.position_sec;
+        return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+          anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+      }
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+    fetchImpl: async () => { throw new Error('unexpected_endpoint'); },
+  });
+  const { state, send } = prepareController(context, chrome);
+  state.player = { ...state.player, watched: false, currentTime: 123 };
+  await context.maybeSyncProgress(state, true);
+
+  const pendingKey = 'watch-command-pending-v1';
+  let releaseAcknowledgement, navigated;
+  const heldAcknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
+  const navigation = new Promise((resolve) => { navigated = resolve; });
+  const originalSet = storage.local.set.bind(storage.local);
+  storage.local.set = async (items) => {
+    await originalSet(items);
+    if (items[pendingKey]?.acknowledged === true) {
+      state.topDocumentId = 'native-document-b';
+      state.navigationToken = 'navigation-b';
+      state.player = { playbackStarted: false };
+      context.invalidateWatchController();
+      navigated();
+      await heldAcknowledgement;
+    }
+  };
+  chrome.tabs.sendMessage = async (_tabId, message, options) => {
+    if (message.type !== 'anireko-detector-status') return;
+    if (options.documentId !== state.topDocumentId) return;
+    return { ok: true, documentUrl: state.pageUrl, documentToken: state.navigationToken };
+  };
+  state.player = { ...state.player, currentTime: 255, playing: false, paused: true, reason: 'pause' };
+  const pause = context.maybeSyncProgress(state, true);
+  let read, reread;
+  try {
+    await Promise.race([navigation, pause]);
+    assert.deepEqual(posts.map(request => [request.command, request.position_sec]), [['progress', 255]]);
+    assert.equal((await storage.local.get(pendingKey))[pendingKey].acknowledged, true);
+    const revision = (await context.handlePopupRequest({ type: 'popup-runtime-info' })).payload.localWriteRevision;
+    const readHistory = () => send({ type: 'popup-watch-history', tabId: 71, expectedRevision: revision });
+    const originalRemove = storage.local.remove.bind(storage.local);
+    storage.local.remove = async (keys) => {
+      await originalRemove(keys);
+      if (keys === pendingKey) {
+        // The popup requests a second projection when the journal entry disappears.
+        reread = readHistory();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    read = readHistory();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally { releaseAcknowledgement(); }
+  await pause;
+  for (const response of [await read, await reread]) {
+    assert.equal(response.ok, true);
+    assert.equal(response.payload.snapshot.origins[0].state.current.position_sec, 255);
+    assert.equal(response.payload.pending, false, 'acknowledged progress does not block the new document');
+    assert.equal(response.payload.pendingIntent, null);
+  }
+  assert.equal((await storage.local.get(pendingKey))[pendingKey], undefined);
+  assert.equal(posts.length, 1, 'opening the popup must not repeat the progress POST');
+});
+
+async function admitAcknowledgedControllerProgress(context) {
+  const journal = context.createWatchJournal(context.captureLocalWrite());
+  const intent = journal.capture('history-command', {
+    anime_id: 101, expected_effective_anime_id: 101, expected_user_id: 18,
+    history_id: controllerHistoryId, cycle_id: controllerCycleId, command: 'progress',
+    command_id: '44444444-4444-4444-8444-444444444444', expected_version: 1,
+    expected_foreground_generation: 1, episode: 3, position_sec: 255, duration_sec: 1200, voice: null,
+  }, { document_id: 'previous-document', navigation_token: 'previous-navigation', revision: 1 });
+  await journal.admit(intent);
+  assert.equal((await journal.deliver(18)).acknowledged, true);
+  return intent.request.command_id;
+}
+
+test('popup acknowledged progress honors persisted cooldowns without a second history GET', async () => {
+  let now = 5000;
+  let historyStatus = 429;
+  const calls = [];
+  const snapshot = controllerSnapshot(true);
+  const historyFetchImpl = async (_url, options) => {
+    calls.push(options.method ?? 'GET');
+    if (options.method === 'POST') return { ok: true, status: 200, json: async () => ({
+      history_id: controllerHistoryId, anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state,
+    }) };
+    if (historyStatus !== 200) return { ok: false, status: historyStatus, json: async () => ({}),
+      headers: { get: key => historyStatus === 429 && key === 'Retry-After' ? '3600' : null } };
+    return { ok: true, status: 200, json: async () => snapshot };
+  };
+  const first = loadServiceWorker({ historyFetchImpl });
+  first.context.testClock = now;
+  vm.runInContext('Date.now = () => testClock', first.context);
+  const firstPopup = prepareController(first.context, first.chrome);
+  const commandId = await admitAcknowledgedControllerProgress(first.context);
+  const read = ({ context }, { send }) => send({ type: 'popup-watch-history', tabId: 71,
+    expectedRevision: context.captureLocalWrite().revision });
+
+  assert.equal((await read(first, firstPopup)).ok, false);
+  assert.deepEqual(calls, ['POST', 'GET'], '429 does not trigger a second GET through projection');
+  const deadline = now + 3600000;
+  const recovery = (await first.storage.local.get('watch-recovery-v1'))['watch-recovery-v1'];
+  assert.equal(recovery.commandId, commandId);
+  assert.equal(recovery.nextAt, deadline);
+  assert.equal((await read(first, firstPopup)).ok, false);
+  assert.deepEqual(calls, ['POST', 'GET']);
+
+  const restarted = loadServiceWorker({ localStorage: first.storage.local, historyFetchImpl });
+  vm.runInContext('Date.now = () => testClock', restarted.context);
+  const restartedPopup = prepareController(restarted.context, restarted.chrome);
+  now = deadline - 1;
+  restarted.context.testClock = now;
+  assert.equal((await read(restarted, restartedPopup)).ok, false);
+  assert.deepEqual(calls, ['POST', 'GET'], 'worker restart does not reset pacing');
+  now = deadline;
+  restarted.context.testClock = now;
+  historyStatus = 503;
+  assert.equal((await read(restarted, restartedPopup)).ok, false);
+  assert.deepEqual(calls, ['POST', 'GET', 'GET'], 'temporary failure also stops projection fallback');
+  const secondRecovery = (await restarted.storage.local.get('watch-recovery-v1'))['watch-recovery-v1'];
+  assert.equal(secondRecovery.nextAt, deadline + 15 * 60_000, 'temporary failure uses the existing backoff');
+  assert.equal((await read(restarted, restartedPopup)).ok, false);
+  assert.deepEqual(calls, ['POST', 'GET', 'GET']);
+
+  restarted.context.testClock = secondRecovery.nextAt;
+  historyStatus = 200;
+  const result = await read(restarted, restartedPopup);
+  assert.equal(result.ok, true);
+  assert.equal(result.payload.pending, false);
+  assert.deepEqual(calls, ['POST', 'GET', 'GET', 'GET'], 'confirmed recovery supplies the fresh projection directly');
+});
+
+test('popup acknowledged progress refresh stays scoped to the current account and title', async () => {
+  const scopes = [];
+  let holdOriginal = false;
+  let firstGet, releaseGet;
+  const entered = new Promise((resolve) => { firstGet = resolve; });
+  const held = new Promise((resolve) => { releaseGet = resolve; });
+  let enterOther, releaseOther;
+  const otherEntered = new Promise((resolve) => { enterOther = resolve; });
+  const otherHeld = new Promise((resolve) => { releaseOther = resolve; });
+  let holdOther = false;
+  let activeUser = 18;
+  const { context, chrome } = loadServiceWorker({
+    historyFetchImpl: async (url, options) => {
+      const animeId = Number(new URL(url).searchParams.get('anime_id'));
+      const snapshot = controllerSnapshot(options.method === 'POST' || animeId === 101);
+      if (options.method === 'POST') return { ok: true, status: 200, json: async () => ({
+        history_id: controllerHistoryId, anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state,
+      }) };
+      snapshot.user_id = activeUser;
+      snapshot.requested_anime_id = snapshot.effective_anime_id = snapshot.foreground.anime_id = animeId;
+      scopes.push([activeUser, animeId]);
+      if (holdOther && animeId === 202) {
+        enterOther();
+        await otherHeld;
+      }
+      if (holdOriginal && activeUser === 18 && animeId === 101) {
+        holdOriginal = false;
+        firstGet();
+        await held;
+      }
+      return { ok: true, status: 200, json: async () => snapshot };
+    },
+  });
+  const { state, send } = prepareController(context, chrome);
+  const second = { ...state, tabId: 72, match: { ...state.match, animeId: 202 } };
+  context.testOtherTitle = second;
+  vm.runInContext('stateByTab[72] = testOtherTitle;', context);
+  context.activeSyncAccount = async () => ({ userId: activeUser });
+
+  const read = (tabId) => send({ type: 'popup-watch-history', tabId,
+    expectedRevision: context.captureLocalWrite().revision });
+  const sameTitle = { ...state, tabId: 73 };
+  context.testSameTitle = sameTitle;
+  vm.runInContext('stateByTab[73] = testSameTitle;', context);
+  await admitAcknowledgedControllerProgress(context);
+  scopes.length = 0;
+  assert.equal((await read(72)).payload.pending, true);
+  assert.deepEqual(scopes, [[18, 202]], 'another title cannot trigger recovery of the original');
+  holdOriginal = true;
+  const initial = read(71);
+  try {
+    await entered;
+    for (const [userId, tabId, animeId] of [[18, 72, 202], [19, 71, 101]]) {
+      activeUser = userId;
+      const other = await Promise.race([read(tabId), new Promise((resolve) => setImmediate(resolve))]);
+      assert.equal(other?.ok, true, 'unrelated scope keeps its own history read available');
+      assert.equal(other.payload.snapshot.requested_anime_id, animeId);
+    }
+    assert.deepEqual(scopes, [[18, 202], [18, 101], [18, 202], [19, 101]]);
+    activeUser = 18;
+    vm.runInContext('invalidateWatchController()', context);
+    const sameTitleProjection = await context.loadWatchController(
+      context.captureProgressEvent(sameTitle),
+      context.captureLocalWrite(), 18);
+    const oldPause = sameTitleProjection.actions.find(action => action.command === 'pause');
+    assert.ok(oldPause, 'another tab holds a capability for the old history version');
+    context.testOldPause = oldPause.capabilityId;
+    holdOther = true;
+    const other = read(72);
+    await otherEntered;
+    releaseGet();
+    assert.equal((await initial).ok, true, 'unrelated navigation cannot cancel acknowledged refresh');
+    assert.equal(vm.runInContext('watchCycleCapabilities.has(testOldPause)', context), false);
+    releaseOther();
+    assert.equal((await other).ok, true, 'acknowledged refresh cannot cancel another history read');
+  } finally { activeUser = 18; releaseGet(); releaseOther(); await initial; }
+});
+
 test('actual command rejects a replaced native document before durable admission', async () => {
   const posts = [];
   const { context, chrome, storage } = loadServiceWorker({ historyFetchImpl: async (_url, options) => {
