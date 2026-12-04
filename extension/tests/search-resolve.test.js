@@ -121,7 +121,7 @@ for (const batch of [false,true]) {
   });
 }
 
-test('ordinary multi-frame worker queue still prefers playing media', async () => {
+test('ordinary multi-frame worker queue prefers playing media after confirming iframe visibility', async () => {
   const {context}=loadServiceWorker({fetchImpl:async()=>({ok:true,status:200,json:async()=>({data:[]})})});
   const now=Date.now(),url='https://example.com/watch',childUrl='https://player.example/embed';
   context.seedState={tabId:7,topDocumentId:'top',navigationToken:'top-token',pageUrl:url,sourceOrigin:'https://example.com',
@@ -130,12 +130,55 @@ test('ordinary multi-frame worker queue still prefers playing media', async () =
   const top={topFrame:true,documentId:'top',documentToken:'top-token',documentUrl:url,origin:'https://example.com',topOrigin:'https://example.com'};
   const child={topFrame:false,documentId:'child',documentToken:'child-token',documentUrl:childUrl,origin:'https://player.example',topOrigin:'https://example.com',frameId:1};
   const common={type:'player-progress',currentTime:20,duration:1000,locallyVisible:true,observedAt:now,reason:'pause'};
-  context.queueSensorMessage({...common,frameUrl:url,playerInstanceId:'top-video',episode:2,playing:false,paused:true},
+  context.queueSensorMessage({...common,frameUrl:url,playerInstanceId:'top-video',episode:2,playing:false,paused:true,playbackStarted:true},
     {tab:{id:7,url},frameId:0,documentId:'top'},top);
   context.queueSensorMessage({...common,frameUrl:childUrl,playerInstanceId:'child-video',episode:1,playing:true,paused:false},
     {tab:{id:7,url},frameId:1,documentId:'child'},child);
   await vm.runInContext("tabQueues['7']",context);
+  assert.equal(context.seedState.displayPlayer?.documentId, 'top');
+  assert.equal(context.seedState.player, null, 'the display fallback is unavailable for progress writes');
+  context.queueSensorMessage({ type: 'frame-visibility', observedAt: now, frames: [] },
+    { tab: { id: 7, url }, frameId: 1, documentId: 'child' }, child);
+  context.queueSensorMessage({
+    type: 'frame-visibility',
+    observedAt: now,
+    frames: [{ src: childUrl, visible: true, rect: { width: 640, height: 360 } }],
+  }, { tab: { id: 7, url }, frameId: 0, documentId: 'top' }, top);
+  await vm.runInContext("tabQueues['7']",context);
+  assert.equal(context.seedState.player?.documentId, 'child');
+  assert.equal(context.seedState.displayPlayer, null);
   assert.equal(context.activePlayer(context.seedState).documentId,'child');
+});
+
+test('a playing video in an unconfirmed frame cannot displace the paused visible episode', () => {
+  const { context } = loadServiceWorker();
+  const now = Date.now();
+  const state = {
+    pageUrl: 'https://animesss.com/aniserials/video/action/3586-gerb-demonov.html',
+    players: {
+      episode: {
+        frameId: 2, frameVisible: true, locallyVisible: true, episode: 6,
+        duration: 1491, observedAt: now, lastAdvancedAt: now, progress: 0.008,
+        playing: true, paused: false,
+      },
+      competing: {
+        frameId: 3, frameVisible: null, locallyVisible: true,
+        duration: 1491, observedAt: now, lastAdvancedAt: now, playing: true,
+      },
+    },
+  };
+  const { episode, competing } = state.players;
+  assert.equal(context.activePlayer(state), episode);
+  episode.playing = false;
+  episode.paused = true;
+  assert.equal(context.activePlayer(state), episode);
+  assert.equal(context.playerEntryForEpisodeSignal(state, {
+    topFrame: true, sourceKind: 'document-event',
+  }), null, 'an ambiguous episode signal cannot relabel the paused episode');
+  episode.frameVisible = false;
+  assert.equal(context.activePlayer(state), null);
+  competing.frameVisible = true;
+  assert.equal(context.activePlayer(state), competing);
 });
 
 test('Dream Cast stored display yields to a mismatched current receipt', () => {

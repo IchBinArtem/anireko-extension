@@ -1411,7 +1411,7 @@ test('recognizes anime before playback and confirms player after playback starts
   // The popup renders once at load; wait for recognition (incl. the search
   // API mapping) to be persisted before opening it.
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
-  await waitForDetectorReady(tabId);
+  await expect.poll(async () => Boolean((await storedTabState(tabId))?.player)).toBe(true);
 
   const popup = await openPopup(tabId);
   await expect(popup.locator('#anime-check')).toHaveClass(/success/);
@@ -2968,6 +2968,64 @@ test('keeps the visible episodic player active when a hidden short video is also
   expect((await storedTabState(tabId))?.player?.episode).toBe(2);
   await popup.close();
   await page.close();
+});
+
+test('popup keeps paused display-only episode and progress across session updates', async () => {
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await waitForDetectorReady(tabId);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
+    currentTime: 155,
+    paused: false,
+  });
+  await waitForPlayerProgress(tabId, 0.5);
+  const state = await storedTabState(tabId);
+  // Keep the synthetic popup projection independent of the live tab's reports.
+  const popupTabId = 2_000_000_000;
+  const key = `tab:${popupTabId}`;
+  const snapshot = {
+    ...state,
+    player: null,
+    voice: 'Unconfirmed Voice',
+    displayPlayer: { ...state.player, currentTime: 155, progress: 0.5, playing: false, paused: true, voice: null },
+  };
+  await worker.evaluate(async ({ key, snapshot }) => {
+    await chrome.storage.session.set({ [key]: snapshot });
+  }, { key, snapshot });
+
+  const popup = await context.newPage();
+  await popup.addInitScript(({ id, url, token }) => {
+    const getTab = chrome.tabs.get.bind(chrome.tabs);
+    const sendMessage = chrome.tabs.sendMessage.bind(chrome.tabs);
+    chrome.tabs.get = ((requestedId: number) => requestedId === id
+      ? Promise.resolve({ id, url })
+      : getTab(requestedId)) as typeof chrome.tabs.get;
+    chrome.tabs.sendMessage = ((requestedId: number, message: { type?: string }, options?: chrome.tabs.MessageSendOptions) =>
+      requestedId === id && message.type === 'anireko-detector-status'
+        ? Promise.resolve({ ok: true, documentUrl: url, documentToken: token })
+        : sendMessage(requestedId, message, options)) as typeof chrome.tabs.sendMessage;
+  }, { id: popupTabId, url: state.pageUrl, token: state.navigationToken });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${popupTabId}`);
+  await expect(popup.locator('#episode')).toHaveText('Серия 2');
+  await expect(popup.locator('#status')).toHaveText('пауза');
+  await expect(popup.locator('#voice')).toHaveText('—');
+  await expect(popup.locator('#progress')).toHaveText('50.0%');
+  let reloads = 0;
+  popup.on('framenavigated', (frame) => {
+    if (frame === popup.mainFrame()) reloads += 1;
+  });
+  snapshot.displayPlayer.progress = 0.6;
+  snapshot.displayPlayer.episode = 3;
+  await worker.evaluate(async ({ key, snapshot }) => {
+    await chrome.storage.session.set({ [key]: snapshot });
+  }, { key, snapshot });
+  await expect(popup.locator('#progress')).toHaveText('60.0%');
+  await expect(popup.locator('#episode')).toHaveText('Серия 3');
+  expect(reloads).toBe(0);
+  await popup.close();
+  await page.close();
+  await worker.evaluate(async (key) => chrome.storage.session.remove(key), key);
 });
 
 test('native Chrome host access detects an unseen site and its cross-origin player', async () => {

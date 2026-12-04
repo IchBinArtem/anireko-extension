@@ -324,7 +324,8 @@ function eligibleSignalPlayer(player) {
 }
 
 function activePlayerEntry(state) {
-  const active = activePlayer(state);
+  // An unconfirmed frame can still be the source of an ambiguous episode signal.
+  const active = activePlayer(state, { requireConfirmedVisibility: false });
   return Object.entries(state.players || {}).find(([, player]) => player === active) || null;
 }
 
@@ -3022,7 +3023,7 @@ function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), li
   return queued;
 }
 
-function activePlayer(state) {
+function activePlayer(state, { requireConfirmedVisibility = true } = {}) {
   const now = Date.now();
   let players = Object.values(state.players || {});
   if (isDreamCastReleaseUrl(state.pageUrl)) {
@@ -3049,6 +3050,10 @@ function activePlayer(state) {
     players = players.filter(player => player.documentId === receipt.documentId && player.frameId === 0
       && player.frameUrl === receipt.url && player.playerInstanceId === receipt.playerId
       && player.playerSequence === receipt.sequence && player.mediaGeneration === receipt.mediaGeneration);
+  }
+  // Rank only visible candidates so a rejected frame cannot mask a paused player.
+  if (requireConfirmedVisibility) {
+    players = players.filter(AniRekoTrust.playerVisibilityConfirmed);
   }
   return players.sort((left, right) => {
     const score = (player) => {
@@ -3174,15 +3179,16 @@ function statusIcon(size, state) {
 }
 
 async function updateActionIcon(tabId, state) {
-  const renderKey = actionIconRenderKey(state);
+  const displayState = state.displayPlayer ? { ...state, player: state.displayPlayer } : state;
+  const renderKey = actionIconRenderKey(displayState);
   const cacheKey = String(tabId);
   if (actionIconRenderKeyByTab.get(cacheKey) === renderKey) return false;
   try {
     await chrome.action.setIcon({
       tabId,
       imageData: {
-        16: statusIcon(16, state),
-        32: statusIcon(32, state),
+        16: statusIcon(16, displayState),
+        32: statusIcon(32, displayState),
       },
     });
     actionIconRenderKeyByTab.set(cacheKey, renderKey);
@@ -3784,10 +3790,18 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.taste = null;
   }
   if (!stateMatchesLatestReceipt(tabId, current)) return;
-  const detectedPlayer = activePlayer(current);
-  current.player = detectedPlayer && AniRekoTrust.playerVisibilityConfirmed(detectedPlayer)
+  const detectedPlayer = activePlayer(current, { requireConfirmedVisibility: false });
+  const trustedPlayer = detectedPlayer && AniRekoTrust.playerVisibilityConfirmed(detectedPlayer)
     ? detectedPlayer
-    : isDreamCastReleaseUrl(current.pageUrl) ? null : activePlayerHint(current);
+    : null;
+  const dreamCastPage = isDreamCastReleaseUrl(current.pageUrl);
+  current.player = trustedPlayer || (dreamCastPage ? null : activePlayerHint(current));
+  // Keep the visible player on screen without attributing another frame's
+  // episode or voice to it while the highest-ranked candidate is unconfirmed.
+  const visiblePlayer = !trustedPlayer && detectedPlayer && !dreamCastPage ? activePlayer(current) : null;
+  current.displayPlayer = visiblePlayer?.paused === true && visiblePlayer.playbackStarted === true
+    ? visiblePlayer
+    : null;
   current.voice = current.player?.voice
     || current.topVoice
     || current.recognition?.voice

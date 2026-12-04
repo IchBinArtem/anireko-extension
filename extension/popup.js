@@ -82,27 +82,36 @@
   }
   const sessionStored = key ? await chrome.storage.session.get(key) : {};
   const state = sessionStored[key];
-  const displayFingerprint = (value) => JSON.stringify([
-    Boolean(value),
-    Boolean(value?.probe),
-    value?.navigationToken || null,
-    value?.pageUrl || null,
-    value?.recognition?.title || null,
-    value?.match || null,
-    value?.player ? {
-      player: value.player.player || null,
-      playbackStarted: value.player.playbackStarted === true,
-      playing: value.player.playing === true,
-      watched: value.player.watched === true,
-      duration: Number.isFinite(value.player.duration) ? value.player.duration : null,
-      episode: value.player.episode ?? null,
-      playbackRate: Number.isFinite(value.player.playbackRate) ? value.player.playbackRate : 1,
-    } : null,
-    value?.episode || null,
-    value?.voice || null,
-  ]);
+  const displayPlayer = (value) => value?.displayPlayer || value?.player;
+  const displayVoice = (value) => value?.displayPlayer
+    ? value.displayPlayer.voice
+    : value?.voice || value?.recognition?.voice;
+  const displayFingerprint = (value) => {
+    const player = value?.player;
+    return JSON.stringify([
+      Boolean(value),
+      Boolean(value?.probe),
+      value?.navigationToken || null,
+      value?.pageUrl || null,
+      value?.recognition?.title || null,
+      value?.match || null,
+      player ? {
+        player: player.player || null,
+        playbackStarted: player.playbackStarted === true,
+        playing: player.playing === true,
+        watched: player.watched === true,
+        duration: Number.isFinite(player.duration) ? player.duration : null,
+        episode: player.episode ?? null,
+        playbackRate: Number.isFinite(player.playbackRate) ? player.playbackRate : 1,
+      } : null,
+      value?.episode || null,
+      value?.voice || null,
+    ]);
+  };
   const initialDisplayFingerprint = displayFingerprint(state);
   let pauseSessionStateReload = false;
+  let latestDisplayState = state;
+  let playerFieldsReady = false;
   if (key) {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'session' || !changes[key]?.newValue) return;
@@ -112,11 +121,16 @@
         location.reload();
         return;
       }
+      const hadDisplayFallback = Boolean(latestDisplayState?.displayPlayer);
+      latestDisplayState = nextState;
+      if (hadDisplayFallback || nextState.displayPlayer) {
+        if (playerFieldsReady) renderPlayerFields(nextState);
+        return;
+      }
       const progressElement = document.getElementById('progress');
       if (progressElement) {
-        progressElement.textContent = nextState.player?.progress == null
-          ? '—'
-          : `${(nextState.player.progress * 100).toFixed(1)}%`;
+        const progress = displayPlayer(nextState)?.progress;
+        progressElement.textContent = progress == null ? '—' : `${(progress * 100).toFixed(1)}%`;
       }
     });
   }
@@ -603,7 +617,6 @@
   }
   const recognition = state.recognition;
   const player = state.player;
-  const players = Object.values(state.players || {});
   const animeFound = Boolean(recognition?.title);
   if (!animeFound && !state.probe) {
     renderPageUnavailable('findingAnimePage', 'checkingPageMetadata');
@@ -617,13 +630,6 @@
   for (const id of animeDetailIds) document.getElementById(id).hidden = false;
   document.getElementById('account-warning').hidden = true;
   renderStats(stored['watch-history']);
-  const playerFound = Boolean(player);
-  // Episode is optional — movies and unmarked players are still fully tracked.
-  const playerReady = playerFound
-    && player.playbackStarted === true
-    && Number.isFinite(player.currentTime)
-    && Number.isFinite(player.duration)
-    && player.duration > 0;
   const match = state.match;
   const matchConfirmed = match?.status === 'ok' && (match.exact === true || match.manual === true);
 
@@ -633,15 +639,6 @@
     matchConfirmed ? '✓' : animeFound ? '?' : '·',
     matchConfirmed ? t('animeFoundTitle') : animeFound ? t('catalogMatchRequiredTitle') : t('animeNotConfirmedTitle'),
     animeFound ? recognition.title : t('metadataTitleMissing')
-  );
-  setCheck(
-    'player-check',
-    playerReady ? 'success' : playerFound ? 'waiting' : 'pending',
-    playerReady ? '✓' : playerFound ? '▶' : '·',
-    playerReady ? t('playerReadyTitle') : playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
-    playerReady
-      ? `${player.episode != null ? t('episodeLabel', String(player.episode)) : t('movieUnmarked')} · ${t('minutesShort', String(Math.round(player.duration / 60)))} · ${t('timingReadable')}`
-      : playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
   );
   // Unreadable-player diagnostics are auto-reported by the service worker
   // (KAN-2715) — no user action needed, so no UI for it here.
@@ -785,27 +782,46 @@
   // Compatibility is supporting context here; the anime page is the popup's
   // single primary destination, so we deliberately avoid a competing link.
   // Publish validated local fields before any account/history network wait.
-  const episode = player?.episode ?? recognition?.episode;
-  set('episode', episode != null ? t('episodeLabel', String(episode)) : t('episodeUnknown'));
-  set('voice', state.voice || recognition?.voice);
-  set('player', player?.player);
-  const playerCount = players.length || (player?.player === 'iframe-shell' ? 1 : null);
-  set('player-count', playerCount);
-  document.getElementById('player-count-label').textContent = playerCount
-    ? ` ${t(`playerCount${pluralCategory(playerCount)}`)}`
-    : '';
-  const rate = Number.isFinite(player?.playbackRate) ? player.playbackRate : 1;
-  const rateSuffix = rate !== 1 ? ` ×${rate}` : '';
-  set('status', player?.watched ? t('statusWatched')
-    : player?.playing ? `${t('statusWatching')}${rateSuffix}`
-      : player?.playbackStarted ? `${t('statusPaused')}${rateSuffix}` : playerFound ? t('statusWaiting') : null);
-  document.getElementById('status').className = `status-chip${player?.watched ? ' ok' : ''}`;
-  set('progress', player?.progress == null ? null : `${(player.progress * 100).toFixed(1)}%`);
-  const hint = document.getElementById('hint');
-  if (playerReady || (playerFound && matchConfirmed)) hint.hidden = true;
-  else set('hint', matchConfirmed
-    ? t('animeFoundPlayVideo')
-    : t('catalogMatchNotConfirmed'));
+  function renderPlayerFields(value) {
+    const player = displayPlayer(value);
+    const playerFound = Boolean(player);
+    // Episode is optional for movies and unmarked players.
+    const playerReady = playerFound
+      && player.playbackStarted === true
+      && Number.isFinite(player.currentTime)
+      && Number.isFinite(player.duration)
+      && player.duration > 0;
+    setCheck(
+      'player-check',
+      playerReady ? 'success' : playerFound ? 'waiting' : 'pending',
+      playerReady ? '✓' : playerFound ? '▶' : '·',
+      playerReady ? t('playerReadyTitle') : playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
+      playerReady
+        ? `${player.episode != null ? t('episodeLabel', String(player.episode)) : t('movieUnmarked')} · ${t('minutesShort', String(Math.round(player.duration / 60)))} · ${t('timingReadable')}`
+        : playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
+    );
+    const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
+    set('episode', episode != null ? t('episodeLabel', String(episode)) : t('episodeUnknown'));
+    set('voice', displayVoice(value));
+    set('player', player?.player);
+    const playerCount = Object.keys(value.players || {}).length || (player?.player === 'iframe-shell' ? 1 : null);
+    set('player-count', playerCount);
+    document.getElementById('player-count-label').textContent = playerCount
+      ? ` ${t(`playerCount${pluralCategory(playerCount)}`)}`
+      : '';
+    const rate = Number.isFinite(player?.playbackRate) ? player.playbackRate : 1;
+    const rateSuffix = rate !== 1 ? ` ×${rate}` : '';
+    set('status', player?.watched ? t('statusWatched')
+      : player?.playing ? `${t('statusWatching')}${rateSuffix}`
+        : player?.playbackStarted ? `${t('statusPaused')}${rateSuffix}` : playerFound ? t('statusWaiting') : null);
+    document.getElementById('status').className = `status-chip${player?.watched ? ' ok' : ''}`;
+    set('progress', player?.progress == null ? null : `${(player.progress * 100).toFixed(1)}%`);
+    const hint = document.getElementById('hint');
+    hint.hidden = playerReady || (playerFound && matchConfirmed);
+    if (!hint.hidden) set('hint', matchConfirmed ? t('animeFoundPlayVideo') : t('catalogMatchNotConfirmed'));
+  }
+  playerFieldsReady = true;
+  renderPlayerFields(latestDisplayState);
 
   await renderAccount();
   void refreshAccountActivity();
