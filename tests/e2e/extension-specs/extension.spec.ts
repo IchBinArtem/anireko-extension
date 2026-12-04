@@ -2209,6 +2209,49 @@ test('embedded player resumes the new episode on the same source without changin
   }
 });
 
+test('same-task episode selection before a seek saves the next episode', async () => {
+  const page = await context.newPage();
+  try {
+    const url = `${siteBase}/shadow-anime.html`;
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const frame = page.frameLocator('iframe');
+    const video = frame.locator('#shadow-video');
+    await video.evaluate(media => {
+      const selection = document.createElement('button');
+      selection.className = 'chip chip--episode';
+      selection.setAttribute('aria-expanded', 'false');
+      selection.textContent = 'Серия 3';
+      media.before(selection);
+    });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
+    const positions = () => worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const records = Object.values(history?.records || {}) as { episode: number; position: number }[];
+      return [3, 5].map(episode => records.find(record => record.episode === episode)?.position);
+    });
+    await expect.poll(async () => (await positions())[0]).toBeCloseTo(8, 0);
+    const original = (await positions())[0];
+
+    await video.evaluate(element => {
+      const media = element as HTMLVideoElement;
+      return new Promise<void>(resolve => {
+        media.addEventListener('seeked', () => resolve(), { once: true });
+        document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
+        media.currentTime = 120;
+      });
+    });
+
+    await expect.poll(async () => (await positions())[1]).toBeCloseTo(120, 1);
+    expect((await positions())[0]).toBe(original);
+  } finally {
+    await page.close();
+  }
+});
+
+
 test('detects a shadow-DOM web-component player and joins the host episode attribute', async () => {
   const page = await context.newPage();
   await page.goto(`${siteBase}/shadow-anime.html`);
