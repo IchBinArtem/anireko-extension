@@ -149,6 +149,8 @@ let searchBackoffUntil = 0;
 // 5s tick was the hottest local path. Non-timeupdate events flush immediately.
 const HISTORY_FLUSH_INTERVAL_MS = 15000;
 let historyCache = null;
+let historyNeedsCheckpoint = false;
+let historyCheckpointRevision = 0;
 let historyLastFlushAt = 0;
 
 const completionMetadataRefreshedInSession = new Set();
@@ -3379,16 +3381,16 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
 // write happens at most every 15s. Meaningful events (pause/ended/seeked/
 // watched transition) flush immediately, so at most ~15s of counters are at
 // risk if the service worker dies mid-session.
-async function flushHistory(player, watchedTransition = false, writeBinding = captureLocalWrite()) {
+async function flushHistory(reason, watchedTransition, writeBinding) {
   requireLocalWrite(writeBinding);
+  if (!historyCache || !historyNeedsCheckpoint) return;
   const now = Date.now();
   // Только ПЕРЕХОД через 80% форсирует flush; устоявшееся watched-состояние
   // (тики после порога до конца серии) живёт под обычным 15с-дебаунсом.
-  if (player.reason === 'timeupdate' && !watchedTransition
+  if (reason === 'timeupdate' && !watchedTransition
     && now - historyLastFlushAt < HISTORY_FLUSH_INTERVAL_MS) {
     return;
   }
-  historyLastFlushAt = now;
   const history = historyCache;
   history.records = Object.fromEntries(Object.entries(history.records)
     .sort(([, left], [, right]) => right.lastWatchedAt - left.lastWatchedAt)
@@ -3398,9 +3400,12 @@ async function flushHistory(player, watchedTransition = false, writeBinding = ca
     .slice(0, 90));
   history.updatedAt = now;
   await setLocal(writeBinding, { 'watch-history': history });
+  historyLastFlushAt = now;
+  historyNeedsCheckpoint = false;
 }
 
-function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captureLocalWrite()) {
+function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captureLocalWrite(),
+  checkpointRevision = historyCheckpointRevision) {
   const event = captureProgressEvent(state);
   const recognition = event.recognition;
   player = Object.freeze({ ...(player || {}) });
@@ -3506,7 +3511,10 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
     }
     history.days[dateKey] = day;
 
-    await flushHistory(player, watchedTransition, writeBinding);
+    historyNeedsCheckpoint = true;
+    // A report received before a tab switch can reach the history queue after it.
+    const checkpointedSinceReceipt = checkpointRevision !== historyCheckpointRevision;
+    await flushHistory(checkpointedSinceReceipt ? 'tab-checkpoint' : player.reason, watchedTransition, writeBinding);
   });
   return historyQueue;
 }
@@ -3785,7 +3793,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     || current.recognition?.voice
     || null;
   if (updatedPlayerKey && current.player === current.players[updatedPlayerKey]) {
-    await queueHistoryUpdate(current, current.player, previousPlayer, writeBinding);
+    await queueHistoryUpdate(current, current.player, previousPlayer, writeBinding, messageContext.historyCheckpointRevision);
     if (!stateMatchesLatestReceipt(tabId, current)) return;
     // Fire-and-forget: не блокируем очередь сообщений таба.
     const urgentSync = ['pause', 'ended', 'pagehide'].includes(message.reason)
@@ -4293,6 +4301,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       await chrome.storage.session.clear();
       await chrome.storage.local.clear();
       historyCache = null;
+      historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;
       searchInFlight.clear();
       tasteCache.clear();
@@ -4423,6 +4432,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   const messageContext = AniRekoTrust.validateSensorMessage(message, sender, chrome.runtime.id);
   if (!messageContext.ok) return;
+  if (message.type === 'player-progress') messageContext.historyCheckpointRevision = historyCheckpointRevision;
   if (!captureDreamCastReceipt(message, sender, messageContext)) return;
   let writeBinding;
   try { writeBinding = captureLocalWrite(); } catch { return; }
@@ -4442,7 +4452,10 @@ async function flushTabProgress(tabId, writeBinding, removed) {
   const closeKey = `tab-close-progress:${tabId}`;
   let restored = null;
   try {
-    if (removed) await tabQueues[id]?.catch(() => {});
+    if (removed) {
+      await tabQueues[id]?.catch(() => {});
+      await checkpointLocalHistory(writeBinding);
+    }
     let state = stateByTab[id];
     if (!state) {
       const stored = await chrome.storage.session.get([storageKey, closeKey]);
@@ -4542,6 +4555,22 @@ function finalizeRemovedTab(tabId, writeBinding = captureLocalWrite()) {
   return flushTabProgress(tabId, writeBinding, true);
 }
 
+function checkpointLocalHistory(writeBinding) {
+  historyCheckpointRevision++;
+  historyQueue = historyQueue.catch(() => {})
+    .then(() => flushHistory('tab-checkpoint', false, writeBinding))
+    .catch(() => {});
+  return historyQueue;
+}
+
+chrome.tabs.onActivated?.addListener(() => {
+  try {
+    checkpointLocalHistory(captureLocalWrite());
+  } catch {
+    // Deletion and settings changes hold the local write barrier.
+  }
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   finalizeRemovedTab(tabId).catch(() => {});
 });
@@ -4557,6 +4586,7 @@ if (AniRekoRuntimeConfig.testMode === true) {
     },
     resetVolatileCaches() {
       historyCache = null;
+      historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;
       sessionInfoCache = null;
       sessionInfoExpiresAt = 0;
@@ -4579,6 +4609,7 @@ if (AniRekoRuntimeConfig.testMode === true) {
       historyQueue = historyQueue.catch(() => {}).then(async () => {
         await setLocal(binding, { 'watch-history': history });
         historyCache = null;
+        historyNeedsCheckpoint = false;
         historyLastFlushAt = 0;
       });
       return historyQueue;

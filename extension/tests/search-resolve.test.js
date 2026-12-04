@@ -3017,6 +3017,7 @@ function loadServiceWorker({ fetchImpl, historyFetchImpl, localStorage, sessionS
     },
     tabs: {
       onRemoved: { addListener() {} },
+      onActivated: { addListener(listener) { this.listener = listener; } },
       get: async (tabId) => ({ id: tabId }),
       sendMessage: async () => {},
     },
@@ -3093,7 +3094,8 @@ test('actual popup clear drains a started history writer before reporting succes
     }
     return originalSet(items);
   };
-  const writer = context.flushHistory({ reason: 'pause' });
+  vm.runInContext('historyNeedsCheckpoint = true;', context);
+  const writer = context.flushHistory('pause', false, context.captureLocalWrite());
   await entered;
   let replied = false;
   const response = new Promise((resolve) => {
@@ -5419,4 +5421,65 @@ test('manual sync imports eligible local progress for the bound account without 
   assert.deepEqual(calls[1].positions.map(row => [row.anime_id, row.position_sec]), [[42, 180]]);
   await send(sync);
   assert.equal(calls.length, 2);
+});
+
+test('switching tabs persists accumulated local activity once without contacting AniReko', async () => {
+  const calls = [];
+  const detectNetwork = async url => {
+    calls.push(url);
+    throw Error('unexpected_network');
+  };
+  const { context, storage, chrome } = loadServiceWorker({
+    fetchImpl: detectNetwork, historyFetchImpl: detectNetwork,
+  });
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  const snapshots = [];
+  const set = storage.local.set;
+  storage.local.set = async items => {
+    if (Object.hasOwn(items, 'watch-history')) {
+      snapshots.push(JSON.parse(JSON.stringify(items['watch-history'])));
+    }
+    return set(items);
+  };
+  const state = { recognition: { title: 'Local samples' },
+    match: { status: 'ok', exact: true, animeId: 42 } };
+  const now = new Date();
+  now.setHours(12, 0, 0, 0);
+  for (let tick = 0; tick < 4; tick++) {
+    const previous = state.player;
+    state.player = { episode: 1, currentTime: 10 + tick * 5, duration: 1200,
+      observedAt: now.getTime() + tick * 5000,
+      reason: 'timeupdate', playbackStarted: true, playing: true };
+    await context.queueHistoryUpdate(state, state.player, previous);
+  }
+  assert.equal(snapshots.length, 1, 'ticks use the existing disk-write throttle');
+  assert.equal(Object.values(snapshots[0].days)[0].watchedSeconds, 0);
+
+  chrome.tabs.onActivated.listener({ tabId: 99, windowId: 1 });
+  await vm.runInContext('historyQueue', context);
+  assert.equal(snapshots.length, 2);
+  assert.equal(Object.values(snapshots[1].days)[0].watchedSeconds, 15);
+  assert.equal(snapshots[1].records['local samples::1'].position, 25);
+
+  chrome.tabs.onActivated.listener({ tabId: 98, windowId: 1 });
+  await vm.runInContext('historyQueue', context);
+  assert.equal(snapshots.length, 2, 'switching again with no new samples does not write');
+
+  const pendingReceipt = vm.runInContext('historyCheckpointRevision', context);
+  chrome.tabs.onActivated.listener({ tabId: 97, windowId: 1 });
+  await vm.runInContext('historyQueue', context);
+  const previous = state.player;
+  state.player = { ...previous, currentTime: 30, observedAt: previous.observedAt + 5000 };
+  await context.queueHistoryUpdate(state, state.player, previous, context.captureLocalWrite(), pendingReceipt);
+  assert.equal(snapshots.length, 3, 'a report admitted after the boundary checkpoints its new data');
+  assert.equal(Object.values(snapshots[2].days)[0].watchedSeconds, 20);
+
+  const beforeClose = state.player;
+  state.player = { ...beforeClose, currentTime: 35, observedAt: beforeClose.observedAt + 5000 };
+  await context.queueHistoryUpdate(state, state.player, beforeClose);
+  assert.equal(snapshots.length, 3);
+  await context.finalizeRemovedTab(99);
+  assert.equal(snapshots.length, 4, 'closing a background tab also checkpoints');
+  assert.equal(Object.values(snapshots[3].days)[0].watchedSeconds, 25);
+  assert.deepEqual(calls, []);
 });
