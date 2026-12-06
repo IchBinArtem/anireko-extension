@@ -221,7 +221,7 @@ async function setupExtension() {
   await expect(setupPopup.locator('#anime-check')).toBeHidden();
   await expect(setupPopup.locator('#stats-card')).toBeHidden();
   await expect(setupPopup.locator('#settings-toggle')).toBeHidden();
-  await setupPopup.screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'consent-only-ru.png') });
+  await setupPopup.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'consent-only-ru.png') });
   // Real users start with the calendar and settings collapsed (covered by its
   // own test). Panel contents are exercised everywhere else, so open them once
   // for this profile; the choice is view-only localStorage of the popup origin.
@@ -2037,7 +2037,7 @@ test('resolves a numbered season through the catalog alias without asking for a 
   await expect(popup.locator('.match-candidate', { hasText: 'Приёмная дочь лорда' })).toHaveCount(0);
   await expect(popup.locator('.match-candidate:visible')).toHaveCount(3);
   await expect(popup.locator('.match-more')).toHaveText('Показать ещё 2');
-  await popup.locator('#match-resolution').screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'match-correction-ru.png') });
+  await popup.locator('#match-resolution').screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'match-correction-ru.png') });
   await popup.locator('.match-more').click();
   await expect(popup.locator('.match-candidate:visible')).toHaveCount(5);
   await expect(popup.locator('.match-more')).toHaveCount(0);
@@ -3226,7 +3226,7 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   const hint = page.locator('[data-anireko-resume-hint]');
   await expect(hint).toHaveCount(1, { timeout: 10_000 });
   await page.waitForTimeout(400);
-  await page.screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'resume-hint-ru.png'),
+  await page.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'resume-hint-ru.png'),
     clip: { x: 0, y: 0, width: 1280, height: 720 } });
   // Starting the video means the user has resumed: the hint goes away.
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
@@ -3241,7 +3241,7 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   await expect(playingPopup.locator('#resume')).toContainText('23:06');
   await expect(playingPopup.locator('#resume')).toContainText('AniLibria');
   await fitPopup(playingPopup);
-  await playingPopup.screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'resume-while-playing.png') });
+  await playingPopup.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'resume-while-playing.png') });
   await playingPopup.close();
   await page.close();
 
