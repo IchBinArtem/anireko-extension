@@ -1608,6 +1608,9 @@ test('connects playback through a visible two-level cross-origin iframe chain', 
     };
   }).toEqual({ frameVisible: true, playbackStarted: true, episode: 2 });
 
+  // The popup reads a live snapshot, so hold the verified 50% position while it opens.
+  await setSyntheticPlayback(nestedPlayer, '#nested-video', { currentTime: 155, paused: true });
+  await waitForPlayerProgress(tabId, 0.5);
   const popup = await openPopup(tabId);
   await expect(popup.locator('#player-check')).toHaveClass(/success/);
   await expect(popup.locator('#progress')).toHaveText('50.0%');
