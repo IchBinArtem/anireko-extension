@@ -677,6 +677,8 @@
     reportEpisodeIfChanged(true, 'document-event');
   }
 
+  const kodikFrameEpisodes = new WeakMap();
+
   function reportEpisodeMessage(event) {
     if (window !== window.top || !event?.source) return;
     let payload = event.data;
@@ -688,7 +690,8 @@
       }
     }
     const eventType = String(payload?.eventType || payload?.type || payload?.event || '').toLowerCase();
-    if (![
+    const kodikEpisode = payload?.key === 'kodik_player_current_episode';
+    if (!kodikEpisode && ![
       'selectepisode', 'episodechangedinfullscreen', 'episodechange',
       'nextepisode', 'prevepisode'
     ].includes(eventType)) return;
@@ -698,6 +701,16 @@
     const fromPlayerFrame = deepQueryAll('iframe')
       .find((frame) => frame.contentWindow === event.source);
     if (!fromPlayerFrame) return;
+    if (kodikEpisode) {
+      const src = fromPlayerFrame.src;
+      if (!fromPlayerFrame.closest('#player_kodik') || !URL.canParse(src)
+        || event.origin !== new URL(src).origin) return;
+      const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
+      if (episode === null) return;
+      kodikFrameEpisodes.set(fromPlayerFrame, { src, episode });
+      reportFrameVisibility();
+      return;
+    }
     const currentEpisode = eventEpisode ?? episodeFromPlayerAttributes();
     const episode = recognitionApi.episodeFromPlayerMessage(payload, currentEpisode);
     if (episode === null) return;
@@ -789,7 +802,8 @@
       .slice(0, 50).map((frame) => ({
         src: frame.src,
         visible: isLocallyVisible(frame),
-        episode: recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
+        episode: episodeFromKodikFrame(frame)
+          ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
         rect: {
           width: Math.round(frame.getBoundingClientRect().width),
           height: Math.round(frame.getBoundingClientRect().height)
@@ -805,6 +819,11 @@
       frames,
       observedAt: Date.now()
     }).catch(() => {});
+  }
+
+  function episodeFromKodikFrame(frame) {
+    const known = kodikFrameEpisodes.get(frame);
+    return known?.src === frame.src && frame.closest('#player_kodik') ? known.episode : null;
   }
 
   function episodeFromFrameHost(frame) {

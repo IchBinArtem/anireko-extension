@@ -1564,6 +1564,23 @@ test('recognizes anime before playback and confirms player after playback starts
   await page.close();
 });
 
+test('associates the relayed Kodik episode with the visible nested video', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const url = `${siteBase}/kodik-anime.html`;
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    await waitForDetectorReady(tabId);
+    const video = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+    await setSyntheticPlayback(video, '#nested-video', { currentTime: 155, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(7);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#player-check')).toHaveClass(/success/);
+    await expect(popup.locator('#episode')).toHaveText('Серия 7');
+  } finally { await popup?.close(); await page.close(); }
+});
+
 test('connects playback through a visible two-level cross-origin iframe chain', async () => {
   const page = await context.newPage();
   await page.goto(`${siteBase}/nested-anime.html`);

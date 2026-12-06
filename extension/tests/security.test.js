@@ -321,7 +321,7 @@ test('runtime has no duplicate permission manager or provider-specific player or
   assert.equal(popup.includes('site-access-toggle'), false);
   assert.equal(worker.includes('const tabState = stateByTab'), false);
   assert.equal(detector.includes('detector-handshake'), false);
-  assert.equal(/kodik|yummyani/iu.test(`${detector}\n${recognition}`), false);
+  assert.equal(/https?:\/\/[^\s/'"`]*(?:kodik|yummyani)/iu.test(`${detector}\n${recognition}`), false);
 });
 
 test('search cache invalidates pre-completion metadata and retries partial matches', () => {

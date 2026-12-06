@@ -427,6 +427,32 @@ pages['/nested-video.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
     <video id="nested-video" src="/episode.mp4" muted style="display:block;width:800px;height:450px"></video>
   </body></html>`];
+pages['/kodik-anime.html'] = [
+  pages['/nested-anime.html'][0],
+  pages['/nested-anime.html'][1].replace(
+    '<iframe id="outer-player" src="http://localhost:4178/iframeCVH.html?episode=2" width="800" height="450"></iframe>',
+    '<div id="player_kodik"><iframe id="outer-player" src="/kodik-wrapper.html" width="800" height="450"></iframe></div>'
+  ),
+];
+pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
+  <html><body>
+    <iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>
+    <script>
+      window.addEventListener('message', (event) => {
+        if (event.source === document.querySelector('iframe').contentWindow) {
+          parent.postMessage(event.data, location.origin);
+        }
+      });
+    </script>
+  </body></html>`];
+pages['/kodik-video.html'] = [
+  pages['/nested-video.html'][0],
+  pages['/nested-video.html'][1].replace('</body>', `<script>
+    document.querySelector('video').addEventListener('playing', () => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 7 } }, 'http://127.0.0.2:4178');
+    });
+  </script></body>`),
+];
 pages['/lazy-nested-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
