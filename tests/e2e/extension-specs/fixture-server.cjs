@@ -434,6 +434,10 @@ pages['/kodik-anime.html'] = [
     '<div id="player_kodik"><iframe id="outer-player" src="/kodik-wrapper.html" width="800" height="450"></iframe></div>'
   ),
 ];
+pages['/earlier-episode.html'] = [
+  pages['/anime.html'][0],
+  pages['/anime.html'][1].replace('2 серия', '1 серия'),
+];
 pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
     <iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>
@@ -482,7 +486,8 @@ const server = http.createServer((request, response) => {
     if (settings.has('fail')) failCycleWrites = true;
     if (['active', 'paused'].includes(settings.get('resume'))) {
       cycleCurrent = { cycle_id: cycleId, status: settings.get('resume'), kind: settings.has('firstWatch') ? 'watching' : 'rewatching',
-        tracked_start_ordinal: 2, episode: 1, position_sec: 1371, duration_sec: 1500, voice: 'Dream Cast' };
+        tracked_start_ordinal: 2, episode: settings.has('episode') ? Number(settings.get('episode')) : 1,
+        position_sec: 1371, duration_sec: 1500, voice: 'Dream Cast' };
       cycleVersion++; cycleGeneration++;
       cycleUpdatedAt = '2026-10-05T12:00:00Z';
       cycleOmitDate = settings.get('noDate') === '1';

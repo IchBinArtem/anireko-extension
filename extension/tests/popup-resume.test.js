@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
+require('../lib/activity.js');
 
 async function render({ match, records, playing = false, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
@@ -14,6 +15,7 @@ async function render({ match, records, playing = false, tabState = { navigation
     resume: { hidden: true, textContent: '', append(...items) { this.textContent += items.map(item => item.textContent ?? item).join(''); } },
   };
   const context = vm.createContext({
+    AniRekoActivity: globalThis.AniRekoActivity,
     animeFound: true,
     player: { playing },
     state: tabState,
@@ -152,6 +154,19 @@ test('resume uses the newer local or server observation for the confirmed title'
   }
 });
 
+test('a short earlier episode is displayed as the last launch below the established resume point', async () => {
+  const resume = await render({
+    match: { status: 'ok', animeId: 101 },
+    records: {
+      'naruto::7': { animeId: 101, episode: 7, position: 780, watchedSeconds: 700, lastWatchedAt: Date.now() - 60000 },
+      'naruto::1': { animeId: 101, episode: 1, position: 19, watchedSeconds: 19, resumePoint: null,
+        lastLaunch: { episode: 1, position: 19, lastWatchedAt: Date.now() } },
+    },
+  });
+  assert.match(resume.textContent, /^episodeLabel:7 · 13:00/);
+  assert.match(resume.textContent, /resumeLastLaunch:episodeLabel:1 · 0:19 · todayLower/);
+});
+
 test('cycle position survives an absent or mismatched historical timestamp row', async () => {
   for (const mode of ['absent', 'voice', 'status', 'identity', 'invalidDate']) {
     const projection = cycleResumeProjection();
@@ -222,8 +237,14 @@ test('paused resume requires complete consistent origins and one unambiguous ope
   assert.equal((await renderCycleResume(duplicate)).hidden, false, 'identical selected-origin duplication is not ambiguity');
 });
 
-test('cycle resume rejects malformed, terminal and zero-position current projections', async () => {
-  for (const [field, value] of [['position_sec', '1371'], ['position_sec', true], ['position_sec', 0],
+test('a valid zero-position cycle falls back to the local resume point', async () => {
+  const projection = cycleResumeProjection();
+  projection.snapshot.origins[0].state.current.position_sec = 0;
+  assert.match((await renderCycleResume(projection)).textContent, /^episodeLabel:3 · 10:00/);
+});
+
+test('cycle resume rejects malformed and terminal current projections', async () => {
+  for (const [field, value] of [['position_sec', '1371'], ['position_sec', true],
     ['position_sec', NaN], ['position_sec', -1], ['position_sec', 259201], ['episode', false],
     ['status', 'completed'], ['status', 'cancelled'], ['cycle_id', 'not-a-cycle'], ['voice', {}]]) {
     const projection = cycleResumeProjection();

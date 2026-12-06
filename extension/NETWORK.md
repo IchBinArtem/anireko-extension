@@ -7,7 +7,7 @@ browser activity before waiting for account/history reads. Account checks remain
 fresh; personalized taste requires the matching freshly checked user/anime tuple.
 Account, history and resume render in order. When a navigation interrupts the
 refresh after an acknowledged progress POST, the popup can finish the
-account-bound history GET described below. Unknown/adopted history still suppresses legacy resume.
+account-bound history GET described below. Unknown adopted history still suppresses resume.
 Adopted resume reads the existing account/anime-bound current-cycle projection:
 the exact active foreground, or one paused origin after a complete, count-consistent
 origin enumeration. Conflicts, pending commands and unknown history hide it.
@@ -102,6 +102,13 @@ binding is unavailable at the watched transition, the next verified observation
 of the same player and episode can flush it after the binding is ready.
 Consecutive boundaries at the same saved position share
 one upload. Automatic start, resume and completion retain their own evidence checks.
+The resume point requires a positive rounded position and either 60 seconds
+of observed playback or 60 seconds of forward movement within one native
+episode/media session. Short launches still update browser history and activity.
+The popup and page hint can show that launch below the established resume point.
+An AniSSS Kodik episode relay contributes episode metadata only to its matching
+iframe chain. Video detection and playback evidence still come from the media
+detector in the visible frame.
 Pending commands retry their exact original UUID/body/CAS on eligible playback or popup
 events after a persisted delay, with exponential backoff from five minutes to six hours
 and the server's longer Retry-After. A fresh authorized matching account is required; unknown outcomes remain

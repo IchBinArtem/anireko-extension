@@ -1311,6 +1311,7 @@
       return new Date(ts).toLocaleDateString(dateLocale);
     };
     let resume = null;
+    let lastLaunch = null;
     // While the video plays, live progress is in the player card; keep showing
     // where the user stopped when this page opened instead.
     const playing = player?.playing === true;
@@ -1319,6 +1320,7 @@
       if (!atOpen || atOpen.navigationToken !== state.navigationToken || confirmedAnimeId === null
         || atOpen.animeId !== confirmedAnimeId || !(atOpen.position > 0)) return;
       resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
+      lastLaunch = atOpen.lastLaunch;
     }
     const cycleOwned = !playing && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false;
     if (cycleOwned) {
@@ -1365,7 +1367,6 @@
         selected = open[0];
       } else return;
       const current = selected.state.current;
-      if (current.position_sec <= 0) return;
       resume = { episode: current.episode, position: current.position_sec, voice: current.voice,
         at: NaN, cycle: true };
       // Historical pagination can omit this row. Its update time is not watch time.
@@ -1380,11 +1381,12 @@
           resume.at = timestamp;
         }
       }
+      if (current.position_sec <= 0) resume = null;
     }
     if (!playing && !cycleOwned && confirmedAnimeId !== null) {
       const bulk = await loadResumeBulk(force);
       const progress = bulk.byAnime?.[confirmedAnimeId];
-      if (progress) {
+      if (progress?.position_sec > 0) {
         resume = {
           episode: progress.episode,
           position: progress.position_sec,
@@ -1393,16 +1395,19 @@
         };
       }
     }
-    if (!playing && (!cycleOwned || Number.isFinite(resume?.at))) {
+    if (!playing && (!resume || !cycleOwned || Number.isFinite(resume.at))) {
       const titleKey = String(recognition.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
       const records = Object.entries(stored['watch-history']?.records || {})
         .filter(([recordKey, record]) => confirmedAnimeId !== null
           ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string')
             && Number(record.animeId) === confirmedAnimeId
           : recordKey.startsWith(`${titleKey}::`))
-        .map(([, record]) => record)
-        .filter((record) => Number.isFinite(record.position) && record.position > 0);
-      const last = records.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
+        .map(([, record]) => record);
+      lastLaunch = records.map(record => record?.lastLaunch).filter(Boolean)
+        .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)[0];
+      const points = records.map(record => AniRekoActivity.resumePoint(record))
+        .filter((record) => Number.isFinite(record?.position) && record.position > 0);
+      const last = points.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
       const sameObservation = resume && last?.episode === resume.episode
         && Math.round(last.position) === resume.position && (last.voice || null) === resume.voice
         && Math.floor(last.lastWatchedAt / 1000) * 1000 === resume.at;
@@ -1435,6 +1440,15 @@
       detail.className = 'resume-meta';
       detail.textContent = metadata.join(' · ');
       resumeElement.append(' ', detail);
+    }
+    const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;
+    if (Number.isFinite(launchAt) && launchAt > resume.at
+      && (lastLaunch.episode !== resume.episode || Math.round(lastLaunch.position) !== Math.round(resume.position))) {
+      const detail = document.createElement('span');
+      detail.className = 'resume-meta';
+      const episode = lastLaunch.episode == null ? '' : t('episodeLabel', String(lastLaunch.episode));
+      detail.textContent = t('resumeLastLaunch', [episode, fmtTime(lastLaunch.position), fmtWhen(launchAt)].filter(Boolean).join(' · '));
+      resumeElement.append(detail);
     }
   }
   renderResume(false);

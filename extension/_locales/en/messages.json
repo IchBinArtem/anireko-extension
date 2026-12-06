@@ -86,6 +86,7 @@
   "resumeHintClose": { "message": "Hide" },
   "resumeHintSetting": { "message": "Show “Continue from” on the anime page when it opens" },
   "resumeCycleUpdated": { "message": "Updated: $WHEN$", "placeholders": { "when": { "content": "$1" } } },
+  "resumeLastLaunch": { "message": "Last started: $DETAIL$", "placeholders": { "detail": { "content": "$1" } } },
   "localHistoryHint": { "message": "Viewing history is stored locally. For recognition, AniReko receives a cleaned title, not the full page address." },
   "checkingAccount": { "message": "Checking account…" },
   "loginOnSite": { "message": "Sign in on the website" },

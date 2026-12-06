@@ -648,11 +648,16 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   const consent = stored[PRIVACY_CONSENT_KEY];
   if (consent?.version !== PRIVACY_CONSENT_VERSION || !Number.isFinite(consent.acceptedAt)) return;
   const candidates = [];
+  let latestLaunch = null;
   for (const record of Object.values(stored['watch-history']?.records || {})) {
-    if (Number(record?.animeId) !== animeId || !(Number(record.position) > 0)) continue;
-    candidates.push({ episode: record.episode ?? null, position: Number(record.position),
-      duration: Number(record.duration) || null, voice: record.voice || null,
-      at: Number(record.lastWatchedAt) || 0, completed: record.completed === true });
+    if (Number(record?.animeId) !== animeId) continue;
+    const launch = record.lastLaunch;
+    if (launch?.lastWatchedAt > (latestLaunch?.lastWatchedAt || 0)) latestLaunch = launch;
+    const point = AniRekoActivity.resumePoint(record);
+    if (!(Number(point?.position) > 0)) continue;
+    candidates.push({ episode: point.episode ?? null, position: Number(point.position),
+      duration: Number(point.duration) || null, voice: point.voice || null,
+      at: Number(point.lastWatchedAt) || 0, completed: point.completed === true });
   }
   const bulk = stored[RESUME_BULK_KEY];
   const accountId = Number(stored[SYNC_ACCOUNT_KEY]?.id);
@@ -666,11 +671,15 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   const best = candidates.sort((a, b) => b.at - a.at)[0];
   if (!best || stateByTab[String(tabId)] !== state || state.navigationToken !== token) return;
   const watched = best.completed || (best.duration > 0 && best.position / best.duration >= 0.8);
+  const lastLaunch = latestLaunch && latestLaunch.lastWatchedAt > best.at
+    && (latestLaunch.episode !== best.episode || Math.round(latestLaunch.position) !== Math.round(best.position))
+    ? { episode: latestLaunch.episode ?? null, position: latestLaunch.position, at: latestLaunch.lastWatchedAt }
+    : null;
   // Where the user stopped before this page opened. The popup keeps showing it
   // while the video plays; live progress would only repeat the player card.
   state.resumeAtOpen = { navigationToken: token, animeId, episode: best.episode,
     position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
-    at: best.at > 0 ? best.at : null, watched };
+    at: best.at > 0 ? best.at : null, watched, lastLaunch };
   await setSession(writeBinding, { [`tab:${tabId}`]: state });
   // Already watching, or turned off: no toast on the page.
   if (stored[RESUME_HINT_PREF_KEY] === false || state.player?.playing) return;
@@ -678,7 +687,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
       title: String(state.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
-      watched, at: best.at > 0 ? best.at : null }, { frameId: 0 });
+      watched, at: best.at > 0 ? best.at : null, lastLaunch }, { frameId: 0 });
   } catch { /* the page went away or has no detector */ }
 }
 
@@ -1943,7 +1952,8 @@ async function automaticWatchLifecycle(event, binding, userId, natural, snapshot
     && position === duration && event.match.releaseStatus === 'FINISHED'
     && (event.match.type === 'MOVIE' || event.match.completionMetadataReady === true)
     && AniRekoAutoMark.desiredStatus(event.match, player.episode) === 'completed';
-  const initialPosition = (natural.tail || natural.stoppedAfterPlay) && position > 0 && position <= duration ? {
+  const initialPosition = (natural.tail || natural.stoppedAfterPlay) && position > 0 && position <= duration
+    && resumeSessionEligible(player) ? {
     episode: player.episode ?? null, position_sec: position,
     duration_sec: duration, voice: player.voice || event.topVoice || null,
     ...(finish ? { finish: true } : {}),
@@ -2527,11 +2537,17 @@ function cycleProgressCapability(event, binding) {
     && item.binding.revision === binding.revision && watchDocumentCurrent(item.event, binding));
 }
 
+function resumeSessionEligible(player) {
+  const session = player.resumeSession;
+  return !session || (session.eligible && session.episode === player.episode);
+}
+
 function captureCycleProgress(event, binding, previousTarget = null) {
   if (!event.playerIsLive || !event.player.playbackStarted || !Number.isFinite(event.player.currentTime)
     || !Number.isFinite(event.player.duration) || event.player.duration < 300) return null;
   const position = Math.round(event.player.currentTime);
-  if (position <= 0 || position > Math.round(event.player.duration)) return null;
+  if (position <= 0 || position > Math.round(event.player.duration)
+    || !resumeSessionEligible(event.player)) return null;
   const capability = cycleProgressCapability(event, binding);
   if (!capability || (previousTarget && ['expected_user_id', 'expected_effective_anime_id', 'anime_id',
     'history_id', 'cycle_id', 'expected_foreground_generation', 'expected_version'].some(key =>
@@ -2606,7 +2622,7 @@ async function deliverCapturedCycle(captured, event, binding, userId, terminal =
 }
 
 async function syncCompletedMediaEnd(event, binding, userId, snapshot) {
-  if (!snapshot || snapshot.foreground?.cycle_id !== null
+  if (!snapshot || snapshot.foreground?.cycle_id !== null || !resumeSessionEligible(event.player)
     || event.player.ended !== true || event.player.reason !== 'ended') return false;
   if (!watchSnapshotRefreshCurrent(snapshot, userId, event.match.animeId)) return false;
   const effectiveId = snapshot.effective_anime_id;
@@ -3319,8 +3335,8 @@ async function bindLegacyCurrentHistoryRecord(state, history, record, writeBindi
 function historyPlayerForManualSync(state, history) {
   const titleKey = historyTitleKey(state?.recognition?.title);
   if (!titleKey) return null;
-  const currentEpisode = Number(state?.player?.episode ?? state?.recognition?.episode);
   const candidates = Object.entries(history?.records || {})
+    .map(([key, record]) => [key, AniRekoActivity.resumePoint(record)])
     .filter(([key, record]) => key.startsWith(`${titleKey}::`)
       && Number.isInteger(Number(record?.animeId))
       && Number(record.animeId) === Number(state?.match?.animeId)
@@ -3337,9 +3353,6 @@ function historyPlayerForManualSync(state, history) {
       return { record, episode };
     })
     .sort((left, right) => {
-      const leftCurrent = Number.isInteger(currentEpisode) && left.episode === currentEpisode ? 1 : 0;
-      const rightCurrent = Number.isInteger(currentEpisode) && right.episode === currentEpisode ? 1 : 0;
-      if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
       const lastWatchedDelta = Number(right.record.lastWatchedAt || 0)
         - Number(left.record.lastWatchedAt || 0);
       if (lastWatchedDelta !== 0) return lastWatchedDelta;
@@ -3375,7 +3388,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
   const history = await loadHistory(writeBinding);
   requireLocalWrite(writeBinding);
   const livePlayer = state.player;
-  const liveUsable = Boolean(livePlayer?.playbackStarted)
+  const liveUsable = Boolean(livePlayer?.playbackStarted) && resumeSessionEligible(livePlayer)
     && Number.isFinite(livePlayer.currentTime)
     && Number.isFinite(livePlayer.duration)
     && livePlayer.duration >= 300;
@@ -3539,18 +3552,34 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
         firstWatchedAt: player.observedAt,
       };
     const watchedTransition = Boolean(player.watched && !existing.completed);
+    const sameMedia = previousPlayer && (!previousPlayer.resumeSession || previousPlayer.resumeSession.episode === player.episode)
+      && ['episode', 'documentId', 'playerInstanceId', 'mediaGeneration']
+      .every(key => previousPlayer[key] === player[key]);
+    const previousSession = sameMedia ? previousPlayer.resumeSession : null;
+    const start = previousSession?.start ?? (sameMedia ? previousPlayer.currentTime : player.currentTime);
+    const seconds = (previousSession?.seconds || 0) + (sameMedia && previousPlayer.playing ? watchedDelta : 0);
+    const eligible = Boolean(player.playbackStarted && (previousSession?.eligible
+      || seconds >= 60 || player.currentTime - start >= 60));
+    event.playerReference.resumeSession = { episode: player.episode, start, seconds, eligible };
+    const resumeVoice = player.voice || event.topVoice || recognition.voice || existing.voice || null;
+    const observation = { animeId: matchedAnimeId, episode: player.episode, position: player.currentTime, duration: player.duration,
+      voice: resumeVoice, completed: Boolean(player.watched), lastWatchedAt: player.observedAt };
     history.records[recordKey] = {
       ...existing,
       title: recognition.title,
       episode: player.episode,
       animeId: matchedAnimeId,
-      voice: player.voice || event.topVoice || recognition.voice || existing.voice || null,
-      watchedSeconds: Math.round((existing.watchedSeconds + watchedDelta) * 10) / 10,
+      voice: resumeVoice,
+      watchedSeconds: Math.round(((Number(existing.watchedSeconds) || 0) + watchedDelta) * 10) / 10,
       position: player.currentTime,
       duration: player.duration,
       progress: player.progress,
       completed: Boolean(existing.completed || player.watched),
       lastWatchedAt: player.observedAt,
+      resumePoint: eligible && Math.round(player.currentTime) > 0 ? observation
+        : (storedRecord === existing ? AniRekoActivity.resumePoint(existing) : null),
+      lastLaunch: player.playbackStarted && Math.round(player.currentTime) > 0
+        ? observation : existing.lastLaunch,
     };
     const dateKey = localDateKey(player.observedAt);
     // The day counts what was actually watched: opening an episode page, a
@@ -4139,9 +4168,12 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), che
 function collectProgressImport(history, now) {
   const latest = new Map();
   for (const record of Object.values(history.records || {})) {
-    const { animeId, episode, lastWatchedAt, title, voice } = record;
-    const position = Math.round(record.position);
-    const duration = Math.round(record.duration);
+    const point = AniRekoActivity.resumePoint(record);
+    if (!point) continue;
+    const { animeId, title } = record;
+    const { episode, lastWatchedAt, voice } = point;
+    const position = Math.round(point.position);
+    const duration = Math.round(point.duration);
     if (!Number.isSafeInteger(animeId) || animeId < 1 || animeId > 2147483647
       || (episode != null && (!Number.isInteger(episode) || episode < 1 || episode > 5000))
       || !Number.isInteger(position) || !Number.isInteger(duration) || position < 1 || position > duration

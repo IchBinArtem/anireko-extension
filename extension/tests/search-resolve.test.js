@@ -2760,6 +2760,9 @@ test('actual media producer learns the cycle without retrobinding and ignores ol
   state.player = { ...state.player, episode: 3, currentTime: 0.4 };
   await context.maybeSyncProgress(state, true);
   assert.equal(posts.length, 1, 'episode change cannot replace the verified position with rounded zero');
+  state.player = { ...state.player, currentTime: 150, resumeSession: { episode: 2, eligible: true } };
+  await context.maybeSyncProgress(state, true);
+  assert.equal(posts.length, 1, 'qualification from the prior episode cannot authorize the new episode');
 });
 
 test('authoritative episode signal mutating the same player rejects captured cycle progress', async () => {

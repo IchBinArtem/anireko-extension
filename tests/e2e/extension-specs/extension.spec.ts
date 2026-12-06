@@ -393,14 +393,19 @@ test('popup manual Sync refreshes the authoritative cycle resume in the same pop
     popup = await openPopup(tabId);
     await expect(popup.locator('#resume')).toContainText('22:51 Dream Cast');
     await expect(popup.locator('#resume-sync')).toBeEnabled();
+    const player = page.frameLocator('#main-player');
+    await setSyntheticPlayback(player, '#main-video', { currentTime: 120, paused: false });
+    await waitForPlayerProgress(tabId, 120 / 310);
+    // Keep playback running until explicit Sync so Pause cannot flush first.
     await popup.locator('#resume-sync').click();
     await expect(popup.locator('#resume-sync')).toHaveText('✓ обновлено');
-    await expect(popup.locator('#resume')).toContainText('Серия 2 · 0:01 AniTime Voice');
-    await expect(popup.locator('#resume')).not.toContainText('Dream Cast');
     const commands = await worker.evaluate(async () => (await (await fetch(
       (globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
     expect(commands.filter((item: any) => item.command === 'progress')).toHaveLength(1);
-    expect(commands.find((item: any) => item.command === 'progress')).toMatchObject({ episode: 2, position_sec: 1, voice: 'AniTime Voice' });
+    expect(commands.find((item: any) => item.command === 'progress')).toMatchObject({ episode: 2, position_sec: 120, voice: 'AniTime Voice' });
+    await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await expect(popup.locator('#resume')).toContainText(/Серия 2 · 2:0\d\s+AniTime Voice/u);
+    await expect(popup.locator('#resume')).not.toContainText('Dream Cast');
   } finally {
     await popup?.close();
     await page.close();
@@ -2905,6 +2910,54 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   await popup2.close();
   await popup.close();
   await page.close();
+});
+
+test('a short earlier episode stays local and leaves the server resume on episode 7', async ({}, testInfo) => {
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+      'watch-history': { days: {}, records: { 'расхититель гробниц::7': {
+        animeId: 4242, episode: 7, position: 1371, duration: 1500, voice: 'Dream Cast',
+        watchedSeconds: 700, lastWatchedAt: Date.now() - 60000,
+      } } } });
+    const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
+    await fetch(base + '/__test/session?on=1&user=18');
+    await fetch(base + '/__test/cycle-history?resume=active&firstWatch=1&episode=7');
+  });
+  let page = await context.newPage();
+  let popup: Page | undefined;
+  const url = `${siteBase}/earlier-episode.html`;
+  try {
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    await waitForDetectorReady(tabId);
+    const player = page.frameLocator('#main-player');
+    await player.locator('#episode-select').selectOption({ label: '1 серия' });
+    await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: false });
+    await waitForPlayerProgress(tabId, 19 / 310);
+    await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(false);
+    popup = await openPopup(tabId);
+    await popup.setViewportSize({ width: 390, height: 700 });
+    await expect(popup.locator('#resume')).toContainText('Серия 7 · 22:51');
+    await expect(popup.locator('#resume')).toContainText('Последний запуск: Серия 1 · 0:19 · сегодня');
+    expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    await popup.screenshot({ path: testInfo.outputPath('resume-popup-390.png') });
+    await popup.close();
+    await page.close();
+    await expect.poll(async () => await storedTabState(tabId)).toBeUndefined();
+    const remote = await (await fetch(apiBase + '/__test/cycle-history')).json();
+    expect(remote.current).toMatchObject({ episode: 7, position_sec: 1371 });
+    expect(remote.posts).toHaveLength(0);
+    page = await context.newPage();
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.goto(url);
+    const reopenedId = await extensionTabId(url);
+    await expect(page.locator('[data-anireko-resume-hint]')).toBeVisible();
+    await expect.poll(async () => (await storedTabState(reopenedId))?.resumeAtOpen).toMatchObject({
+      episode: 7, position: 1371, lastLaunch: { episode: 1, position: expect.closeTo(19, 0) },
+    });
+    await page.screenshot({ path: testInfo.outputPath('resume-hint-390.png') });
+  } finally { await popup?.close(); await page.close(); }
 });
 
 for (const refreshBeforeWatched of [false, true]) {

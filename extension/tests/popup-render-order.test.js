@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
+require('../lib/activity.js');
+const activity = globalThis.AniRekoActivity;
 
 const popupPath = process.env.ANIREKO_POPUP_SOURCE || path.join(__dirname, '..', 'popup.js');
 const source = fs.readFileSync(popupPath, 'utf8');
@@ -49,7 +51,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   const context = vm.createContext({
     URLSearchParams, navigator: { language: 'en' }, location: { search: '?tabId=1', reload() { popupReloads++; } },
     window: { close() {} }, confirm: () => false, setTimeout: () => {},
-    AniRekoActivity: { calendar: () => [], accountDays: () => ({}) },
+    AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
       i18n: { getMessage: (key, value) => key + (value === undefined ? '' : ':' + value), getUILanguage: () => 'en' },

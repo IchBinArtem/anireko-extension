@@ -118,5 +118,13 @@
     });
   }
 
-  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays });
+  function resumePoint(record) {
+    if (!record) return null;
+    if (Object.hasOwn(record, 'resumePoint')) return record.resumePoint;
+    // Older builds stored one endpoint per episode.
+    return record.completed || record.watchedSeconds == null || record.watchedSeconds >= 60
+      ? record : null;
+  }
+
+  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays, resumePoint });
 })(typeof globalThis !== 'undefined' ? globalThis : window);
