@@ -1,6 +1,10 @@
 {
   "version": 5,
   "base": "https://anireko.com",
+  "deep_links": {
+    "sign-in": "/{lang}/extension#anireko-login",
+    "taste-details": "/{lang}/anime/{slug}-{id}#match-why"
+  },
   "rate_limit": {
     "status": 429,
     "retry_after_header": "Retry-After"

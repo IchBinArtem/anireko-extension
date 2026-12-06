@@ -34,6 +34,105 @@
   for (const element of document.querySelectorAll('[data-i18n-aria-label]')) {
     element.setAttribute('aria-label', t(element.dataset.i18nAriaLabel));
   }
+  // View-only layout memory (which panels are open). Never holds account or
+  // viewing data, so it lives in this extension page's localStorage and is
+  // applied synchronously before any await to avoid a layout flash.
+  const LAYOUT_KEY = 'anireko-popup-layout';
+  const layout = (() => {
+    try {
+      const value = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    } catch { return {}; }
+  })();
+  function bindDisclosure(toggleIds, containerId, preference, defaultOpen) {
+    const toggles = toggleIds.map(id => document.getElementById(id));
+    const container = document.getElementById(containerId);
+    let open = typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
+    const apply = () => {
+      if (open) container.classList.remove('collapsed');
+      else container.classList.add('collapsed');
+      for (const toggle of toggles) toggle.setAttribute('aria-expanded', String(open));
+    };
+    const setOpen = (value, persist) => {
+      open = value;
+      apply();
+      if (persist) {
+        layout[preference] = open;
+        try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* view state only */ }
+      }
+      if (open) container.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    };
+    apply();
+    for (const toggle of toggles) toggle.addEventListener('click', () => setOpen(!open, true));
+    // Reveal without persisting: used when a panel holds something actionable.
+    return { reveal() { setOpen(true, false); } };
+  }
+  bindDisclosure(['activity-toggle'], 'stats-card', 'activity', false);
+  const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', 'settings', false);
+  // First popup after sign-in asks once whether to sync; the answer is kept
+  // with the layout so the question never comes back on its own.
+  // The popup reloads itself whenever the tab's page state changes, and the
+  // account check is async. The last shown question is remembered and painted
+  // before any await, so a reload never flashes the normal view in between;
+  // the account check then confirms it (enabling the button) or clears it.
+  const saveLayout = () => {
+    try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* view state only */ }
+  };
+  const syncPromptEnable = document.getElementById('sync-prompt-enable');
+  let syncPromptAction = null;
+  function setSyncPrompt(detail, onEnable = null) {
+    const root = document.getElementById('popup-root');
+    const prompt = document.getElementById('sync-prompt');
+    if (detail) document.getElementById('sync-prompt-detail').textContent = detail;
+    prompt.hidden = !detail;
+    root.classList[detail ? 'add' : 'remove']('prompt-mode');
+    syncPromptAction = onEnable;
+    syncPromptEnable.disabled = !onEnable;
+    const remembered = detail || undefined;
+    if (layout.syncPromptDetail !== remembered) {
+      if (remembered) layout.syncPromptDetail = remembered;
+      else delete layout.syncPromptDetail;
+      saveLayout();
+    }
+  }
+  // Pages without a recognised anime never contact the account, so a
+  // remembered question is only hidden there, not forgotten.
+  function hideSyncPromptView() {
+    document.getElementById('sync-prompt').hidden = true;
+    document.getElementById('popup-root').classList.remove('prompt-mode');
+  }
+  function rememberSyncPromptAnswered() {
+    layout.syncPromptAnswered = true;
+    delete layout.syncPromptDetail;
+    saveLayout();
+  }
+  syncPromptEnable.addEventListener('click', () => { void syncPromptAction?.(); });
+  document.getElementById('sync-prompt-later').addEventListener('click', () => {
+    rememberSyncPromptAnswered();
+    setSyncPrompt(null);
+  });
+  if (layout.syncPromptAnswered !== true && typeof layout.syncPromptDetail === 'string') {
+    setSyncPrompt(layout.syncPromptDetail);
+  }
+  const clockTime = (seconds) => {
+    const value = Math.max(0, Math.round(seconds));
+    const tail = `${String(Math.floor((value % 3600) / 60)).padStart(value >= 3600 ? 2 : 1, '0')}:${String(value % 60).padStart(2, '0')}`;
+    return value >= 3600 ? `${Math.floor(value / 3600)}:${tail}` : tail;
+  };
+  const renderProgressFill = (player) => {
+    const time = document.getElementById('progress-time');
+    time.textContent = Number.isFinite(player?.currentTime) && Number.isFinite(player?.duration) && player.duration > 0
+      && player.playbackStarted === true ? `${clockTime(player.currentTime)} / ${clockTime(player.duration)}` : '';
+    const fill = document.getElementById('progress-fill');
+    const progress = Number(player?.progress);
+    fill.style.width = Number.isFinite(progress) ? `${Math.max(0, Math.min(1, progress)) * 100}%` : '0%';
+    if (player?.watched === true) fill.classList.add('done');
+    else fill.classList.remove('done');
+  };
+  // Site deep links. They are listed in api-contract.json "deep_links", which
+  // the AniReko site tests, so neither side can drop one silently.
+  const DEEP_LINK_SIGN_IN = '/extension#anireko-login';
+  const DEEP_LINK_TASTE_DETAILS = '#match-why';
   let siteBase = 'https://anireko.com';
   try {
     const runtimeInfo = await requestBackground('popup-runtime-info');
@@ -60,7 +159,7 @@
   const PRIVACY_CONSENT_VERSION = 1;
   const stored = await chrome.storage.local.get([
     'watch-history', 'auto-mark', SYNC_ACCOUNT_KEY,
-    PRIVACY_CONSENT_KEY,
+    PRIVACY_CONSENT_KEY, 'resume-hint',
   ]);
   const set = (id, value) => { document.getElementById(id).textContent = value ?? '—'; };
   const consent = stored[PRIVACY_CONSENT_KEY];
@@ -106,6 +205,7 @@
       } : null,
       value?.episode || null,
       value?.voice || null,
+      value?.resumeAtOpen?.navigationToken || null,
     ]);
   };
   const initialDisplayFingerprint = displayFingerprint(state);
@@ -132,6 +232,7 @@
         const progress = displayPlayer(nextState)?.progress;
         progressElement.textContent = progress == null ? '—' : `${(progress * 100).toFixed(1)}%`;
       }
+      renderProgressFill(nextState.player);
     });
   }
 
@@ -140,6 +241,10 @@
   document.getElementById('privacy-link').href = privacyHref;
   const disclosure = document.getElementById('privacy-disclosure');
   disclosure.hidden = consentAccepted;
+  // Until the user answers, the disclosure is the whole popup: the page card
+  // would only repeat "sync is off until consent" under the same question.
+  document.getElementById('popup-root').classList[consentAccepted ? 'remove' : 'add']('consent-mode');
+  if (!consentAccepted) setSyncPrompt(null);
   document.getElementById('diagnostics-consent').checked = consentAccepted && consent?.diagnostics === true;
   const diagnosticsOption = document.getElementById('diagnostics-option');
   const diagnosticsSetting = document.getElementById('diagnostics-setting');
@@ -170,6 +275,7 @@
       diagnosticsSetting.disabled = true;
       diagnosticsError.textContent = t('diagnosticsSaveFailed');
       diagnosticsError.hidden = false;
+      settingsDisclosure.reveal();
     }
   }
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -211,6 +317,17 @@
     } catch { document.getElementById('privacy-decline').textContent = t('syncFailed'); }
   });
 
+  // The in-page «Где остановился» hint is on by default and can be turned off.
+  const resumeHintSetting = document.getElementById('resume-hint-setting');
+  resumeHintSetting.checked = stored['resume-hint'] !== false;
+  resumeHintSetting.disabled = !consentAccepted;
+  resumeHintSetting.addEventListener('change', async () => {
+    const enabled = resumeHintSetting.checked;
+    resumeHintSetting.disabled = true;
+    try { await updatePreferences('set-resume-hint', { enabled }); } catch { resumeHintSetting.checked = !enabled; }
+    finally { resumeHintSetting.disabled = false; }
+  });
+
   const deleteLocalDataButton = document.getElementById('delete-local-data');
   deleteLocalDataButton.addEventListener('click', async () => {
     if (!confirm(t('confirmDeleteLocalData'))) return;
@@ -243,7 +360,20 @@
     const login = document.getElementById('account-login');
     const warning = document.getElementById('account-warning');
     const syncButton = document.getElementById('resume-sync');
-    login.href = siteBase;
+    const chip = document.getElementById('account-chip');
+    const headerLogin = document.getElementById('header-login');
+    const syncStatus = document.getElementById('sync-status');
+    const syncStatusAction = document.getElementById('sync-status-action');
+    const showSyncStatus = (kind, key) => {
+      syncStatus.className = `sync-status${kind ? ` ${kind}` : ''}`;
+      document.getElementById('sync-status-text').textContent = t(key);
+      syncStatusAction.hidden = kind !== 'off';
+      syncStatus.hidden = false;
+    };
+    // AniReko signs in through a modal; the site opens it for this marker.
+    const loginHref = `${siteBase}/${siteLocale}${DEEP_LINK_SIGN_IN}`;
+    login.href = loginHref;
+    headerLogin.href = loginHref;
     try {
       // Startup detector awaits precede our preference listener. Reconcile the
       // small permission snapshot before account I/O; later changes use epoch.
@@ -275,6 +405,51 @@
         profile.rel = 'noopener';
         profile.textContent = payload.user.name || t('profileFallback');
         label.replaceChildren(t('accountOnSite'), profile);
+        const displayName = payload.user.name || t('profileFallback');
+        document.getElementById('account-avatar').textContent = Array.from(displayName.trim())[0]?.toLocaleUpperCase() || '?';
+        document.getElementById('account-chip-name').textContent = displayName;
+        if (syncAccountActive) chip.classList.add('sync-on');
+        chip.title = t(syncAccountActive ? 'syncStatusOn' : 'syncStatusOff');
+        chip.hidden = false;
+        showSyncStatus(syncAccountActive ? 'on' : 'off', syncAccountActive ? 'syncStatusOn' : 'syncStatusOff');
+        // Rebinding from another account is spelled out before it happens.
+        const switchTarget = bound?.id && !sameAccount
+          ? [bound.name || String(bound.id), payload.user.name || String(payload.user.id)] : null;
+        let syncWriting = false;
+        const syncControls = () => [autoMarkToggle, syncStatusAction,
+          document.getElementById('sync-prompt-enable'), document.getElementById('sync-prompt-later')];
+        const syncFailedNotice = () => {
+          warning.hidden = false;
+          warning.textContent = t('syncFailed');
+          settingsDisclosure.reveal();
+        };
+        // One write path for the switch, the status line and the first-run question.
+        async function enableSync(confirmed) {
+          if (syncWriting) return false;
+          if (switchTarget && !confirmed && !confirm(t('confirmSwitchSync', switchTarget))) return false;
+          syncWriting = true;
+          for (const control of syncControls()) control.disabled = true;
+          try {
+            await updatePreferences('enable-sync', { expectedUserId: currentUserId });
+            rememberSyncPromptAnswered();
+            location.reload();
+            return true;
+          } finally {
+            syncWriting = false;
+            for (const control of syncControls()) control.disabled = false;
+          }
+        }
+        syncStatusAction.addEventListener('click', async () => {
+          try { await enableSync(false); } catch { syncFailedNotice(); }
+        });
+        if (!syncAccountActive && layout.syncPromptAnswered !== true) {
+          setSyncPrompt(switchTarget ? t('confirmSwitchSync', switchTarget) : t('syncPromptDetail', t('quotedName', displayName)),
+            async () => {
+              try { await enableSync(true); } catch {
+                document.getElementById('sync-prompt-note').textContent = t('syncFailed');
+              }
+            });
+        } else setSyncPrompt(null);
         autoMarkToggle.disabled = false;
         autoMarkToggle.checked = syncAccountActive;
         if (!sameAccount) {
@@ -287,36 +462,31 @@
         }
         autoMarkToggle.addEventListener('change', async () => {
           const previouslyActive = syncAccountActive;
-          autoMarkToggle.disabled = true;
           try {
-          if (!autoMarkToggle.checked) {
-            await updatePreferences('disable-sync');
-            syncAccountActive = false;
-            syncButton.disabled = true;
-            return;
-          }
-          if (bound?.id && !sameAccount) {
-            const accepted = confirm(
-              t('confirmSwitchSync', [bound.name || String(bound.id), payload.user.name || String(payload.user.id)])
-            );
-            if (!accepted) {
-              autoMarkToggle.checked = false;
+            if (!autoMarkToggle.checked) {
+              autoMarkToggle.disabled = true;
+              await updatePreferences('disable-sync');
+              syncAccountActive = false;
+              syncButton.disabled = true;
+              rememberSyncPromptAnswered();
+              chip.classList.remove('sync-on');
+              showSyncStatus('off', 'syncStatusOff');
               return;
             }
-          }
-          await updatePreferences('enable-sync', { expectedUserId: currentUserId });
-          location.reload();
+            if (!(await enableSync(false))) autoMarkToggle.checked = false;
           } catch {
             autoMarkToggle.checked = previouslyActive;
-            warning.hidden = false;
-            warning.textContent = t('syncFailed');
+            syncFailedNotice();
           } finally { autoMarkToggle.disabled = false; }
         });
         return;
       }
     } catch { /* offline / API error — treat as not connected */ }
+    setSyncPrompt(null);
     label.textContent = t('authorizationViaSite');
     login.hidden = false;
+    headerLogin.hidden = false;
+    showSyncStatus('', 'syncStatusGuest');
     autoMarkToggle.disabled = true;
     autoMarkToggle.checked = false;
     autoMarkToggle.title = t('loginRequiredTitle');
@@ -546,6 +716,7 @@
   ];
 
   function renderAnimeNotFound(canReport) {
+    hideSyncPromptView();
     setCheck('anime-check', 'pending', '·', t('animeNotFoundTitle'), t('animeNotFoundDetail'));
     for (const id of animeDetailIds) document.getElementById(id).hidden = true;
     reportSection.hidden = false;
@@ -556,6 +727,9 @@
   }
 
   function renderPageUnavailable(title, detail, canReload = false) {
+    // While the page is still loading the popup reloads into the real state
+    // soon; keep the remembered question meanwhile so it does not flicker.
+    if (title !== 'findingAnimePage') hideSyncPromptView();
     setCheck('anime-check', 'pending', '·', t(title), t(detail));
     for (const id of animeDetailIds) document.getElementById(id).hidden = true;
     reportSection.hidden = true;
@@ -681,7 +855,7 @@
   searchInput.value = recognition.title;
 
   function candidateMeta(candidate) {
-    return [candidate.subtitle, candidate.year, candidate.type]
+    return [candidate.year, candidate.type, candidate.subtitle]
       .filter(Boolean)
       .join(' · ');
   }
@@ -704,25 +878,46 @@
     }
   }
 
+  // Search returns whole franchises (seasons, films, specials). The current
+  // pick is already named above, so it is left out; a few are shown at a time.
+  const CANDIDATES_SHOWN = 3;
   function renderCandidates(candidates, query) {
-    candidatesElement.replaceChildren(...(candidates || []).map((candidate) => {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'match-candidate';
-      const copy = document.createElement('span');
-      copy.className = 'match-candidate-copy';
-      const title = document.createElement('strong');
-      title.textContent = candidate.title;
-      const meta = document.createElement('span');
-      meta.textContent = candidateMeta(candidate);
-      copy.append(title, meta);
-      const action = document.createElement('span');
-      action.className = 'match-candidate-action';
-      action.textContent = t('chooseThisAnime');
-      button.append(copy, action);
-      button.addEventListener('click', () => bindCandidate(candidate, query));
-      return button;
-    }));
+    const currentId = matchConfirmed ? Number(match.animeId) : null;
+    const items = (candidates || []).filter(candidate => Number(candidate.animeId) !== currentId)
+      .map((candidate, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'match-candidate';
+        const copy = document.createElement('span');
+        copy.className = 'match-candidate-copy';
+        const title = document.createElement('strong');
+        title.textContent = candidate.title;
+        const meta = document.createElement('span');
+        meta.textContent = candidateMeta(candidate);
+        meta.title = meta.textContent;
+        copy.append(title, meta);
+        const action = document.createElement('span');
+        action.className = 'match-candidate-action';
+        action.textContent = t('chooseThisAnime');
+        button.append(copy, action);
+        button.addEventListener('click', () => bindCandidate(candidate, query));
+        button.hidden = index >= CANDIDATES_SHOWN;
+        return button;
+      });
+    const hiddenCount = Math.max(0, items.length - CANDIDATES_SHOWN);
+    if (hiddenCount > 0) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'match-more';
+      more.textContent = t('showMoreCandidates', String(hiddenCount));
+      more.addEventListener('click', () => {
+        for (const item of items) item.hidden = false;
+        more.remove();
+      });
+      items.push(more);
+    }
+    candidatesElement.replaceChildren(...items);
+    return items.length;
   }
 
   function openCorrection() {
@@ -758,8 +953,8 @@
       const response = await requestBackground('popup-search-anime', { query });
       if (!response?.ok) throw new Error('search_failed');
       const candidates = response.payload?.candidates || [];
-      renderCandidates(candidates, query);
-      feedback.textContent = candidates.length ? '' : t('manualSearchEmpty', query);
+      const shown = renderCandidates(candidates, query);
+      feedback.textContent = shown ? '' : t('manualSearchEmpty', query);
     } catch {
       feedback.textContent = t('searchError');
     } finally {
@@ -803,12 +998,17 @@
     const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
     set('episode', episode != null ? t('episodeLabel', String(episode)) : t('episodeUnknown'));
     set('voice', displayVoice(value));
+    // An empty voice is a placeholder dash; as a chip it would read as data.
+    document.getElementById('voice').hidden = !displayVoice(value);
     set('player', player?.player);
     const playerCount = Object.keys(value.players || {}).length || (player?.player === 'iframe-shell' ? 1 : null);
     set('player-count', playerCount);
     document.getElementById('player-count-label').textContent = playerCount
       ? ` ${t(`playerCount${pluralCategory(playerCount)}`)}`
       : '';
+    // Technical player details stay available on hover, not as visible text.
+    document.getElementById('player-check').title = player?.player
+      ? [player.player, playerCount ? countLabel('playerCount', playerCount) : null].filter(Boolean).join(' · ') : '';
     const rate = Number.isFinite(player?.playbackRate) ? player.playbackRate : 1;
     const rateSuffix = rate !== 1 ? ` ×${rate}` : '';
     set('status', player?.watched ? t('statusWatched')
@@ -816,6 +1016,7 @@
         : player?.playbackStarted ? `${t('statusPaused')}${rateSuffix}` : playerFound ? t('statusWaiting') : null);
     document.getElementById('status').className = `status-chip${player?.watched ? ' ok' : ''}`;
     set('progress', player?.progress == null ? null : `${(player.progress * 100).toFixed(1)}%`);
+    renderProgressFill(player);
     const hint = document.getElementById('hint');
     hint.hidden = playerReady || (playerFound && matchConfirmed);
     if (!hint.hidden) set('hint', matchConfirmed ? t('animeFoundPlayVideo') : t('catalogMatchNotConfirmed'));
@@ -847,15 +1048,27 @@
     };
     const percent = document.createElement('strong');
     percent.style.color = colors[taste.labelKey] || colors.mixed;
+    percent.style.setProperty?.('--taste', String(Math.max(0, Math.min(100, taste.percent))));
     percent.textContent = `${taste.percent}%`;
-    tasteElement.replaceChildren(percent, ` · ${verdicts[taste.labelKey] || verdicts.mixed}`);
+    const verdict = document.createElement('span');
+    verdict.className = 'taste-verdict';
+    verdict.textContent = verdicts[taste.labelKey] || verdicts.mixed;
+    const why = document.createElement('span');
+    why.className = 'taste-why';
+    // Opens the anime page with the compatibility breakdown already open.
+    if (primaryAction.href) {
+      tasteElement.href = `${primaryAction.href}${DEEP_LINK_TASTE_DETAILS}`;
+      why.textContent = t('tasteWhy');
+    }
+    tasteElement.replaceChildren(percent, verdict, why);
   } else {
     tasteElement.replaceChildren();
+    tasteElement.removeAttribute?.('href');
   }
   // «Где остановился» (KAN-2725): открыл это аниме на любом сайте → сразу видно
   // серию/позицию/озвучку. Источники по приоритету (щадим сервер):
   // 1) resume-bulk кэш (весь прогресс юзера одной картой: bulk-GET `?all=1`
-  //    не чаще раза в 30 мин + обновляется нашими же POST-ами);
+  //    не чаще раза в 30 мин);
   // 2) локальная история браузера (гость/оффлайн).
   // Пока видео активно играет — строка не нужна (инфа живёт в «Прогресс») и
   // сеть не дёргаем вовсе. Кнопка «Синхронизировать» форсит bulk-GET с
@@ -1077,7 +1290,7 @@
     document.getElementById('resume-label').hidden = true;
     document.getElementById('resume').hidden = true;
     document.getElementById('resume').textContent = '';
-    if (!animeFound || player?.playing) return;
+    if (!animeFound) return;
     const confirmedAnimeId = match?.status === 'ok'
       ? (typeof match.animeId === 'number' || typeof match.animeId === 'string' ? Number(match.animeId) : NaN)
       : null;
@@ -1098,7 +1311,16 @@
       return new Date(ts).toLocaleDateString(dateLocale);
     };
     let resume = null;
-    const cycleOwned = syncAccountActive && watchProjection?.snapshot?.history_adopted !== false;
+    // While the video plays, live progress is in the player card; keep showing
+    // where the user stopped when this page opened instead.
+    const playing = player?.playing === true;
+    const atOpen = state.resumeAtOpen;
+    if (playing) {
+      if (!atOpen || atOpen.navigationToken !== state.navigationToken || confirmedAnimeId === null
+        || atOpen.animeId !== confirmedAnimeId || !(atOpen.position > 0)) return;
+      resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
+    }
+    const cycleOwned = !playing && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false;
     if (cycleOwned) {
       const snapshot = watchProjection?.snapshot;
       if (confirmedAnimeId === null || snapshot?.history_adopted !== true
@@ -1159,7 +1381,7 @@
         }
       }
     }
-    if (!cycleOwned && confirmedAnimeId !== null) {
+    if (!playing && !cycleOwned && confirmedAnimeId !== null) {
       const bulk = await loadResumeBulk(force);
       const progress = bulk.byAnime?.[confirmedAnimeId];
       if (progress) {
@@ -1171,7 +1393,7 @@
         };
       }
     }
-    if (!cycleOwned && !resume) {
+    if (!playing && !cycleOwned && !resume) {
       const titleKey = String(recognition.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
       const records = Object.entries(stored['watch-history']?.records || {})
         .filter(([recordKey, record]) => confirmedAnimeId !== null
@@ -1191,7 +1413,7 @@
       }
     }
     // A Start/adoption read can finish while the older bulk read awaits.
-    if (!cycleOwned && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false) return;
+    if (!playing && !cycleOwned && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false) return;
     if (!resume) return;
     const parts = [];
     if (resume.episode != null) parts.push(t('episodeLabel', String(resume.episode)));

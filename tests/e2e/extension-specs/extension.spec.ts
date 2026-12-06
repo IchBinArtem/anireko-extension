@@ -120,6 +120,8 @@ async function extensionTabId(urlPattern: string): Promise<number> {
   }, urlPattern);
 }
 
+const POPUP_LAYOUT_KEY = 'anireko-popup-layout';
+
 async function openPopup(tabId: number, origin = siteBase, fixedTime?: Date): Promise<Page> {
   const popup = await context.newPage();
   if (fixedTime) {
@@ -140,6 +142,17 @@ async function openPopup(tabId: number, origin = siteBase, fixedTime?: Date): Pr
   }
   await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&testOrigin=${encodeURIComponent(origin)}`);
   return popup;
+}
+
+// Chrome sizes an action popup to its page: the window starts tiny and grows
+// to the document's preferred size (at most 800x600). A test must never hand
+// the popup a ready-made width, or a collapsing layout goes unnoticed.
+const POPUP_WIDTH = 390;
+async function fitPopup(popup: Page, height = 600) {
+  await popup.setViewportSize({ width: 25, height: 25 });
+  const width = await popup.evaluate(() => Math.ceil(document.documentElement.scrollWidth));
+  await popup.setViewportSize({ width, height });
+  return width;
 }
 
 async function storedTabState(tabId: number) {
@@ -204,6 +217,16 @@ async function setupExtension() {
     height: image.naturalHeight,
   }))).toEqual({ complete: true, width: 64, height: 64 });
   await expect(setupPopup.locator('#privacy-disclosure')).toBeVisible();
+  // The consent question is the only content until it is answered.
+  await expect(setupPopup.locator('#anime-check')).toBeHidden();
+  await expect(setupPopup.locator('#stats-card')).toBeHidden();
+  await expect(setupPopup.locator('#settings-toggle')).toBeHidden();
+  await setupPopup.screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'consent-only-ru.png') });
+  // Real users start with the calendar and settings collapsed (covered by its
+  // own test). Panel contents are exercised everywhere else, so open them once
+  // for this profile; the choice is view-only localStorage of the popup origin.
+  await setupPopup.evaluate(key => localStorage.setItem(key,
+    JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
   await setupPopup.locator('#privacy-accept').click();
   await expect.poll(() => worker.evaluate(async () => {
     const stored = await chrome.storage.local.get('privacy-consent');
@@ -295,10 +318,11 @@ for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
       await expect(popup.locator('#watch-actions')).toBeEmpty();
       await expect(popup.locator('#watch-current')).not.toContainText(/Серия\s+\d+/);
       await expect(popup.locator('#account-label .profile-link')).toHaveText(accountName);
-      for (const width of [360, 390]) {
-        await popup.setViewportSize({ width, height: 850 });
+      for (const width of [POPUP_WIDTH]) {
+        await fitPopup(popup, 850);
         const positions = await popup.evaluate(() => {
-          const sections = ['#anime-check', '#anime-fields', '#player-check', '#watch-cycle-card',
+          // The player block is part of the anime card since the redesign.
+          const sections = ['#anime-check', '#anime-fields', '#watch-cycle-card',
             '#stats-card', '#account', '.privacy-controls'].map((selector) => {
             const rect = document.querySelector(selector)!.getBoundingClientRect();
             return { selector, top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
@@ -482,7 +506,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect(popup.locator('#account-label')).toContainText('Demo YooKassa');
     await expect(popup.locator('#account-warning')).toBeVisible();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
-    await expect(popup.locator('#taste-match')).not.toContainText('87%');
+    await expect(popup.locator('#taste-match')).toBeHidden();
     await popup.close();
     await popupReadGate('session', '&hold=1&status=503');
     popup = await openPopup(tabId);
@@ -492,7 +516,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect(popup.locator('#account-login')).toBeVisible();
     await expect(popup.locator('#auto-mark')).toBeDisabled();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
-    await expect(popup.locator('#taste-match')).not.toContainText('%');
+    await expect(popup.locator('#taste-match')).toBeHidden();
   } finally {
     await popupReadGate('session', '&hold=0&status=200');
     await popup?.close();
@@ -533,7 +557,7 @@ test('paused playback preserves previous completion and keeps routine cycle cont
     const tabId = await extensionTabId(`${siteBase}/*`);
     await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
     popup = await openPopup(tabId);
-    await popup.setViewportSize({ width: 390, height: 600 });
+    await fitPopup(popup, 600);
     await expect(popup.locator('#watch-cycle-card')).toBeVisible();
     await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
     await expect(popup.locator('#watch-current')).toBeEmpty();
@@ -599,7 +623,7 @@ test('natural playback starts a repeat without popup and later confirms already 
       { timeout: 18000 }).toBe(1);
     expect((await commands())[0].command).toBe('start', 'no retrobound progress before Start');
     popup = await openPopup(tabId);
-    await popup.setViewportSize({ width: 390, height: 600 });
+    await fitPopup(popup, 600);
     await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
     const completionBox = await popup.locator('#watch-completion').boundingBox();
@@ -984,7 +1008,7 @@ test('renders browser-local activity as a calm calendar with honest missing days
     (globalThis as any).AniRekoTestHooks.resetVolatileCaches();
   });
   const popup = await openPopup(tabId);
-  await popup.setViewportSize({ width: 390, height: 900 });
+  await fitPopup(popup, 900);
   expect(await popup.evaluate(async () => Object.keys((await chrome.storage.local.get('watch-history'))['watch-history'].days))).toHaveLength(5);
   await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
   const grid = await popup.locator('#week-chart').boundingBox();
@@ -1014,8 +1038,8 @@ test('renders browser-local activity as a calm calendar with honest missing days
   await expect(popup.locator('#activity-entries')).toContainText('Последняя позиция: 2:00 из 20:00');
   await expect(popup.locator('#activity-entries')).not.toContainText('Mutable decoy');
   await expect(popup.locator('#activity-entries')).not.toContainText('Wrong voice');
-  for (const width of [360, 390]) {
-    await popup.setViewportSize({ width, height: 900 });
+  for (const width of [POPUP_WIDTH]) {
+    await fitPopup(popup, 900);
     const detailScreenshot = testInfo.outputPath(`activity-day-detail-grouped-ru-${width}.png`);
     await popup.screenshot({ path: detailScreenshot, fullPage: true });
     await testInfo.attach(`activity-day-detail-grouped-ru-${width}`, { path: detailScreenshot, contentType: 'image/png' });
@@ -1025,7 +1049,7 @@ test('renders browser-local activity as a calm calendar with honest missing days
   await expect(popup.locator('.activity-cell[tabindex="0"]')).toHaveAttribute('aria-pressed', 'true');
   await popup.locator('.activity-cell[tabindex="0"]').press('ArrowDown');
   await expect(popup.locator('#activity-entries')).toContainText('Первое аниме');
-  await expect(popup.locator('#today-episodes')).toHaveAttribute('title', /не обязательно досмотренные/);
+  await expect(popup.locator('#today-episodes')).toHaveAttribute('title', /открытая без просмотра серия не считается/);
   await expect(popup.locator('.activity-cell.today')).toHaveCSS('background-color', 'rgb(52, 211, 153)');
   await expect(popup.locator('.activity-cell[tabindex="0"]')).toHaveCount(1);
   await popup.locator('.activity-cell.today').press('ArrowLeft');
@@ -1140,7 +1164,7 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     const stored = await worker.evaluate(async () => (await chrome.storage.local.get('resume-bulk'))['resume-bulk']);
     expect(stored.userId).toBe(18);
     expect(Object.keys(stored.byAnime)).toEqual(['4343']);
-    await popup.setViewportSize({ width: 390, height: 850 });
+    await fitPopup(popup, 850);
     await popup.screenshot({ path: testInfo.outputPath('account-calendar-ru.png'), fullPage: true });
     await worker.evaluate(async () => {
       const cache = (await chrome.storage.local.get('resume-bulk'))['resume-bulk'];
@@ -1223,7 +1247,7 @@ test(`diagnostics choice stays available below sync after onboarding (${signedIn
       (await chrome.storage.local.get('privacy-consent'))['privacy-consent'])).diagnostics).toBe(true);
     await popup.close(); popup = await openPopup(tabId);
     await expect(popup.locator('#diagnostics-setting')).toBeChecked();
-    await popup.setViewportSize({ width: 390, height: 900 });
+    await fitPopup(popup, 900);
     await popup.screenshot({ path: testInfo.outputPath('persistent-diagnostics-ru.png'), fullPage: true });
     await Promise.all([popup.waitForEvent('domcontentloaded'), popup.locator('#diagnostics-setting').uncheck()]);
     await expect.poll(async () => (await worker.evaluate(async () =>
@@ -1301,8 +1325,8 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
     await preview.goto(`chrome-extension://${englishExtensionId}/popup.html?tabId=1`);
     await expect(preview.locator('#title')).toContainText('A very long anime title');
     const englishGeometry = [];
-    for (const width of [360, 390]) {
-      await preview.setViewportSize({ width, height: 850 });
+    for (const width of [POPUP_WIDTH]) {
+      await fitPopup(preview, 850);
       const geometry = await preview.evaluate(() => {
         const box = (selector: string) => {
           const rect = document.querySelector(selector)!.getBoundingClientRect();
@@ -1318,7 +1342,8 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
       await testInfo.attach(`compact-long-title-en-${width}`, { path: screenshot, contentType: 'image/png' });
       englishGeometry.push(geometry);
     }
-    await expect(englishPopup.locator('.brand span')).toHaveCount(0);
+    await expect(englishPopup.locator('.brand h1')).toHaveText('AniReko');
+    await expect(englishPopup.locator('#account-chip')).toBeHidden();
     for (const geometry of englishGeometry) {
       expect(geometry.header.height).toBeLessThanOrEqual(32);
       expect(geometry.button.height).toBeGreaterThanOrEqual(38);
@@ -1341,8 +1366,11 @@ test('toolbar popup opens at its natural width', async () => {
     await worker.evaluate(() => chrome.action.openPopup());
     await expect.poll(() => inspector.evaluate(() => {
       const [popup] = chrome.extension.getViews({ type: 'popup' });
-      return popup?.document.body?.getBoundingClientRect().width ?? null;
-    })).toBe(360);
+      if (!popup?.document.body) return null;
+      const body = popup.document.body.getBoundingClientRect().width;
+      // The real popup window must fit the page: nothing cut off on the right.
+      return popup.innerWidth >= popup.document.documentElement.scrollWidth ? body : `clipped ${popup.innerWidth}`;
+    })).toBe(POPUP_WIDTH);
   } finally {
     await inspector.evaluate(() => chrome.extension.getViews({ type: 'popup' }).forEach(popup => popup.close()));
     await inspector.close();
@@ -1363,9 +1391,9 @@ test('compact popup keeps a long recognized title and action usable at 360 and 3
     }, { key: `tab:${tabId}`, title: longTitle });
     popup = await openPopup(tabId);
     await expect(popup.locator('#title')).toHaveText(longTitle);
-    await popup.setViewportSize({ width: 800, height: 850 });
+    await fitPopup(popup, 850);
     await expect.poll(() => popup!.locator('body').evaluate(node => node.getBoundingClientRect().width)).toBe(390);
-    await popup.setViewportSize({ width: 220, height: 850 });
+    await fitPopup(popup, 850);
     await expect.poll(() => popup!.evaluate(() => {
       const brand = document.querySelector('.brand')!.getBoundingClientRect();
       const card = document.querySelector('#anime-check')!.getBoundingClientRect();
@@ -1373,8 +1401,8 @@ test('compact popup keeps a long recognized title and action usable at 360 and 3
       return { brandAboveCard: brand.bottom <= card.top, horizontalOverflow: root.scrollWidth - root.clientWidth };
     })).toEqual({ brandAboveCard: true, horizontalOverflow: 0 });
     const geometries = [];
-    for (const width of [360, 390]) {
-      await popup.setViewportSize({ width, height: 850 });
+    for (const width of [POPUP_WIDTH]) {
+      await fitPopup(popup, 850);
       const geometry = await popup.evaluate(() => {
         const rect = (selector: string) => {
           const bounds = document.querySelector(selector)!.getBoundingClientRect();
@@ -1419,25 +1447,26 @@ test('recognizes anime before playback and confirms player after playback starts
   await expect(popup.locator('#anime-check .recognized-only')).toBeVisible();
   await expect(popup.locator('#anime-check-detail')).toHaveText('Расхититель гробниц');
   await expect(popup.locator('#player-check')).not.toHaveClass(/success/);
-  for (const width of [390, 360]) {
-    await popup.setViewportSize({ width, height: 850 });
+  for (const width of [POPUP_WIDTH]) {
+    await fitPopup(popup, 850);
     const geometry = await popup.evaluate(() => {
       const brand = document.querySelector('.brand')!.getBoundingClientRect();
       const card = document.querySelector('#anime-check')!.getBoundingClientRect();
       const title = document.querySelector('#title')!.getBoundingClientRect();
       const status = document.createRange();
       status.selectNodeContents(document.querySelector('#anime-check-title')!);
-      return { cardTop: card.top, brandInside: brand.top >= card.top && brand.right <= card.right,
-        aboveTitle: brand.bottom <= title.top,
+      return { brandAboveCard: brand.bottom <= card.top, aboveTitle: brand.bottom <= title.top,
         overlapsStatus: [...status.getClientRects()].some(rect => rect.left < brand.right && rect.right > brand.left
           && rect.top < brand.bottom && rect.bottom > brand.top) };
     });
-    expect(geometry).toEqual({ cardTop: 16, brandInside: true, aboveTitle: true, overlapsStatus: false });
+    expect(geometry).toEqual({ brandAboveCard: true, aboveTitle: true, overlapsStatus: false });
   }
   await expect(popup.locator('#hint')).toBeHidden();
   await expect(popup.locator('#account-label')).toHaveText('Авторизация — через сайт AniReko');
   await expect(popup.locator('#account-login')).toBeVisible();
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await expect(popup.locator('#account-login')).toHaveAttribute('href', `${apiBase}/ru/extension#anireko-login`);
+  await expect(popup.locator('#header-login')).toHaveAttribute('href', `${apiBase}/ru/extension#anireko-login`);
+  await fitPopup(popup, 850);
   const overflow = await popup.evaluate(() => {
     const root = document.documentElement;
     const width = root.clientWidth;
@@ -1449,8 +1478,8 @@ test('recognizes anime before playback and confirms player after playback starts
   });
   if (overflow.scrollWidth > overflow.width) console.log('popup-overflow:', JSON.stringify(overflow));
   expect(overflow.scrollWidth <= overflow.width).toBe(true);
-  // Classic desktop scrollbars can leave only 345 CSS pixels in a 360px viewport.
-  await popup.setViewportSize({ width: 345, height: 850 });
+  // Re-measured like Chrome: the popup keeps its width, nothing spills sideways.
+  await fitPopup(popup, 850);
   expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   await popup.evaluate(() => { const sheet = document.styleSheets[0]; sheet.insertRule('#account, #account button { font-family: Arial, sans-serif !important; }', sheet.cssRules.length); });
   try {
@@ -1460,7 +1489,7 @@ test('recognizes anime before playback and confirms player after playback starts
   } finally {
     await popup.evaluate(() => { const sheet = document.styleSheets[0]; sheet.deleteRule(sheet.cssRules.length - 1); });
   }
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await fitPopup(popup, 850);
   const waitingScreenshot = testInfo.outputPath('compact-player-waiting-ru.png');
   await popup.screenshot({ path: waitingScreenshot, fullPage: true });
   await testInfo.attach('compact-player-waiting-ru', { path: waitingScreenshot, contentType: 'image/png' });
@@ -1746,7 +1775,7 @@ test('detects a disconnected old document despite saved recognition and recovers
   page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) navigations += 1; });
   const popup = await openPopup(tabId);
   await expect(popup.locator('#anime-check-title')).toHaveText('Нет подключения к странице');
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await fitPopup(popup, 850);
   expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   const disconnectedScreenshot = testInfo.outputPath('compact-disconnected-ru.png');
   await popup.screenshot({ path: disconnectedScreenshot, fullPage: true });
@@ -1892,7 +1921,7 @@ test('requires a choice for duplicate exact matches, stores it locally, and sync
   await expect(popup.locator('#anime-check-title')).toHaveText('Нужно подтвердить аниме');
   await expect(popup.locator('#anireko-match')).toHaveText('Совпадение в каталоге ещё не подтверждено');
   await expect(popup.locator('.match-candidate')).toHaveCount(2);
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await fitPopup(popup, 850);
   expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   const ambiguousScreenshot = testInfo.outputPath('compact-ambiguous-ru.png');
   await popup.screenshot({ path: ambiguousScreenshot, fullPage: true });
@@ -1998,6 +2027,20 @@ test('resolves a numbered season through the catalog alias without asking for a 
   await expect(popup.locator('#anime-check-title')).toHaveText('Аниме найдено');
   await expect(popup.locator('#anireko-match')).toContainText('Власть книжного червя: Приёмная дочь лорда');
   await expect(popup.locator('.match-candidate')).toHaveCount(0);
+
+  // Correction search returns the whole franchise: the current pick is left
+  // out (it is named above), and only three are shown until asked for more.
+  await popup.locator('#match-change').click();
+  await popup.locator('#match-search-query').fill('Власть книжного червя');
+  await popup.locator('#match-search').evaluate((form: HTMLFormElement) => form.requestSubmit());
+  await expect(popup.locator('.match-candidate')).toHaveCount(5);
+  await expect(popup.locator('.match-candidate', { hasText: 'Приёмная дочь лорда' })).toHaveCount(0);
+  await expect(popup.locator('.match-candidate:visible')).toHaveCount(3);
+  await expect(popup.locator('.match-more')).toHaveText('Показать ещё 2');
+  await popup.locator('#match-resolution').screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'match-correction-ru.png') });
+  await popup.locator('.match-more').click();
+  await expect(popup.locator('.match-candidate:visible')).toHaveCount(5);
+  await expect(popup.locator('.match-more')).toHaveCount(0);
   await popup.close();
   await page.close();
 });
@@ -2457,6 +2500,11 @@ test('tracks a full-length movie without any episode markup', async () => {
     paused: false,
   });
   await waitForPlayerProgress(tabId, 60 / 310);
+  // A jump alone is not watching: let it actually play, then pause (flushes).
+  const movie = page.frameLocator('#movie-player').locator('#movie-video');
+  await expect.poll(() => movie.evaluate((video: HTMLVideoElement) => video.currentTime),
+    { timeout: 10_000 }).toBeGreaterThan(62);
+  await movie.evaluate((video: HTMLVideoElement) => video.pause());
 
   const popup = await openPopup(tabId);
   await expect(popup.locator('#player-check')).toHaveClass(/success/);
@@ -2670,8 +2718,11 @@ test('starts history from late playback on episode 2 without an earlier cycle or
   await expect.poll(async () => (await storedTabState(tabId))?.taste ?? null)
     .toMatchObject({ status: 'ok', percent: 87, labelKey: 'very_likely' });
   const popup = await openPopup(tabId);
-  await expect(popup.locator('#taste-match')).toHaveText('87% · очень подходит');
-  await expect(popup.locator('#taste-match a')).toHaveCount(0);
+  await expect(popup.locator('#taste-match strong')).toHaveText('87%');
+  await expect(popup.locator('#taste-match .taste-verdict')).toHaveText('Высокая совместимость');
+  // The row opens the anime page with the compatibility breakdown (contract deep link).
+  await expect(popup.locator('#taste-match')).toHaveAttribute('href', `${apiBase}/ru/anime/tomb-raider-4242#match-why`);
+  await expect(popup.locator('#taste-match .taste-why')).toHaveText('Почему?');
   await popup.close();
   await page.close();
 });
@@ -3036,6 +3087,265 @@ test('native Chrome host access detects an unseen site and its cross-origin play
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
   await waitForDetectorReady(tabId);
   await page.close();
+});
+
+test('calendar and settings start collapsed and remember the user choice', async ({}, testInfo) => {
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  let popup = await openPopup(tabId);
+  const saved = await popup.evaluate(key => localStorage.getItem(key), POPUP_LAYOUT_KEY);
+  try {
+    await popup.evaluate(key => localStorage.removeItem(key), POPUP_LAYOUT_KEY);
+    await popup.reload();
+    await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
+    await expect(popup.locator('#today-time')).toBeVisible();
+    await expect(popup.locator('#week-chart')).toBeHidden();
+    await expect(popup.locator('#activity-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await expect(popup.locator('#account')).toBeHidden();
+    await expect(popup.locator('#sync-status')).toBeVisible();
+    await expect(popup.locator('#auto-mark')).toBeHidden();
+    await expect(popup.locator('.privacy-controls')).toBeHidden();
+    await expect(popup.locator('#settings-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await fitPopup(popup, 700);
+    await popup.screenshot({ path: testInfo.outputPath('collapsed-default-ru.png'), fullPage: true });
+
+    await popup.locator('#activity-toggle').click();
+    await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
+    await expect(popup.locator('#week-chart')).toBeVisible();
+    await popup.locator('#settings-toggle').click();
+    await expect(popup.locator('#settings-toggle')).toHaveAttribute('aria-expanded', 'true');
+    await expect(popup.locator('#auto-mark')).toBeVisible();
+    await expect(popup.locator('#delete-local-data')).toBeVisible();
+
+    await popup.close();
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#week-chart')).toBeVisible();
+    await expect(popup.locator('#auto-mark')).toBeVisible();
+    await popup.locator('#settings-toggle').click();
+    await expect(popup.locator('#auto-mark')).toBeHidden();
+    expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  } finally {
+    await popup.evaluate(({ key, value }) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value),
+      { key: POPUP_LAYOUT_KEY, value: saved });
+    await popup.close();
+    await page.close();
+  }
+});
+
+test('asks once to enable sync after sign-in and the status line enables it directly', async ({}, testInfo) => {
+  const unbind = () => worker.evaluate(async () => {
+    await chrome.storage.local.set({ 'auto-mark': false });
+    await chrome.storage.local.remove('sync-account');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+  });
+  const boundUser = () => worker.evaluate(async () => {
+    const stored = await chrome.storage.local.get(['auto-mark', 'sync-account']);
+    return stored['auto-mark'] === true ? stored['sync-account']?.id ?? null : null;
+  });
+  await unbind();
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  let popup = await openPopup(tabId);
+  const saved = await popup.evaluate(key => localStorage.getItem(key), POPUP_LAYOUT_KEY);
+  const setLayout = (value: object) => popup.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)),
+    { key: POPUP_LAYOUT_KEY, value });
+  try {
+    // First popup after sign-in: only the question.
+    await setLayout({});
+    await popup.reload();
+    await expect(popup.locator('#sync-prompt')).toBeVisible();
+    await expect(popup.locator('#sync-prompt-title')).toHaveText('Синхронизировать прогресс с аккаунтом?');
+    await expect(popup.locator('#anime-check')).toBeHidden();
+    await expect(popup.locator('#settings-panel')).toBeHidden();
+    await fitPopup(popup, 640);
+    await popup.screenshot({ path: testInfo.outputPath('sync-prompt-ru.png'), fullPage: true });
+
+    // The popup reloads on every page-state change. While the account check is
+    // still pending the question stays on screen (button inactive) instead of
+    // flashing the normal view.
+    await popupReadGate('session', '&hold=1');
+    try {
+      await popup.reload();
+      await expect.poll(async () => (await popupReadGate('session')).pending).toBeGreaterThan(0);
+      await expect(popup.locator('#sync-prompt')).toBeVisible();
+      await expect(popup.locator('#anime-check')).toBeHidden();
+      await expect(popup.locator('#sync-prompt-enable')).toBeDisabled();
+    } finally {
+      await popupReadGate('session', '&hold=0');
+    }
+    await expect(popup.locator('#sync-prompt-enable')).toBeEnabled();
+    await expect(popup.locator('#sync-prompt')).toBeVisible();
+
+    // «Не сейчас» is remembered; the status line then turns sync on in one click.
+    await popup.locator('#sync-prompt-later').click();
+    await expect(popup.locator('#sync-prompt')).toBeHidden();
+    await expect(popup.locator('#anime-check')).toBeVisible();
+    await popup.reload();
+    await expect(popup.locator('#anime-check')).toBeVisible();
+    await expect(popup.locator('#sync-prompt')).toBeHidden();
+    await expect(popup.locator('#sync-status')).toContainText('выключена');
+    await popup.screenshot({ path: testInfo.outputPath('sync-status-off-ru.png'), fullPage: true });
+    expect(await boundUser()).toBeNull();
+    await popup.locator('#sync-status-action').click();
+    await expect.poll(boundUser).toBe(18);
+    await expect(popup.locator('#sync-status')).toContainText('включена');
+
+    // Answering «Включить синхронизацию» binds right away as well.
+    await unbind();
+    await setLayout({});
+    await popup.reload();
+    await popup.locator('#sync-prompt-enable').click();
+    await expect.poll(boundUser).toBe(18);
+    await expect(popup.locator('#sync-prompt')).toBeHidden();
+    await expect(popup.locator('#anime-check')).toBeVisible();
+  } finally {
+    await worker.evaluate(async () => {
+      await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
+    });
+    await popup.evaluate(({ key, value }) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value),
+      { key: POPUP_LAYOUT_KEY, value: saved });
+    await popup.close();
+    await page.close();
+  }
+});
+
+test('shows where you stopped on the anime page once, hides it on play, and can be turned off', async () => {
+  const seed = () => worker.evaluate(async () => {
+    await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: {
+      'расхититель гробниц::2': { title: 'Расхититель гробниц', episode: 2, animeId: 4242, position: 1386,
+        duration: 1440, voice: 'AniLibria', watchedSeconds: 600, lastWatchedAt: Date.now() - 1000 },
+    } });
+  });
+  await seed();
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const hint = page.locator('[data-anireko-resume-hint]');
+  await expect(hint).toHaveCount(1, { timeout: 10_000 });
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'resume-hint-ru.png'),
+    clip: { x: 0, y: 0, width: 1280, height: 720 } });
+  // Starting the video means the user has resumed: the hint goes away.
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
+  await page.evaluate(() => document.dispatchEvent(new Event('play')));
+  await expect(hint).toHaveCount(0);
+  // While the video plays, the popup keeps where the user stopped when the page
+  // opened (23:06), not the live position that the player card already shows.
+  const playingTab = await extensionTabId(`${siteBase}/anime.html`);
+  await expect.poll(async () => (await storedTabState(playingTab))?.player?.playing ?? null).toBe(true);
+  const playingPopup = await openPopup(playingTab);
+  await expect(playingPopup.locator('#resume')).toBeVisible();
+  await expect(playingPopup.locator('#resume')).toContainText('23:06');
+  await expect(playingPopup.locator('#resume')).toContainText('AniLibria');
+  await fitPopup(playingPopup);
+  await playingPopup.screenshot({ path: path.join(__dirname, '..', 'test-results-redesign', 'resume-while-playing.png') });
+  await playingPopup.close();
+  await page.close();
+
+  // Turned off in settings: no hint on the next page load.
+  const control = await context.newPage();
+  await control.goto(`${siteBase}/anime.html`);
+  // A click anywhere on the card dismisses it.
+  const controlHint = control.locator('[data-anireko-resume-hint]');
+  await expect(controlHint).toHaveCount(1, { timeout: 10_000 });
+  await control.waitForTimeout(300);
+  await controlHint.click();
+  await expect(controlHint).toHaveCount(0);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  const popup = await openPopup(tabId);
+  await expect(popup.locator('#resume-hint-setting')).toBeChecked();
+  await popup.locator('#resume-hint-option').click();
+  await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
+  await popup.close();
+  await control.close();
+  try {
+    await seed();
+    const again = await context.newPage();
+    await again.goto(`${siteBase}/anime.html`);
+    const againTab = await extensionTabId(`${siteBase}/anime.html`);
+    await expect.poll(async () => (await storedTabState(againTab))?.match?.status ?? null).toBe('ok');
+    await again.waitForTimeout(800);
+    await expect(again.locator('[data-anireko-resume-hint]')).toHaveCount(0);
+    await again.close();
+  } finally {
+    await worker.evaluate(async () => { await chrome.storage.local.remove('resume-hint'); });
+  }
+});
+
+test('popup keeps its own size like a real Chrome popup in every state and screen scale', async ({}, testInfo) => {
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  const blank = await context.newPage();
+  await blank.goto('about:blank');
+  const blankTabId = await worker.evaluate(async () => (await chrome.tabs.query({ url: 'about:blank' }))[0]?.id ?? 0);
+  const savedConsent = await worker.evaluate(async () => (await chrome.storage.local.get('privacy-consent'))['privacy-consent']);
+  const check = async (name: string, popup: Page) => {
+    const width = await fitPopup(popup, 25);
+    // Chrome caps the popup at 600px tall and scrolls the rest.
+    const height = Math.min(600, await popup.evaluate(() => Math.ceil(document.documentElement.scrollHeight)));
+    await popup.setViewportSize({ width, height });
+    const layout = await popup.evaluate(() => {
+      const root = document.documentElement;
+      const spill = [...document.querySelectorAll('body *')].filter(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && (rect.left < -0.5 || rect.right > root.clientWidth + 0.5);
+      }).map(element => element.id || element.className || element.tagName).slice(0, 5);
+      return { overflow: root.scrollWidth - root.clientWidth, spill };
+    });
+    expect(width, `${name}: preferred width`).toBe(POPUP_WIDTH);
+    expect(layout, `${name}: nothing spills sideways`).toEqual({ overflow: 0, spill: [] });
+    // Windows display scaling: same CSS layout, sharper pixels. Kept for review.
+    const cdp = await popup.context().newCDPSession(popup);
+    for (const scale of [1, 1.25, 1.5, 2]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: false });
+      expect(await popup.evaluate(() => document.documentElement.scrollWidth), `${name} @${scale}`).toBe(width);
+      const shot = testInfo.outputPath(`popup-size-${name}-${Math.round(scale * 100)}.png`);
+      await popup.screenshot({ path: shot });
+      await testInfo.attach(`popup-size-${name}-${Math.round(scale * 100)}`, { path: shot, contentType: 'image/png' });
+    }
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+    await cdp.detach();
+  };
+  try {
+    let popup = await openPopup(tabId);
+    await expect(popup.locator('#anime-check')).toHaveClass(/success/);
+    await popup.evaluate(key => localStorage.setItem(key, JSON.stringify({ syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
+    await popup.reload();
+    await expect(popup.locator('#anime-check')).toHaveClass(/success/);
+    await check('anime-collapsed', popup);
+    await popup.evaluate(key => localStorage.setItem(key, JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
+    await popup.reload();
+    await expect(popup.locator('#settings-body')).toBeVisible();
+    await check('anime-panels-open', popup);
+    await popup.close();
+
+    popup = await openPopup(blankTabId);
+    await expect(popup.locator('#anime-check-title')).not.toHaveText('');
+    await check('no-anime-page', popup);
+    await popup.close();
+
+    // The first screen of a fresh install: only the consent question.
+    await worker.evaluate(async () => { await chrome.storage.local.remove('privacy-consent'); });
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-disclosure')).toBeVisible();
+    await check('consent', popup);
+    await popup.close();
+  } finally {
+    await worker.evaluate(async (value) => { await chrome.storage.local.set({ 'privacy-consent': value }); }, savedConsent);
+    await popup_layout_restore();
+    await blank.close();
+    await page.close();
+  }
+  async function popup_layout_restore() {
+    const restore = await openPopup(tabId);
+    await restore.evaluate(key => localStorage.setItem(key, JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
+    await restore.close();
+  }
 });
 
 test('does not duplicate Chrome site-access controls in the popup', async () => {

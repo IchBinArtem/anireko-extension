@@ -3367,7 +3367,8 @@ test('local history queue captures media and match before its asynchronous turn'
     match: { status: 'ok', exact: true, animeId: 101 }, topVoice: 'Original',
     player: { episode: 1, currentTime: 10, duration: 1200, progress: 0.01,
       observedAt: 1000, reason: 'pause', watched: false } };
-  const queued = context.queueHistoryUpdate(state, state.player, null);
+  const queued = context.queueHistoryUpdate(state, state.player,
+    { episode: 1, currentTime: 5, observedAt: -4000, playbackStarted: true });
   state.player.currentTime = 250;
   state.topVoice = 'Later';
   await queued;
@@ -3392,23 +3393,28 @@ test('day details snapshot actual observations, not mutable resume, and keep leg
   await send({ currentTime: 15, observedAt: midnight, voice: 'A' },
     { currentTime: 10, observedAt: midnight - 5000, playbackStarted: true });
   await send({ currentTime: 2, observedAt: midnight + 1000, reason: 'seeked', voice: 'A' });
-  await send({ currentTime: 40, observedAt: midnight + 2000, voice: 'B' });
+  await send({ currentTime: 40, observedAt: midnight + 2000, voice: 'B' },
+    { currentTime: 35, observedAt: midnight - 3000, playbackStarted: true });
   state.match = { status: 'ok', exact: true, animeId: 101 };
-  await send({ currentTime: 50, observedAt: midnight + 3000, voice: 'A' });
+  await send({ currentTime: 50, observedAt: midnight + 3000, voice: 'A' },
+    { currentTime: 45, observedAt: midnight - 2000, playbackStarted: true });
   const history = (await storage.local.get('watch-history'))['watch-history'];
   const key = context.localDateKey(midnight);
   const prior = history.days[context.localDateKey(midnight - 5000)];
   const day = history.days[key];
-  assert.equal(prior.details[0].watchedSeconds, 0);
-  assert.equal(day.watchedSeconds, 5, 'whole delta goes to observation date');
+  assert.equal(prior, undefined, 'an opened episode without playback time is not day activity');
+  assert.equal(day.watchedSeconds, 15, 'whole delta goes to observation date');
   assert.equal(day.details.length, 3, 'voice and confirmed identity are separate');
   assert.equal(day.details[0].watchedSeconds, 5);
-  assert.equal(day.details[0].position, 2, 'latest rewind, not greatest position');
+  assert.equal(day.details[0].position, 15, 'a seek without playback does not move the day observation');
   assert.equal(day.details[0].animeId, 100);
   assert.equal(day.details[2].animeId, 101);
   await send({ currentTime: 999, observedAt: midnight + 500, voice: 'A' });
   assert.equal(day.details[2].position, 50, 'older observations cannot replace the confirmed endpoint');
-  for (let n = 2; n <= 35; n++) await send({ episode: n, observedAt: midnight + 4000 + n });
+  for (let n = 2; n <= 35; n++) {
+    await send({ episode: n, currentTime: 20, observedAt: midnight + 10_000 + n },
+      { episode: n, currentTime: 15, observedAt: midnight + 5000 + n, playbackStarted: true });
+  }
   assert.equal(day.details.length, 32);
   assert.equal(day.detailsPartial, true);
   assert.equal(day.episodeKeys.length, 35, 'cap does not change existing totals');
@@ -3423,12 +3429,32 @@ test('existing day without details stays partial even with zero total', async ()
     days: { [key]: { watchedSeconds: 0, episodeKeys: [] } } } });
   const { context, storage } = loadServiceWorker({ localStorage, fetchImpl: async () => { throw Error('unexpected_network'); } });
   const state = { recognition: { title: 'Legacy' }, match: { status: 'ok', exact: true, animeId: 101 },
-    player: { episode: 1, currentTime: 0, duration: 1200, observedAt, reason: 'pause' } };
-  await context.queueHistoryUpdate(state, state.player, null);
+    player: { episode: 1, currentTime: 5, duration: 1200, observedAt, reason: 'pause' } };
+  await context.queueHistoryUpdate(state, state.player,
+    { episode: 1, currentTime: 0, observedAt: observedAt - 5000, playbackStarted: true });
   const day = (await storage.local.get('watch-history'))['watch-history'].days[key];
   assert.equal(day.detailsPartial, true);
-  assert.equal(day.details[0].watchedSeconds, 0);
+  assert.equal(day.details[0].watchedSeconds, 5);
   assert.equal(day.details[0].voice, null, 'old record voice is not an observation');
+});
+
+test('opening or seeking episodes keeps resume but adds no episode to the day', async () => {
+  const { context, storage } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_network'); } });
+  const observedAt = new Date(2026, 11, 6, 12).getTime();
+  const state = { recognition: { title: 'Browsed Anime' }, match: { status: 'ok', exact: true, animeId: 7 } };
+  for (let episode = 1; episode <= 5; episode++) {
+    state.player = { episode, currentTime: 0, duration: 1440, observedAt: observedAt + episode, reason: 'loadedmetadata' };
+    await context.queueHistoryUpdate(state, state.player, null);
+  }
+  state.player = { episode: 5, currentTime: 600, duration: 1440, observedAt: observedAt + 10, reason: 'seeked', playbackStarted: true };
+  await context.queueHistoryUpdate(state, state.player, { episode: 5, currentTime: 0, observedAt: observedAt + 5, playbackStarted: true });
+  const history = (await storage.local.get('watch-history'))['watch-history'];
+  assert.equal(history.records['browsed anime::5'].position, 600, 'resume still follows the player');
+  assert.equal(history.days[context.localDateKey(observedAt)], undefined);
+  state.player = { episode: 5, currentTime: 605, duration: 1440, observedAt: observedAt + 5010, reason: 'timeupdate', playbackStarted: true };
+  await context.queueHistoryUpdate(state, state.player, { ...history.records['browsed anime::5'], currentTime: 600, observedAt: observedAt + 10, playbackStarted: true, episode: 5 });
+  const day = (await storage.local.get('watch-history'))['watch-history'].days[context.localDateKey(observedAt)];
+  assert.deepEqual(Array.from(day?.episodeKeys || []), ['browsed anime::5'], 'only the episode actually played counts today');
 });
 
 test('local history queue rejects a replacement page or anime before writing', async () => {
@@ -3662,7 +3688,7 @@ test('guest session refresh keeps local clear available in the actual popup acco
     siteBase: 'https://anireko.com', siteLocale: 'ru', stored: {}, SYNC_ACCOUNT_KEY: 'sync-account',
     autoMarkToggle: {}, syncAccountActive: false, currentUserId: null, t: (key) => key,
     localWriteRevision: runtime.payload.localWriteRevision, accountActivityEpoch: 0,
-    PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1,
+    PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1, setSyncPrompt: () => {}, DEEP_LINK_SIGN_IN: '/extension#anireko-login',
     chrome: { storage: { local: { get: async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 } }) } } },
     requestBackground: (type) => context.handlePopupRequest({ type, expectedRevision: popup.localWriteRevision }),
   });
@@ -5496,7 +5522,8 @@ test('switching tabs persists accumulated local activity once without contacting
     await context.queueHistoryUpdate(state, state.player, previous);
   }
   assert.equal(snapshots.length, 1, 'ticks use the existing disk-write throttle');
-  assert.equal(Object.values(snapshots[0].days)[0].watchedSeconds, 0);
+  // The first tick saves the resume position only; the day starts once time accrues.
+  assert.equal(Object.values(snapshots[0].days)[0]?.watchedSeconds ?? 0, 0);
 
   chrome.tabs.onActivated.listener({ tabId: 99, windowId: 1 });
   await vm.runInContext('historyQueue', context);

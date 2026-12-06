@@ -222,7 +222,6 @@ function noteSessionIdentity(result) {
     invalidateWatchController();
     localWriteRevision = crypto.randomUUID();
     localWriteBarrier.invalidate();
-    resetAccountSyncGates();
     tasteCache.clear();
     tasteInFlight.clear();
     for (const state of Object.values(stateByTab)) {
@@ -230,9 +229,6 @@ function noteSessionIdentity(result) {
     }
   }
   return result;
-}
-
-function resetAccountSyncGates() {
 }
 
 async function currentSessionInfo(force = false, writeBinding = captureLocalWrite()) {
@@ -637,6 +633,55 @@ async function removeManualMatchBinding(wanted, writeBinding = captureLocalWrite
   return mutation;
 }
 
+// «Где остановился» right on the page: one small hint per page load, so the
+// user does not have to open the popup. Built only from local data (browser
+// history and the account's already cached bulk progress) — no extra request.
+const RESUME_HINT_PREF_KEY = 'resume-hint';
+async function maybeSendResumeHint(tabId, state, writeBinding) {
+  const token = state?.navigationToken;
+  if (!token || state.resumeHintToken === token || !confirmedAnimeMatch(state.match)) return;
+  state.resumeHintToken = token;
+  const animeId = Number(state.match.animeId);
+  const stored = await chrome.storage.local.get(['watch-history', RESUME_BULK_KEY, 'auto-mark',
+    SYNC_ACCOUNT_KEY, RESUME_HINT_PREF_KEY, PRIVACY_CONSENT_KEY]);
+  requireLocalWrite(writeBinding);
+  const consent = stored[PRIVACY_CONSENT_KEY];
+  if (consent?.version !== PRIVACY_CONSENT_VERSION || !Number.isFinite(consent.acceptedAt)) return;
+  const candidates = [];
+  for (const record of Object.values(stored['watch-history']?.records || {})) {
+    if (Number(record?.animeId) !== animeId || !(Number(record.position) > 0)) continue;
+    candidates.push({ episode: record.episode ?? null, position: Number(record.position),
+      duration: Number(record.duration) || null, voice: record.voice || null,
+      at: Number(record.lastWatchedAt) || 0, completed: record.completed === true });
+  }
+  const bulk = stored[RESUME_BULK_KEY];
+  const accountId = Number(stored[SYNC_ACCOUNT_KEY]?.id);
+  if (stored['auto-mark'] === true && bulk && Number(bulk.userId) === accountId) {
+    const row = AniRekoActivity.normalizeProgressMap(bulk.byAnime, Date.now())?.[animeId];
+    if (row && row.position_sec > 0) {
+      candidates.push({ episode: row.episode, position: row.position_sec, duration: row.duration_sec,
+        voice: row.voice, at: Date.parse(row.watched_at) || 0, completed: false });
+    }
+  }
+  const best = candidates.sort((a, b) => b.at - a.at)[0];
+  if (!best || stateByTab[String(tabId)] !== state || state.navigationToken !== token) return;
+  const watched = best.completed || (best.duration > 0 && best.position / best.duration >= 0.8);
+  // Where the user stopped before this page opened. The popup keeps showing it
+  // while the video plays; live progress would only repeat the player card.
+  state.resumeAtOpen = { navigationToken: token, animeId, episode: best.episode,
+    position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
+    at: best.at > 0 ? best.at : null, watched };
+  await setSession(writeBinding, { [`tab:${tabId}`]: state });
+  // Already watching, or turned off: no toast on the page.
+  if (stored[RESUME_HINT_PREF_KEY] === false || state.player?.playing) return;
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
+      title: String(state.match.title || '').slice(0, 180), episode: best.episode,
+      position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
+      watched, at: best.at > 0 ? best.at : null }, { frameId: 0 });
+  } catch { /* the page went away or has no detector */ }
+}
+
 function confirmedAnimeMatch(match) {
   return match?.status === 'ok' && Boolean(match.animeId) && (match.exact === true || match.manual === true);
 }
@@ -922,23 +967,36 @@ function matchBadgePresentation(state) {
   };
 }
 
+// Callback form with lastError read: closing a tab mid-call otherwise logs
+// "Unchecked runtime.lastError: No tab with id" even when the promise is awaited.
+function callAction(method, details) {
+  return new Promise((resolve, reject) => {
+    const result = chrome.action[method](details, () => {
+      const error = chrome.runtime?.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve();
+    });
+    if (typeof result?.then === 'function') result.then(resolve, reject);
+  });
+}
+
 async function updateMatchBadge(tabId, state) {
   const presentation = matchBadgePresentation(state);
   const cacheKey = String(tabId);
   if (actionBadgeRenderKeyByTab.get(cacheKey) === presentation.key) return false;
   try {
-    await chrome.action.setBadgeText({
+    await callAction('setBadgeText', {
       tabId,
       text: presentation.text,
     });
     if (presentation.color) {
-      await chrome.action.setBadgeBackgroundColor({ tabId, color: presentation.color });
+      await callAction('setBadgeBackgroundColor', { tabId, color: presentation.color });
       if (chrome.action.setBadgeTextColor) {
-        await chrome.action.setBadgeTextColor({ tabId, color: '#0a0a0f' });
+        await callAction('setBadgeTextColor', { tabId, color: '#0a0a0f' });
       }
     }
     if (chrome.action.setTitle) {
-      await chrome.action.setTitle({ tabId, title: presentation.title });
+      await callAction('setTitle', { tabId, title: presentation.title });
     }
     actionBadgeRenderKeyByTab.set(cacheKey, presentation.key);
     return true;
@@ -2637,15 +2695,14 @@ async function refreshCompletionMetadataForPlayback(state, writeBinding = captur
 // То же согласие, что и auto-mark (один sync-тогл). Наружу уходит только
 // anime_id + episode + position + voice — без URL/домена источника.
 // Кэш «где остановился» для попапа: карта anime_id → progress, заполняется
-// (а) bulk-GET `?all=1` из попапа (1 запрос / 30 мин на юзера, все аниме сразу)
-// и (б) нашими же POST-ами — после них серверный GET не нужен вовсе.
+// bulk-GET `?all=1` из попапа (1 запрос / 30 мин на юзера, все аниме сразу).
+// Собственные watch-команды этот кэш больше не обновляют.
 const RESUME_BULK_KEY = 'resume-bulk';
 const BULK_FLOOR_MS = 60_000;
 const BULK_FAILURE_BACKOFF_MS = 15 * 60_000;
 const BULK_MAX_RETRY_MS = 7 * 24 * 3600_000;
 let bulkFlight = null;
 let bulkCacheQueue = Promise.resolve();
-let bulkOwnWriteGeneration = 0;
 
 function withBulkCache(operation) {
   const pending = bulkCacheQueue.catch(() => {}).then(operation);
@@ -3184,7 +3241,7 @@ async function updateActionIcon(tabId, state) {
   const cacheKey = String(tabId);
   if (actionIconRenderKeyByTab.get(cacheKey) === renderKey) return false;
   try {
-    await chrome.action.setIcon({
+    await callAction('setIcon', {
       tabId,
       imageData: {
         16: statusIcon(16, displayState),
@@ -3194,7 +3251,7 @@ async function updateActionIcon(tabId, state) {
     actionIconRenderKeyByTab.set(cacheKey, renderKey);
     return true;
   } catch (error) {
-    console.warn('[AniReko] dynamic icon unavailable', error);
+    if (!/No tab with id/i.test(String(error?.message))) console.warn('[AniReko] dynamic icon unavailable', error);
     return false;
   }
 }
@@ -3363,6 +3420,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
       || (liveUsable && !progressEventCurrent(event, writeBinding))) return noWrite;
     const canComplete = player.watched && position / Math.round(player.duration) >= 0.8
       && event.match.releaseStatus === 'FINISHED'
+      && (event.match.type === 'MOVIE' || event.match.completionMetadataReady === true)
       && AniRekoAutoMark.desiredStatus(event.match, player.episode) === 'completed';
     const finish = canComplete && (!liveUsable || position === Math.round(player.duration));
     const result = await executeWatchCapability(start.capabilityId, writeBinding, undefined, liveEvent, {
@@ -3481,6 +3539,16 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
       lastWatchedAt: player.observedAt,
     };
     const dateKey = localDateKey(player.observedAt);
+    // The day counts what was actually watched: opening an episode page, a
+    // loaded player or a seek keeps the resume record above, but adds no
+    // episode to today's activity until playback time accrues (or it finishes).
+    // A report received before a tab switch can reach the history queue after it.
+    const checkpointedSinceReceipt = checkpointRevision !== historyCheckpointRevision;
+    if (watchedDelta <= 0 && !watchedTransition) {
+      historyNeedsCheckpoint = true;
+      await flushHistory(checkpointedSinceReceipt ? 'tab-checkpoint' : player.reason, watchedTransition, writeBinding);
+      return;
+    }
     const existingDay = history.days[dateKey];
     const day = existingDay || { watchedSeconds: 0, episodeKeys: [] };
     day.watchedSeconds = Math.round((day.watchedSeconds + watchedDelta) * 10) / 10;
@@ -3518,8 +3586,6 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
     history.days[dateKey] = day;
 
     historyNeedsCheckpoint = true;
-    // A report received before a tab switch can reach the history queue after it.
-    const checkpointedSinceReceipt = checkpointRevision !== historyCheckpointRevision;
     await flushHistory(checkpointedSinceReceipt ? 'tab-checkpoint' : player.reason, watchedTransition, writeBinding);
   });
   return historyQueue;
@@ -3844,6 +3910,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     await setSession(writeBinding, { [storageKey]: current });
   }
   maybeScheduleDiagnostic(tabId, writeBinding).catch(() => {});
+  maybeSendResumeHint(Number(tabId), current, writeBinding).catch(() => {});
   await Promise.all([
     updateActionIcon(sender.tab.id, current),
     updateMatchBadge(sender.tab.id, current),
@@ -4280,6 +4347,10 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           clearResume = true;
           break;
         }
+        case 'set-resume-hint':
+          if (typeof message.enabled !== 'boolean') return { ok: false, status: 400, payload: null };
+          await setLocal(writeBinding, { [RESUME_HINT_PREF_KEY]: message.enabled });
+          return { ok: true, status: 200, payload: { localWriteRevision } };
         case 'mark-resume-sync':
           if ((await activeSyncAccount(writeBinding))?.userId !== message.expectedUserId) {
             return { ok: false, status: 409, payload: { error: 'sync_account_mismatch' } };
@@ -4301,7 +4372,6 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         sessionInfoCache = null;
         sessionInfoExpiresAt = 0;
         sessionInfoInFlight = null;
-        resetAccountSyncGates();
       });
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
@@ -4405,7 +4475,11 @@ function queueSensorMessage(message, sender, messageContext, writeBinding = capt
   queue = previous
     .catch(() => {})
     .then(() => { requireLocalWrite(writeBinding); if (!dreamCastMessageReceiptCurrent(message, sender, messageContext)) return; return updateTabState(message, sender, messageContext, writeBinding); })
-    .catch((error) => console.error('[AniReko] state update failed', error))
+    .catch((error) => {
+      // A newer local write (sign-out, reset, account switch) cancels queued updates on purpose.
+      if (error?.message === 'write_binding_changed' || /No tab with id/i.test(String(error?.message))) return;
+      console.error('[AniReko] state update failed', error);
+    })
     .finally(() => {
       if (tabQueues[tabId] === queue) delete tabQueues[tabId];
     });
