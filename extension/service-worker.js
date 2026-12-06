@@ -2530,6 +2530,8 @@ function cycleProgressCapability(event, binding) {
 function captureCycleProgress(event, binding, previousTarget = null) {
   if (!event.playerIsLive || !event.player.playbackStarted || !Number.isFinite(event.player.currentTime)
     || !Number.isFinite(event.player.duration) || event.player.duration < 300) return null;
+  const position = Math.round(event.player.currentTime);
+  if (position <= 0 || position > Math.round(event.player.duration)) return null;
   const capability = cycleProgressCapability(event, binding);
   if (!capability || (previousTarget && ['expected_user_id', 'expected_effective_anime_id', 'anime_id',
     'history_id', 'cycle_id', 'expected_foreground_generation', 'expected_version'].some(key =>
@@ -2548,7 +2550,7 @@ function captureCycleProgress(event, binding, previousTarget = null) {
       && AniRekoAutoMark.desiredStatus(event.match, event.player.episode) === 'completed';
     const intent = journal.capture('history-command', { ...capability.request,
       command: complete ? 'complete' : 'progress', command_id: crypto.randomUUID(),
-      episode: event.player.episode ?? null, position_sec: Math.round(event.player.currentTime),
+      episode: event.player.episode ?? null, position_sec: position,
       duration_sec: Math.round(event.player.duration),
       voice: event.player.voice || event.topVoice || event.recognition.voice || null,
     }, { document_id: event.topDocumentId, navigation_token: event.navigationToken,
@@ -4577,6 +4579,7 @@ async function flushTabProgress(tabId, writeBinding, removed) {
     const event = live?.event || captureProgressEvent(state);
     const restoredIdentity = restored && closeProgressIdentity(event);
     const saved = restoredIdentity && restored.identity === restoredIdentity && restored.request?.command === 'progress'
+      && restored.request.position_sec > 0
       && restored.request.position_sec <= Math.round(event.player.duration)
       && restored.request.episode === (event.player.episode ?? null) ? restored.request : null;
     const request = live?.request || saved;
