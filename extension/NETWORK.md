@@ -5,8 +5,9 @@ All production requests are built by `lib/api-client.js` from the immutable `htt
 Popup renders the validated current document's local title/player/progress and
 browser activity before waiting for account/history reads. Account checks remain
 fresh; personalized taste requires the matching freshly checked user/anime tuple.
-Account/history/resume phases remain ordered, with no new request, POST or retry on
-popup open. Unknown/adopted history still suppresses legacy resume.
+Account, history and resume render in order. When a navigation interrupts the
+refresh after an acknowledged progress POST, the popup can finish the
+account-bound history GET described below. Unknown/adopted history still suppresses legacy resume.
 Adopted resume reads the existing account/anime-bound current-cycle projection:
 the exact active foreground, or one paused origin after a complete, count-consistent
 origin enumeration. Conflicts, pending commands and unknown history hide it.
@@ -55,7 +56,9 @@ the immutable local journal binding. The hash is not a wire field, request hash,
 credential, or playback sample. Original Retry may restore only that saved binding;
 missing legacy provenance is not backfilled from the current/replacement player.
 An acknowledged historical receipt does not release the slot until a fresh authorized
-history read succeeds. Explicit settlement sends the original immutable intent with
+history read succeeds. A popup for the same account and title can finish acknowledged
+playback progress after a reload via GET alone, using the command's persisted backoff
+and honoring Retry-After. Explicit settlement sends the original immutable intent with
 `operation=settle`; a separate `X-Anireko-Watch-Expected-User` header binds the current
 authenticated account, without rewriting the original owner expectation. Only an exact
 typed outcome/hash proof is persisted before the fresh original-root GET can release
@@ -81,8 +84,7 @@ Legacy context is unknown and is never backfilled from current media. Ambiguous 
 evidence fails closed. Neither local barrier data nor lineage hashes are uploaded.
 For multi-episode finished TV, the same final episode ending is not a whole-anime
 restart: a strictly earlier episode is required. Existing unique paused cycles
-resume without the new-Start opening gate. The five-minute progress-write throttle
-does not suppress lifecycle admission or terminal evidence. At full barrier capacity,
+resume without the new-Start opening gate. At full barrier capacity,
 an unrecorded title cannot automatically initialize/start, including after restart;
 no entry is evicted and existing cycle controls remain available.
 An explicit Cancel suppresses a new automatic cycle in the same live document
@@ -93,10 +95,18 @@ a tab removes only its own stops. A retry lacking the original live document con
 requires a new play for that account/title. This guard is local, never uploaded.
 Original retry/settlement revokes pre-command cycle capabilities; its receipt is
 not publication of current-document state, which requires an explicit fresh read.
+Ordinary playback checkpoints update local watch history without posting a playhead
+on a timer. Pause, native media end, page exit, player replacement and tab close can
+flush a verified position. Consecutive boundaries at the same saved position share
+one upload. Automatic start, resume and completion retain their own evidence checks.
 Pending commands retry their exact original UUID/body/CAS on eligible playback or popup
 events after a persisted delay, with exponential backoff from five minutes to six hours
 and the server's longer Retry-After. A fresh authorized matching account is required; unknown outcomes remain
-in the journal. Previously acknowledged results use a fresh read, not another command.
+in the journal. While a progress command is pending, the latest verified position in its
+document and cycle replaces the deferred position on disk. Recovery confirms the
+predecessor and checks the current cycle version before sending the deferred position.
+A completion waiting for recovery keeps priority. Previously acknowledged results
+use a fresh read, not another command.
 Day detail snapshots remain in local
 watch-history storage only: up to 32 observed identity/episode/voice tuples per day,
 with bounded title/voice, same accepted watched delta and latest observed endpoint.
@@ -143,3 +153,11 @@ loopback environment, not installed or real browser-to-backend acceptance.
 When automatic catalog matching is not unique, the selected catalog ID and metadata are stored locally against the normalized recognized title. The binding contains no source URL or hostname and is revalidated through catalog search before it can authorize sync.
 An explicit season with an empty initial result may use one base-title search, followed by one catalog-alias search. Automatic selection requires a unique exact alias for the requested season that is also present among the base-title candidates; the first season is never selected merely because its base title matches.
 Recognition arrivals are fenced before asynchronous consent reads by the native top-document ID, detector token and exact page URL. A fresh page-observed receipt permits navigation even when its consent read finishes later; an old native document cannot revoke the new mapping. Popup/session recovery and publication cannot admit a tuple already superseded by a live recognition receipt. Same-native-document SPA changes remain supported. These receipts are volatile/local and are cleared with their tab; no new endpoint, timer or upload is introduced.
+
+### Older local progress
+
+The existing Sync button also backfills eligible local resume positions for the
+bound account. The extension checks freshness with the API and applies eligible
+rows in the same action. After a completed pass, it records which titles were
+checked locally so subsequent clicks do not repeat the backfill. Server-side
+freshness and status protections still apply. This path requires migration 163.

@@ -4,7 +4,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 
-async function render({ match, records, playing = false, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
+async function render({ match, records, playing = false, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function renderResume(force) {');
   const end = source.indexOf('  renderResume(false);', start);
@@ -16,6 +16,7 @@ async function render({ match, records, playing = false, bulk = {}, syncAccountA
   const context = vm.createContext({
     animeFound: true,
     player: { playing },
+    state: tabState,
     match,
     syncAccountActive,
     currentUserId,
@@ -379,9 +380,13 @@ test('actual cycle renderer retains completion and shows only component tracked 
   snapshot.start_state.lifetime_completed_count = 5;
   await context.run();
   assert.equal(elements.get('watch-completion').textContent, 'watchPreviouslyCompleted', 'unknown tracking totals are not lifetime estimates');
+  snapshot.watchlist_completed = false;
+  await context.run();
+  assert.equal(elements.get('watch-completion').textContent, '', 'cleared manual status does not render historical evidence as completion');
   snapshot.totals = { completed: 1 };
   await context.run();
   assert.equal(elements.get('watch-completion').textContent, 'watchPreviouslyCompleted');
+  delete snapshot.watchlist_completed;
   const retainedCurrent = { ...current, status: 'active', tracked_start_ordinal: 6 };
   snapshot.start_state.lifetime_completed_count = 1;
   snapshot.foreground.cycle_id = 'retained';
@@ -518,5 +523,17 @@ test('server same-ID progress keeps priority over local and active playback hide
   const records = { 'naruto::3': history(1) };
   const result = await render({ match, records, bulk: { 1: { episode: 4, position_sec: 120, watched_at: '2026-01-01T00:00:00Z' } } });
   assert.ok(result.textContent.includes('2:00'));
+  // Playing without a snapshot from page open: nothing to show, live progress is in the player card.
   assert.equal((await render({ match, records, playing: true })).hidden, true);
+  // Playing with the snapshot taken when this page opened: show it, not the live history.
+  const atOpen = { navigationToken: 'nav-1', animeId: 1, episode: 2, position: 1386, voice: 'AniLibria', at: null };
+  const kept = await render({ match, records, playing: true, tabState: { navigationToken: 'nav-1', resumeAtOpen: atOpen } });
+  assert.equal(kept.hidden, false);
+  assert.ok(kept.textContent.includes('episodeLabel:2') && kept.textContent.includes('23:06'));
+  assert.ok(kept.textContent.includes('AniLibria'));
+  // A snapshot from another navigation or another anime is ignored.
+  for (const stale of [{ ...atOpen, navigationToken: 'nav-0' }, { ...atOpen, animeId: 2 }]) {
+    const hidden = await render({ match, records, playing: true, tabState: { navigationToken: 'nav-1', resumeAtOpen: stale } });
+    assert.equal(hidden.hidden, true);
+  }
 });

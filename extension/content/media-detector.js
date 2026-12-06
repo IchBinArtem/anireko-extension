@@ -4,6 +4,7 @@
   const progressApi = globalThis.AniRekoProgress;
   const recognitionApi = globalThis.AniRekoRecognition;
   const boundVideos = new WeakSet();
+  const connectedVideos = new Set();
   const videoIds = new WeakMap();
   const videoRuntime = new WeakMap();
   const observedShadowRoots = new WeakSet();
@@ -24,7 +25,7 @@
     && recognitionApi.dreamCastRelease(location.hostname, location.pathname);
   let dreamCastNavigatedAway = false;
   let dreamCastSequence = 0;
-  let dreamCastMediaGeneration = 0;
+  let mediaGeneration = 0;
   let dreamCastLastValidVideo = null;
   let extensionContextAlive = true;
   const documentToken = globalThis.__anirekoDocumentToken ||= globalThis.crypto?.randomUUID?.()
@@ -35,11 +36,112 @@
       if (extensionContextAlive) sendResponse({ ok: true, documentUrl: location.href, documentToken });
       return;
     }
+    if (message?.type === 'anireko-resume-hint') {
+      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) showResumeHint(message);
+      return;
+    }
     if (message?.type !== 'anireko-disable-detector') return;
     extensionContextAlive = false;
     mediaObserver?.disconnect();
     if (frameVisibilityTimer) clearInterval(frameVisibilityTimer);
   });
+
+  // «Где остановился» hint: small, once per page load, gone on its own, on
+  // the close button or as soon as a video starts. Closed shadow DOM keeps the
+  // site's styles out; every value is set as text, never as HTML.
+  let resumeHintShown = false;
+  function showResumeHint(hint) {
+    if (resumeHintShown || !document.documentElement) return;
+    resumeHintShown = true;
+    const t = (key, substitutions) => chrome.i18n.getMessage(key, substitutions) || '';
+    const clock = (seconds) => {
+      const value = Math.max(0, Math.round(Number(seconds) || 0));
+      const minutes = String(Math.floor((value % 3600) / 60)).padStart(value >= 3600 ? 2 : 1, '0');
+      const tail = `${minutes}:${String(value % 60).padStart(2, '0')}`;
+      return value >= 3600 ? `${Math.floor(value / 3600)}:${tail}` : tail;
+    };
+    const host = document.createElement('div');
+    host.setAttribute('data-anireko-resume-hint', '');
+    const root = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = `
+      :host { all: initial; position: fixed; right: 20px; bottom: 20px; z-index: 2147483647; }
+      .card { box-sizing: border-box; display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 2px 10px;
+        align-items: center; width: min(300px, calc(100vw - 40px)); padding: 10px 10px 11px 12px; border-radius: 14px;
+        border: 1px solid rgba(148, 163, 184, .18); background: rgba(17, 24, 39, .96); color: #e8edf5;
+        font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; box-shadow: 0 12px 32px rgba(0, 0, 0, .35);
+        opacity: 0; transform: translateY(8px); transition: opacity .2s ease, transform .2s ease; cursor: pointer; }
+      .card.shown { opacity: 1; transform: none; }
+      .icon { grid-row: 1 / span 3; width: 30px; height: 30px; border-radius: 9px; background: rgba(124, 196, 255, .14);
+        display: grid; place-items: center; color: #7cc4ff; font-size: 12px; }
+      .card.watched .icon { background: rgba(78, 205, 196, .14); color: #4ecdc4; }
+      .label { color: #8b95a7; font-size: 11px; }
+      .main { grid-column: 2; font-weight: 700; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+      .badge { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: rgba(78, 205, 196, .14); color: #4ecdc4;
+        font-size: 11px; font-weight: 600; vertical-align: 1px; }
+      .meta { grid-column: 2; color: #aab3c2; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      button { grid-column: 3; grid-row: 1; align-self: start; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px;
+        background: transparent; color: #8b95a7; font: 16px/1 system-ui, sans-serif; cursor: pointer; }
+      button:hover { background: rgba(148, 163, 184, .16); color: #e8edf5; }
+      @media (prefers-reduced-motion: reduce) { .card { transition: none; } }`;
+    const card = document.createElement('div');
+    card.className = `card${hint.watched ? ' watched' : ''}`;
+    card.setAttribute('role', 'status');
+    const icon = document.createElement('span');
+    icon.className = 'icon';
+    icon.textContent = hint.watched ? '✓' : '▶';
+    const label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = `${t('resumeLabel')} · AniReko`;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '×';
+    close.title = t('resumeHintClose');
+    close.setAttribute('aria-label', t('resumeHintClose'));
+    const main = document.createElement('span');
+    main.className = 'main';
+    const episode = Number.isInteger(hint.episode) ? t('episodeLabel', String(hint.episode)) : '';
+    main.textContent = [episode, clock(hint.position)].filter(Boolean).join(' · ');
+    if (hint.watched) {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = t('resumeHintWatched');
+      main.append(badge);
+    }
+    // Same wording as the popup's resume line: voice, then when it was watched.
+    const when = (() => {
+      if (!Number.isFinite(hint.at)) return '';
+      const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const days = Math.round((startOfDay(new Date()) - startOfDay(new Date(hint.at))) / 86400000);
+      if (days <= 0) return t('todayLower');
+      if (days === 1) return t('yesterday');
+      if (days < 7) return t('daysAgo', String(days));
+      return new Date(hint.at).toLocaleDateString(chrome.i18n.getUILanguage?.() || undefined);
+    })();
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = [hint.voice, when].filter(value => typeof value === 'string' && value).join(' · ');
+    card.append(icon, label, close, main);
+    if (meta.textContent) card.append(meta);
+    root.append(style, card);
+    let timer = null;
+    const remove = () => {
+      clearTimeout(timer);
+      document.removeEventListener('play', onPlay, true);
+      card.classList.remove('shown');
+      setTimeout(() => host.remove(), 220);
+    };
+    const onPlay = () => remove();
+    const schedule = () => { clearTimeout(timer); timer = setTimeout(remove, 8000); };
+    // Clicking anywhere on the card dismisses it; the × stays as the visible hint.
+    card.addEventListener('click', remove);
+    card.addEventListener('mouseenter', () => clearTimeout(timer));
+    card.addEventListener('mouseleave', schedule);
+    document.addEventListener('play', onPlay, true);
+    document.documentElement.append(host);
+    requestAnimationFrame(() => card.classList.add('shown'));
+    schedule();
+  }
 
   // Reloading an unpacked extension invalidates the content-script context in
   // every already-open tab. Page observers and timers survive there until the
@@ -362,7 +464,7 @@
       runtime.pendingEpisodePlayback.position = video.currentTime;
     }
     if (runtime.pendingEpisodePlayback && reason === 'timeupdate' && !video.paused && !video.seeking
-      && video.currentTime > runtime.pendingEpisodePlayback.position + 0.05) {
+      && runtime.seekFrom == null && video.currentTime > runtime.pendingEpisodePlayback.position + 0.05) {
       runtime.pendingEpisodePlayback = null;
     }
     if (dreamCast) {
@@ -372,10 +474,12 @@
       // lost, but must not supersede an already valid replacement.
       if (video !== current && (video !== dreamCastLastValidVideo || episode !== null)) return;
     }
-    if (dreamCast && (runtime.dreamCastSrc !== video.src || runtime.dreamCastCurrentSrc !== video.currentSrc)) {
-      runtime.dreamCastSrc = video.src;
-      runtime.dreamCastCurrentSrc = video.currentSrc;
-      runtime.dreamCastMediaGeneration = ++dreamCastMediaGeneration;
+    if (runtime.src !== video.src || runtime.currentSrc !== video.currentSrc || runtime.srcObject !== video.srcObject || !runtime.mediaGeneration) {
+      runtime.src = video.src;
+      runtime.currentSrc = video.currentSrc;
+      runtime.srcObject = video.srcObject;
+      runtime.mediaGeneration = ++mediaGeneration;
+      runtime.watchedEpisode = null;
     }
     const unavailable = dreamCast && (episode === null || video !== dreamCastProof?.video);
     const reportedEpisode = unavailable ? null : episode;
@@ -405,7 +509,7 @@
       frameUrl: location.href,
       episode: reportedEpisode,
       playerSequence: dreamCast ? ++dreamCastSequence : undefined,
-      mediaGeneration: dreamCast ? runtime.dreamCastMediaGeneration : undefined,
+      mediaGeneration: runtime.mediaGeneration,
       episodeAuthoritative: dreamCast ? true : undefined,
       currentTime: !unavailable && Number.isFinite(video.currentTime) ? video.currentTime : null,
       duration: !unavailable && Number.isFinite(video.duration) ? video.duration : null,
@@ -436,12 +540,23 @@
     return runtime;
   }
 
+  window.addEventListener('pagehide', () => {
+    for (const video of connectedVideos) reportPlayerState(video, 'pagehide');
+  }, { passive: true });
+
   function bindVideo(video) {
+    connectedVideos.add(video);
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
     ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange'].forEach((eventName) => {
       video.addEventListener(eventName, () => reportPlayerState(video, eventName), { passive: true });
     });
+    video.addEventListener('emptied', () => {
+      const runtime = videoRuntimeOf(video);
+      runtime.seekFrom = null;
+      runtime.seekEpisode = null;
+      runtime.lastMediaTime = null;
+    }, { passive: true });
     // Seek tracking: remember where playback was BEFORE the jump so the
     // background can log the skipped segment (from → to).
     video.addEventListener('seeking', () => {
@@ -762,6 +877,11 @@
     if (mediaObserver) return;
     mediaObserver = new MutationObserver((records) => {
       handleUrlChangeIfAny();
+      for (const video of connectedVideos) {
+        if (video.isConnected) continue;
+        reportPlayerState(video, 'player-close');
+        connectedVideos.delete(video);
+      }
       let mediaAdded = false;
       let episodeUiAdded = false;
       let visibilityChanged = false;
@@ -897,6 +1017,9 @@
         capture: true,
         passive: true
       });
+    }
+    if (isTop || looksLikePlayerDocument) {
+      document.addEventListener('change', reportVoiceIfChanged, { capture: true, passive: true });
       document.addEventListener('click', () => queueMicrotask(reportVoiceIfChanged), {
         capture: true,
         passive: true
@@ -914,6 +1037,25 @@
     }
   }
 
-  if (document.documentElement) start();
-  else document.addEventListener('DOMContentLoaded', start, { once: true });
+  // The script runs at document_start, but its visibility checks force style and
+  // layout. Doing that while the page is still parsing makes Chrome fetch the
+  // page's preloaded images from the extension world and log "A preload ... is
+  // not used because it is a cross-world-for-csp resource mismatch". Start once
+  // the page has parsed and rendered on its own; the timeout covers background
+  // tabs, where animation frames do not run.
+  let started = false;
+  const startOnce = () => {
+    if (started) return;
+    started = true;
+    start();
+  };
+  const startAfterFirstRender = () => {
+    requestAnimationFrame(() => setTimeout(startOnce, 0));
+    setTimeout(startOnce, 500);
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startAfterFirstRender, { once: true });
+  } else {
+    startOnce();
+  }
 })();

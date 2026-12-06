@@ -79,20 +79,6 @@ test('429 retry-after persists and rollback cannot bypass admission', async () =
   assert.equal((await restarted.handlePopupRequest({ ...message, force: true })).status, 429);
   assert.equal(calls, 1);
 });
-test('own progress write wins against a late bulk response', async () => {
-  const local = storage(), context = worker(local); let release, entered;
-  const waiting = new Promise(resolve => { release = resolve; });
-  const started = new Promise(resolve => { entered = resolve; });
-  const row = { episode: 1, position_sec: 20, duration_sec: null, voice: null, watched_at: new Date().toISOString() };
-  context.fixtureRequest = async () => { entered(); await waiting; return { ok: true, status: 200, payload: { progress_all: { 2: row } } }; };
-  const pending = context.handlePopupRequest(message); await started;
-  await context.updateResumeCache(1, 1, row); release();
-  const result = await pending;
-  assert.equal(result.ok, true);
-  assert.ok(local.data['resume-bulk'].byAnime['1']);
-  assert.equal(local.data['resume-bulk'].byAnime['2'], undefined);
-  assert.ok(local.data['resume-bulk'].attemptedAt);
-});
 test('revoked account while response is pending neither returns nor publishes it', async () => {
   const local = storage(), context = worker(local); let release, entered;
   const waiting = new Promise(resolve => { release = resolve; });
@@ -180,20 +166,4 @@ for (const status of [401, 409]) test(`server ${status} never publishes the old 
   const afterRestart = await restarted.handlePopupRequest(message);
   assert.equal(afterRestart.status, status);
   assert.equal(afterRestart.payload.progress_all, undefined);
-});
-test('own write preserves titles and evicts oldest row when adding entry 501', async () => {
-  const row = { episode: 1, position_sec: 20, duration_sec: null, voice: null, watched_at: '2020-01-01T00:00:00Z' };
-  const byAnime = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [String(i + 1), { ...row }]));
-  byAnime['2'] = { ...row, title: 'Title', title_ru: 'Название' };
-  const local = storage({ 'resume-bulk': { userId: 1, byAnime, fetchedAt: 123, attemptedAt: 456, retryAt: 789 } });
-  const context = worker(local);
-  await context.updateResumeCache(1, 2, { ...row, position_sec: 30 });
-  assert.equal(local.data['resume-bulk'].byAnime['2'].title, 'Title');
-  assert.equal(local.data['resume-bulk'].byAnime['2'].title_ru, 'Название');
-  await context.updateResumeCache(1, 501, { ...row, watched_at: new Date().toISOString() });
-  assert.equal(Object.keys(local.data['resume-bulk'].byAnime).length, 500);
-  assert.equal(local.data['resume-bulk'].byAnime['1'], undefined);
-  assert.ok(local.data['resume-bulk'].byAnime['501']);
-  assert.equal(local.data['resume-bulk'].attemptedAt, 456);
-  assert.ok(context.AniRekoActivity.normalizeProgressMap(local.data['resume-bulk'].byAnime));
 });

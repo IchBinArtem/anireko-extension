@@ -12,14 +12,14 @@ function deferred() {
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
 }
-function popup({ account, projection, syncReply, staleDocument = false, tasteUser = 18, tasteAnime = 1, cooldownAt = 0,
+function popup({ account, projection, syncReply, staleDocument = false, tasteUser = 18, tasteAnime = 1, tasteStatus = 'ok', tastePercent = 87, cooldownAt = 0,
   recognitionTitle = 'Current anime', catalogTitle = 'Current anime', year = null, manual = false,
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null } = {}) {
   const elements = new Map();
   function element(id) {
-    const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card'].includes(id),
+    const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
       disabled: id === 'auto-mark', checked: false, dataset: {}, style: {}, children: [], events: {},
       classList: { add() {}, remove() {} }, setAttribute() {},
       append(...children) { this.children.push(...children); },
@@ -35,7 +35,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   const state = { navigationToken: staleDocument ? 'old' : 'current', pageUrl: 'https://example.test/anime',
     recognition: { title: recognitionTitle, episode: 3 },
     match: { status: 'ok', exact: true, manual, animeId: 1, title: catalogTitle, year, slug: 'current-anime' },
-    taste: { status: 'ok', userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: 87, labelKey: 'likely' },
+    taste: { status: tasteStatus, userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: tastePercent, labelKey: 'likely' },
     player: { player: 'html5', playbackStarted: true, playing: false, currentTime: 100,
       duration: 1000, episode: 3, progress: .1 } };
   const calls = [];
@@ -261,7 +261,6 @@ test('actual popup renders local details before pending fresh account and keeps 
     assert.equal(ui.get('auto-mark').disabled, true);
     assert.equal(ui.get('resume-sync').disabled, true);
     assert.equal(ui.get('resume').hidden, true);
-    assert.equal(ui.get('taste-match').children.length, 0);
     assert.ok(ui.calls.every(call => !/command|retry|sync-current|update-preferences/.test(call.type)));
   } finally { gate.resolve(authorized(18)); await ui.done; await tick(); }
 });
@@ -281,13 +280,12 @@ test('actual popup renders progress before pending adopted-history response and 
   assert.equal(ui.get('resume').textContent, '');
 });
 
-test('fresh changed account, guest and offline keep local details and reject old personalized taste', async () => {
+test('fresh changed account, guest and offline keep local details', async () => {
   for (const account of [authorized(953), { ok: false, status: 401, payload: { localWriteRevision: 'guest' } },
     () => Promise.reject(new Error('offline'))]) {
     const ui = popup({ account, projection: history(true) });
     await ui.done; await tick();
     localVisible(ui);
-    assert.equal(ui.get('taste-match').children.length, 0);
     assert.ok(!ui.calls.some(call => call.type === 'popup-watch-history'));
     assert.equal(ui.get('resume-sync').disabled, true);
   }
@@ -301,16 +299,29 @@ test('local-first rendering still rejects the stale native detector document bef
   assert.ok(!ui.calls.some(call => call.type === 'popup-session-info'));
 });
 
-test('fresh matching account enables sync without cooldown and publishes only its matching taste tuple', async () => {
+test('shows a recommendation only with a valid percentage for the current account and anime', async () => {
+  const ui = popup({ account: authorized(18), projection: history(true), tastePercent: 0 });
+  await ui.done;
+  assert.equal(ui.get('taste-match').hidden, false);
+  assert.equal(ui.get('taste-match').children[0].textContent, '0%');
+
+  for (const taste of [
+    { tasteStatus: 'no-data' }, { tasteStatus: 'guest' }, { tastePercent: null },
+    { tasteUser: 953 }, { tasteAnime: 2 },
+  ]) {
+    const hidden = popup({ account: authorized(18), projection: history(true), ...taste });
+    await hidden.done;
+    assert.equal(hidden.get('taste-match').hidden, true);
+    assert.deepEqual(hidden.get('taste-match').children, []);
+  }
+});
+
+test('fresh matching account enables sync without cooldown', async () => {
   const ui = popup({ account: authorized(18), projection: history(true) });
   await ui.done; await tick();
   assert.equal(ui.get('resume-sync').disabled, false);
   assert.equal(ui.get('auto-mark').checked, true);
-  assert.equal(ui.get('taste-match').children[0].textContent, '87%');
   assert.equal(ui.calls.find(call => call.type === 'popup-watch-history').expectedRevision, 'fresh');
-  const differentAnime = popup({ account: authorized(18), projection: history(true), tasteAnime: 2 });
-  await differentAnime.done; await tick();
-  assert.equal(differentAnime.get('taste-match').children.length, 0);
   const cooldown = popup({ account: authorized(18), projection: history(true), cooldownAt: Date.now() });
   await cooldown.done; await tick();
   assert.equal(cooldown.get('resume-sync').disabled, true);

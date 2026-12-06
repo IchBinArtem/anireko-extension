@@ -347,9 +347,17 @@ test('public API contract and client action allowlist stay aligned', () => {
   }
   const clientActions = [...client.matchAll(/case '([^']+)'/g)].map((match) => match[1]);
   assert.deepEqual([...new Set(clientActions)].sort(), Object.keys(contract.actions).sort());
+  // Site pages the popup links to; the site's own tests pin the same list.
+  const popup = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
+  assert.deepEqual(contract.deep_links, {
+    'sign-in': '/{lang}/extension#anireko-login',
+    'taste-details': '/{lang}/anime/{slug}-{id}#match-why',
+  });
+  assert.ok(popup.includes("DEEP_LINK_SIGN_IN = '/extension#anireko-login'"));
+  assert.ok(popup.includes("DEEP_LINK_TASTE_DETAILS = '#match-why'"));
   assert.deepEqual(Object.keys(contract.actions).sort(), [
     'diagnostic', 'history-command', 'history-initialize', 'history-read', 'history-select', 'history-settle',
-    'progress-all', 'progress-write', 'search', 'session-info',
+    'progress-all', 'progress-import', 'progress-write', 'search', 'session-info',
     'status-get', 'status-write', 'taste-match',
   ]);
 });
@@ -403,9 +411,7 @@ test('public export contains every source and fixture used by release verificati
     'extension/tests/test_cws_publish.py',
     'extension/tests/test_release_workflow.py',
     'tests/e2e/extension-specs/global-setup.cjs',
-    'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-resume-360-win32.png',
     'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-resume-390-win32.png',
-    'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-second-watch-360-win32.png',
     'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-second-watch-390-win32.png',
     'tests/e2e/extension-specs/ad.mp4',
     'tests/e2e/extension-specs/episode.mp4',
@@ -415,7 +421,7 @@ test('public export contains every source and fixture used by release verificati
     assert.equal(fs.existsSync(path.join(repo, relative)), true, `public source misses ${relative}`);
   }
 
-  assert.equal(listed.size, 69, 'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 67, 'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',

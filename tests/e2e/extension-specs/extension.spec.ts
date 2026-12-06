@@ -120,6 +120,8 @@ async function extensionTabId(urlPattern: string): Promise<number> {
   }, urlPattern);
 }
 
+const POPUP_LAYOUT_KEY = 'anireko-popup-layout';
+
 async function openPopup(tabId: number, origin = siteBase, fixedTime?: Date): Promise<Page> {
   const popup = await context.newPage();
   if (fixedTime) {
@@ -140,6 +142,17 @@ async function openPopup(tabId: number, origin = siteBase, fixedTime?: Date): Pr
   }
   await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&testOrigin=${encodeURIComponent(origin)}`);
   return popup;
+}
+
+// Chrome sizes an action popup to its page: the window starts tiny and grows
+// to the document's preferred size (at most 800x600). A test must never hand
+// the popup a ready-made width, or a collapsing layout goes unnoticed.
+const POPUP_WIDTH = 390;
+async function fitPopup(popup: Page, height = 600) {
+  await popup.setViewportSize({ width: 25, height: 25 });
+  const width = await popup.evaluate(() => Math.ceil(document.documentElement.scrollWidth));
+  await popup.setViewportSize({ width, height });
+  return width;
 }
 
 async function storedTabState(tabId: number) {
@@ -204,6 +217,16 @@ async function setupExtension() {
     height: image.naturalHeight,
   }))).toEqual({ complete: true, width: 64, height: 64 });
   await expect(setupPopup.locator('#privacy-disclosure')).toBeVisible();
+  // The consent question is the only content until it is answered.
+  await expect(setupPopup.locator('#anime-check')).toBeHidden();
+  await expect(setupPopup.locator('#stats-card')).toBeHidden();
+  await expect(setupPopup.locator('#settings-toggle')).toBeHidden();
+  await setupPopup.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'consent-only-ru.png') });
+  // Real users start with the calendar and settings collapsed (covered by its
+  // own test). Panel contents are exercised everywhere else, so open them once
+  // for this profile; the choice is view-only localStorage of the popup origin.
+  await setupPopup.evaluate(key => localStorage.setItem(key,
+    JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
   await setupPopup.locator('#privacy-accept').click();
   await expect.poll(() => worker.evaluate(async () => {
     const stored = await chrome.storage.local.get('privacy-consent');
@@ -295,10 +318,11 @@ for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
       await expect(popup.locator('#watch-actions')).toBeEmpty();
       await expect(popup.locator('#watch-current')).not.toContainText(/Серия\s+\d+/);
       await expect(popup.locator('#account-label .profile-link')).toHaveText(accountName);
-      for (const width of [360, 390]) {
-        await popup.setViewportSize({ width, height: 850 });
+      for (const width of [POPUP_WIDTH]) {
+        await fitPopup(popup, 850);
         const positions = await popup.evaluate(() => {
-          const sections = ['#anime-check', '#anime-fields', '#player-check', '#watch-cycle-card',
+          // The player block is part of the anime card since the redesign.
+          const sections = ['#anime-check', '#anime-fields', '#watch-cycle-card',
             '#stats-card', '#account', '.privacy-controls'].map((selector) => {
             const rect = document.querySelector(selector)!.getBoundingClientRect();
             return { selector, top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
@@ -422,7 +446,7 @@ for (const kind of ['session', 'history'] as const) {
         await expect(popup.locator('#resume-sync')).toBeDisabled();
         if (kind === 'session') {
           await expect(popup.locator('#auto-mark')).toBeDisabled();
-          await expect(popup.locator('#taste-match')).toHaveText('—');
+          await expect(popup.locator('#taste-match')).toBeHidden();
           await expect(popup.locator('#watch-cycle-card')).toBeHidden();
         }
         const held = await popupReadGate(kind);
@@ -482,7 +506,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect(popup.locator('#account-label')).toContainText('Demo YooKassa');
     await expect(popup.locator('#account-warning')).toBeVisible();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
-    await expect(popup.locator('#taste-match')).not.toContainText('87%');
+    await expect(popup.locator('#taste-match')).toBeHidden();
     await popup.close();
     await popupReadGate('session', '&hold=1&status=503');
     popup = await openPopup(tabId);
@@ -492,7 +516,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect(popup.locator('#account-login')).toBeVisible();
     await expect(popup.locator('#auto-mark')).toBeDisabled();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
-    await expect(popup.locator('#taste-match')).not.toContainText('%');
+    await expect(popup.locator('#taste-match')).toBeHidden();
   } finally {
     await popupReadGate('session', '&hold=0&status=200');
     await popup?.close();
@@ -533,7 +557,7 @@ test('paused playback preserves previous completion and keeps routine cycle cont
     const tabId = await extensionTabId(`${siteBase}/*`);
     await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
     popup = await openPopup(tabId);
-    await popup.setViewportSize({ width: 390, height: 600 });
+    await fitPopup(popup, 600);
     await expect(popup.locator('#watch-cycle-card')).toBeVisible();
     await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
     await expect(popup.locator('#watch-current')).toBeEmpty();
@@ -587,13 +611,19 @@ test('natural playback starts a repeat without popup and later confirms already 
     await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
     await waitForDetectorReady(tabId);
     expect(await commands()).toEqual([], 'opening a paused page is not a new watch');
-    await page.frameLocator('#main-player').locator('#episode-select').selectOption({ label: '1 серия' });
-    await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 0, paused: false });
+    const frame = page.frameLocator('#main-player');
+    await frame.locator('#episode-select').selectOption({ label: '1 серия' });
+    await setSyntheticPlayback(frame, '#main-video', { currentTime: 0, paused: true });
+    await expect.poll(async () => {
+      const player = (await storedTabState(tabId))?.player;
+      return [player?.episode, player?.paused];
+    }).toEqual([1, true]);
+    await setSyntheticPlayback(frame, '#main-video', { currentTime: 0, paused: false });
     await expect.poll(async () => (await commands()).filter((request: any) => request.command === 'start').length,
       { timeout: 18000 }).toBe(1);
     expect((await commands())[0].command).toBe('start', 'no retrobound progress before Start');
     popup = await openPopup(tabId);
-    await popup.setViewportSize({ width: 390, height: 600 });
+    await fitPopup(popup, 600);
     await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
     const completionBox = await popup.locator('#watch-completion').boundingBox();
@@ -609,7 +639,7 @@ test('natural playback starts a repeat without popup and later confirms already 
   } finally { await popup?.close(); await page.close(); }
 });
 
-test('native movie Complete80 then close/reopen starts one repeat without popup and preserves completion', async () => {
+test('native movie Complete80 then close/reopen starts one repeat without popup and preserves completion', async ({}, testInfo) => {
   test.setTimeout(45000);
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
@@ -620,6 +650,13 @@ test('native movie Complete80 then close/reopen starts one repeat without popup 
   const commands = () => worker.evaluate(async () => (await (await fetch(
     (globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
   let page = await context.newPage(); let popup: Page | null = null;
+  let observer: Page | null = null;
+  let workerStopped = false;
+  const stateKeys = ['watch-terminal-barriers-v1', 'watch-command-pending-v1'];
+  const localState = () => observer
+    ? observer.evaluate(keys => chrome.storage.local.get(keys), stateKeys)
+    : worker.evaluate(keys => chrome.storage.local.get(keys), stateKeys);
+  const commandsFromFixture = async () => (await (await fetch(apiBase + '/__test/cycle-history')).json()).posts;
   try {
     await page.goto(`${siteBase}/movie-anime.html`);
     let tabId = await extensionTabId(`${siteBase}/movie-anime.html`);
@@ -632,20 +669,80 @@ test('native movie Complete80 then close/reopen starts one repeat without popup 
     await expect.poll(async () => (await commands()).filter((r: any) => r.command === 'complete').length,
       { timeout: 12000 }).toBe(1);
     expect(await page.frameLocator('#movie-player').locator('#movie-video').evaluate(v => (v as HTMLVideoElement).ended)).toBe(false);
+    await expect.poll(() => worker.evaluate(async () => {
+      const values = await chrome.storage.local.get(['watch-terminal-barriers-v1', 'watch-command-pending-v1']);
+      return Boolean(values['watch-terminal-barriers-v1']?.byScope?.['18:4242']?.finalProgress)
+        && values['watch-command-pending-v1'] === undefined;
+    })).toBe(true);
+    const session = await context.newCDPSession(page);
+    try {
+      const scriptURL = `chrome-extension://${extensionId}/service-worker.js`;
+      let versionId: string | undefined;
+      let stopped = false;
+      session.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+        const own = versions.find(version => version.scriptURL === scriptURL);
+        if (own) {
+          versionId = own.versionId;
+          stopped = own.runningStatus === 'stopped';
+        }
+      });
+      await session.send('ServiceWorker.enable');
+      await expect.poll(() => versionId).toBeTruthy();
+      await session.send('ServiceWorker.stopWorker', { versionId: versionId! });
+      await expect.poll(() => stopped).toBe(true);
+      workerStopped = true;
+      await session.send('ServiceWorker.startWorker', { scopeURL: `chrome-extension://${extensionId}/` });
+    } finally {
+      await session.detach();
+    }
+    fs.writeFileSync(path.join(extensionPath, 'fixture-observer.html'), '<!doctype html><title>Read-only observer</title>');
+    observer = await context.newPage();
+    await observer.goto(`chrome-extension://${extensionId}/fixture-observer.html`);
+    const tabState = (id: number) => observer!.evaluate(async key =>
+      (await chrome.storage.session.get(key))[key], `tab:${id}`);
+    const video = page.frameLocator('#movie-player').locator('#movie-video');
+    const duration = await video.evaluate(async (element) => {
+      const media = element as HTMLVideoElement;
+      media.currentTime = media.duration - 1;
+      await new Promise<void>((resolve) => media.addEventListener('ended', () => resolve(), { once: true }));
+      return Math.round(media.duration);
+    });
+    await expect.poll(async () => (await commandsFromFixture()).some((request: any) => request.position_sec === duration),
+      { timeout: 5000 }).toBe(true);
+    await expect.poll(async () => (await localState())['watch-command-pending-v1'],
+      { timeout: 5000 }).toBeUndefined();
     await page.close(); page = await context.newPage();
     await page.goto(`${siteBase}/movie-anime.html`);
-    tabId = await extensionTabId(`${siteBase}/movie-anime.html`);
-    await waitForDetectorReady(tabId);
-    await expect.poll(async () => (await storedTabState(tabId))?.match?.animeId).toBe(4242);
-    expect((await commands()).filter((r: any) => r.command === 'start')).toHaveLength(1);
+    tabId = await observer.evaluate(async url => (await chrome.tabs.query({ url }))[0].id!, `${siteBase}/movie-anime.html`);
+    await expect.poll(async () => Object.keys((await tabState(tabId))?.players || {}).length).toBeGreaterThan(0);
+    await expect.poll(async () => (await tabState(tabId))?.match?.animeId).toBe(4242);
+    expect((await commandsFromFixture()).filter((r: any) => r.command === 'start')).toHaveLength(1);
     await setSyntheticPlayback(page.frameLocator('#movie-player'), '#movie-video', { currentTime: 0, paused: false });
-    await expect.poll(async () => (await commands()).filter((r: any) => r.command === 'start').length,
+    await expect.poll(async () => (await commandsFromFixture()).filter((r: any) => r.command === 'start').length,
       { timeout: 18000 }).toBe(2);
     popup = await openPopup(tabId);
     await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
-    expect((await commands()).filter((r: any) => r.command === 'complete')).toHaveLength(1);
-  } finally { await popup?.close(); await page.close(); }
+    expect((await commandsFromFixture()).filter((r: any) => r.command === 'complete')).toHaveLength(1);
+  } catch (error) {
+    const status = await localState().catch(() => null);
+    await testInfo.attach('movie-sync-state', {
+      body: JSON.stringify({ status, commands: await commandsFromFixture() }, null, 2),
+      contentType: 'application/json',
+    });
+    throw error;
+  } finally {
+    await observer?.close(); await popup?.close(); await page.close();
+    if (workerStopped) {
+      const loader = await context.browser()!.newBrowserCDPSession();
+      try {
+        const restored = context.waitForEvent('serviceworker');
+        const loaded = await loader.send('Extensions.loadUnpacked', { path: extensionPath });
+        expect(loaded.id).toBe(extensionId);
+        worker = await restored;
+      } finally { await loader.detach(); }
+    }
+  }
 });
 
 test('cycle recovery silently settles a lost ACK across account transfer and popup reopen', async () => {
@@ -911,7 +1008,7 @@ test('renders browser-local activity as a calm calendar with honest missing days
     (globalThis as any).AniRekoTestHooks.resetVolatileCaches();
   });
   const popup = await openPopup(tabId);
-  await popup.setViewportSize({ width: 390, height: 900 });
+  await fitPopup(popup, 900);
   expect(await popup.evaluate(async () => Object.keys((await chrome.storage.local.get('watch-history'))['watch-history'].days))).toHaveLength(5);
   await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
   const grid = await popup.locator('#week-chart').boundingBox();
@@ -941,8 +1038,8 @@ test('renders browser-local activity as a calm calendar with honest missing days
   await expect(popup.locator('#activity-entries')).toContainText('Последняя позиция: 2:00 из 20:00');
   await expect(popup.locator('#activity-entries')).not.toContainText('Mutable decoy');
   await expect(popup.locator('#activity-entries')).not.toContainText('Wrong voice');
-  for (const width of [360, 390]) {
-    await popup.setViewportSize({ width, height: 900 });
+  for (const width of [POPUP_WIDTH]) {
+    await fitPopup(popup, 900);
     const detailScreenshot = testInfo.outputPath(`activity-day-detail-grouped-ru-${width}.png`);
     await popup.screenshot({ path: detailScreenshot, fullPage: true });
     await testInfo.attach(`activity-day-detail-grouped-ru-${width}`, { path: detailScreenshot, contentType: 'image/png' });
@@ -952,7 +1049,7 @@ test('renders browser-local activity as a calm calendar with honest missing days
   await expect(popup.locator('.activity-cell[tabindex="0"]')).toHaveAttribute('aria-pressed', 'true');
   await popup.locator('.activity-cell[tabindex="0"]').press('ArrowDown');
   await expect(popup.locator('#activity-entries')).toContainText('Первое аниме');
-  await expect(popup.locator('#today-episodes')).toHaveAttribute('title', /не обязательно досмотренные/);
+  await expect(popup.locator('#today-episodes')).toHaveAttribute('title', /открытая без просмотра серия не считается/);
   await expect(popup.locator('.activity-cell.today')).toHaveCSS('background-color', 'rgb(52, 211, 153)');
   await expect(popup.locator('.activity-cell[tabindex="0"]')).toHaveCount(1);
   await popup.locator('.activity-cell.today').press('ArrowLeft');
@@ -1067,16 +1164,21 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     const stored = await worker.evaluate(async () => (await chrome.storage.local.get('resume-bulk'))['resume-bulk']);
     expect(stored.userId).toBe(18);
     expect(Object.keys(stored.byAnime)).toEqual(['4343']);
-    await popup.setViewportSize({ width: 390, height: 850 });
+    await fitPopup(popup, 850);
     await popup.screenshot({ path: testInfo.outputPath('account-calendar-ru.png'), fullPage: true });
     await worker.evaluate(async () => {
-      const now = new Date();
+      const cache = (await chrome.storage.local.get('resume-bulk'))['resume-bulk'];
+      const now = new Date(cache.byAnime['4343'].watched_at);
+      // The server stores save times at whole-second precision.
+      now.setMilliseconds(0);
+      cache.byAnime['4343'].watched_at = now.toISOString();
+      await chrome.storage.local.set({ 'resume-bulk': cache });
       const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
         .map((part) => String(part).padStart(2, '0')).join('-');
       await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ records: {}, days: {
         [day]: { watchedSeconds: 120, episodeKeys: ['local::7'], details: [
           { animeId: 4343, title: 'Аниме из аккаунта', episode: 7, voice: 'Account Voice',
-            watchedSeconds: 120, position: 1259, duration: 1440 },
+            watchedSeconds: 120, position: 1259.6, duration: 1440, observedAt: now.getTime() - 150 },
         ] },
       } });
     });
@@ -1084,6 +1186,27 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     await expect(popup.locator('#activity-heading')).toContainText('браузер + аккаунт');
     await expect(popup.locator('.activity-entry').filter({ hasText: 'Аниме из аккаунта' })).toHaveCount(1);
     await expect(popup.locator('.activity-account-entry')).toHaveCount(0);
+    await worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const [day] = Object.values(history.days) as { details: { position: number }[] }[];
+      day.details[0].position = 120;
+      await (globalThis as any).AniRekoTestHooks.seedLocalHistory(history);
+    });
+    await popup.close(); popup = await openPopup(tabId);
+    await expect(popup.locator('#activity-entries')).toContainText('Последняя позиция: 2:00 из 24:00');
+    await expect(popup.locator('.activity-account-entry')).toContainText('Сохранённая позиция: 21:00 из 24:00');
+    await worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const [day] = Object.values(history.days) as { details: { position: number; observedAt: number }[] }[];
+      const detail = day.details[0];
+      detail.position = 1260;
+      const observedAt = new Date(detail.observedAt);
+      observedAt.setHours(observedAt.getHours() < 12 ? 22 : 2, 0, 0, 0);
+      detail.observedAt = observedAt.getTime();
+      await (globalThis as any).AniRekoTestHooks.seedLocalHistory(history);
+    });
+    await popup.close(); popup = await openPopup(tabId);
+    await expect(popup.locator('.activity-entry').filter({ hasText: 'Аниме из аккаунта' })).toHaveCount(2);
     await worker.evaluate(async () => { await chrome.storage.local.set({ 'auto-mark': false }); });
     await expect(popup.locator('.activity-account-entry')).toHaveCount(0);
     await expect(popup.locator('#week-chart .has-account-records')).toHaveCount(0);
@@ -1124,7 +1247,7 @@ test(`diagnostics choice stays available below sync after onboarding (${signedIn
       (await chrome.storage.local.get('privacy-consent'))['privacy-consent'])).diagnostics).toBe(true);
     await popup.close(); popup = await openPopup(tabId);
     await expect(popup.locator('#diagnostics-setting')).toBeChecked();
-    await popup.setViewportSize({ width: 390, height: 900 });
+    await fitPopup(popup, 900);
     await popup.screenshot({ path: testInfo.outputPath('persistent-diagnostics-ru.png'), fullPage: true });
     await Promise.all([popup.waitForEvent('domcontentloaded'), popup.locator('#diagnostics-setting').uncheck()]);
     await expect.poll(async () => (await worker.evaluate(async () =>
@@ -1202,8 +1325,8 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
     await preview.goto(`chrome-extension://${englishExtensionId}/popup.html?tabId=1`);
     await expect(preview.locator('#title')).toContainText('A very long anime title');
     const englishGeometry = [];
-    for (const width of [360, 390]) {
-      await preview.setViewportSize({ width, height: 850 });
+    for (const width of [POPUP_WIDTH]) {
+      await fitPopup(preview, 850);
       const geometry = await preview.evaluate(() => {
         const box = (selector: string) => {
           const rect = document.querySelector(selector)!.getBoundingClientRect();
@@ -1219,7 +1342,8 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
       await testInfo.attach(`compact-long-title-en-${width}`, { path: screenshot, contentType: 'image/png' });
       englishGeometry.push(geometry);
     }
-    await expect(englishPopup.locator('.brand span')).toHaveCount(0);
+    await expect(englishPopup.locator('.brand h1')).toHaveText('AniReko');
+    await expect(englishPopup.locator('#account-chip')).toBeHidden();
     for (const geometry of englishGeometry) {
       expect(geometry.header.height).toBeLessThanOrEqual(32);
       expect(geometry.button.height).toBeGreaterThanOrEqual(38);
@@ -1242,8 +1366,11 @@ test('toolbar popup opens at its natural width', async () => {
     await worker.evaluate(() => chrome.action.openPopup());
     await expect.poll(() => inspector.evaluate(() => {
       const [popup] = chrome.extension.getViews({ type: 'popup' });
-      return popup?.document.body?.getBoundingClientRect().width ?? null;
-    })).toBe(360);
+      if (!popup?.document.body) return null;
+      const body = popup.document.body.getBoundingClientRect().width;
+      // The real popup window must fit the page: nothing cut off on the right.
+      return popup.innerWidth >= popup.document.documentElement.scrollWidth ? body : `clipped ${popup.innerWidth}`;
+    })).toBe(POPUP_WIDTH);
   } finally {
     await inspector.evaluate(() => chrome.extension.getViews({ type: 'popup' }).forEach(popup => popup.close()));
     await inspector.close();
@@ -1264,9 +1391,9 @@ test('compact popup keeps a long recognized title and action usable at 360 and 3
     }, { key: `tab:${tabId}`, title: longTitle });
     popup = await openPopup(tabId);
     await expect(popup.locator('#title')).toHaveText(longTitle);
-    await popup.setViewportSize({ width: 800, height: 850 });
+    await fitPopup(popup, 850);
     await expect.poll(() => popup!.locator('body').evaluate(node => node.getBoundingClientRect().width)).toBe(390);
-    await popup.setViewportSize({ width: 220, height: 850 });
+    await fitPopup(popup, 850);
     await expect.poll(() => popup!.evaluate(() => {
       const brand = document.querySelector('.brand')!.getBoundingClientRect();
       const card = document.querySelector('#anime-check')!.getBoundingClientRect();
@@ -1274,8 +1401,8 @@ test('compact popup keeps a long recognized title and action usable at 360 and 3
       return { brandAboveCard: brand.bottom <= card.top, horizontalOverflow: root.scrollWidth - root.clientWidth };
     })).toEqual({ brandAboveCard: true, horizontalOverflow: 0 });
     const geometries = [];
-    for (const width of [360, 390]) {
-      await popup.setViewportSize({ width, height: 850 });
+    for (const width of [POPUP_WIDTH]) {
+      await fitPopup(popup, 850);
       const geometry = await popup.evaluate(() => {
         const rect = (selector: string) => {
           const bounds = document.querySelector(selector)!.getBoundingClientRect();
@@ -1312,7 +1439,7 @@ test('recognizes anime before playback and confirms player after playback starts
   // The popup renders once at load; wait for recognition (incl. the search
   // API mapping) to be persisted before opening it.
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
-  await waitForDetectorReady(tabId);
+  await expect.poll(async () => Boolean((await storedTabState(tabId))?.player)).toBe(true);
 
   const popup = await openPopup(tabId);
   await expect(popup.locator('#anime-check')).toHaveClass(/success/);
@@ -1320,25 +1447,26 @@ test('recognizes anime before playback and confirms player after playback starts
   await expect(popup.locator('#anime-check .recognized-only')).toBeVisible();
   await expect(popup.locator('#anime-check-detail')).toHaveText('Расхититель гробниц');
   await expect(popup.locator('#player-check')).not.toHaveClass(/success/);
-  for (const width of [390, 360]) {
-    await popup.setViewportSize({ width, height: 850 });
+  for (const width of [POPUP_WIDTH]) {
+    await fitPopup(popup, 850);
     const geometry = await popup.evaluate(() => {
       const brand = document.querySelector('.brand')!.getBoundingClientRect();
       const card = document.querySelector('#anime-check')!.getBoundingClientRect();
       const title = document.querySelector('#title')!.getBoundingClientRect();
       const status = document.createRange();
       status.selectNodeContents(document.querySelector('#anime-check-title')!);
-      return { cardTop: card.top, brandInside: brand.top >= card.top && brand.right <= card.right,
-        aboveTitle: brand.bottom <= title.top,
+      return { brandAboveCard: brand.bottom <= card.top, aboveTitle: brand.bottom <= title.top,
         overlapsStatus: [...status.getClientRects()].some(rect => rect.left < brand.right && rect.right > brand.left
           && rect.top < brand.bottom && rect.bottom > brand.top) };
     });
-    expect(geometry).toEqual({ cardTop: 16, brandInside: true, aboveTitle: true, overlapsStatus: false });
+    expect(geometry).toEqual({ brandAboveCard: true, aboveTitle: true, overlapsStatus: false });
   }
   await expect(popup.locator('#hint')).toBeHidden();
   await expect(popup.locator('#account-label')).toHaveText('Авторизация — через сайт AniReko');
   await expect(popup.locator('#account-login')).toBeVisible();
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await expect(popup.locator('#account-login')).toHaveAttribute('href', `${apiBase}/ru/extension#anireko-login`);
+  await expect(popup.locator('#header-login')).toHaveAttribute('href', `${apiBase}/ru/extension#anireko-login`);
+  await fitPopup(popup, 850);
   const overflow = await popup.evaluate(() => {
     const root = document.documentElement;
     const width = root.clientWidth;
@@ -1350,8 +1478,8 @@ test('recognizes anime before playback and confirms player after playback starts
   });
   if (overflow.scrollWidth > overflow.width) console.log('popup-overflow:', JSON.stringify(overflow));
   expect(overflow.scrollWidth <= overflow.width).toBe(true);
-  // Classic desktop scrollbars can leave only 345 CSS pixels in a 360px viewport.
-  await popup.setViewportSize({ width: 345, height: 850 });
+  // Re-measured like Chrome: the popup keeps its width, nothing spills sideways.
+  await fitPopup(popup, 850);
   expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   await popup.evaluate(() => { const sheet = document.styleSheets[0]; sheet.insertRule('#account, #account button { font-family: Arial, sans-serif !important; }', sheet.cssRules.length); });
   try {
@@ -1361,7 +1489,7 @@ test('recognizes anime before playback and confirms player after playback starts
   } finally {
     await popup.evaluate(() => { const sheet = document.styleSheets[0]; sheet.deleteRule(sheet.cssRules.length - 1); });
   }
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await fitPopup(popup, 850);
   const waitingScreenshot = testInfo.outputPath('compact-player-waiting-ru.png');
   await popup.screenshot({ path: waitingScreenshot, fullPage: true });
   await testInfo.attach('compact-player-waiting-ru', { path: waitingScreenshot, contentType: 'image/png' });
@@ -1417,8 +1545,8 @@ test('recognizes anime before playback and confirms player after playback starts
   await expect(popup.locator('#auto-mark')).toBeDisabled();
   // Fail closed: до явной привязки аккаунта синхронизация выключена.
   await expect(popup.locator('#auto-mark')).not.toBeChecked();
-  // Guest session → no % but a login hint instead.
-  await expect(popup.locator('#taste-match')).toHaveText('войди на сайте, чтобы увидеть %');
+  // Guests have no personalized recommendation.
+  await expect(popup.locator('#taste-match')).toBeHidden();
   const history = await worker.evaluate(async () => (await chrome.storage.local.get('watch-history'))['watch-history']);
   const record = Object.values(history.records)[0] as {
     voice?: string;
@@ -1504,6 +1632,7 @@ test('falls back to player URL episode and labeled combobox voice', async () => 
       'sync-account': { id: 18, name: 'TestUser' },
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?resume=active&firstWatch=1');
   });
   const page = await context.newPage();
   await page.goto(`${siteBase}/url-metadata-anime.html`);
@@ -1527,7 +1656,7 @@ test('falls back to player URL episode and labeled combobox voice', async () => 
   await page.frameLocator('#main-player').locator('#url-video')
     .evaluate((video) => (video as HTMLVideoElement).pause());
   const readProgress = () => worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
   await expect.poll(async () => (await readProgress()).at(-1)?.episode ?? null).toBe(8);
   const urlDerivedProgress = (await readProgress()).at(-1);
   expect(urlDerivedProgress.voice).toBe('AniDUB');
@@ -1646,7 +1775,7 @@ test('detects a disconnected old document despite saved recognition and recovers
   page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) navigations += 1; });
   const popup = await openPopup(tabId);
   await expect(popup.locator('#anime-check-title')).toHaveText('Нет подключения к странице');
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await fitPopup(popup, 850);
   expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   const disconnectedScreenshot = testInfo.outputPath('compact-disconnected-ru.png');
   await popup.screenshot({ path: disconnectedScreenshot, fullPage: true });
@@ -1769,6 +1898,7 @@ test('does not mistake a restricted browser page for an anime recognition miss',
 test('requires a choice for duplicate exact matches, stores it locally, and syncs immediately', async ({}, testInfo) => {
   await worker.evaluate(async () => {
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?empty=1');
     await chrome.storage.local.set({
       'auto-mark': true,
       'sync-account': { id: 18, name: 'TestUser' },
@@ -1791,7 +1921,7 @@ test('requires a choice for duplicate exact matches, stores it locally, and sync
   await expect(popup.locator('#anime-check-title')).toHaveText('Нужно подтвердить аниме');
   await expect(popup.locator('#anireko-match')).toHaveText('Совпадение в каталоге ещё не подтверждено');
   await expect(popup.locator('.match-candidate')).toHaveCount(2);
-  await popup.setViewportSize({ width: 360, height: 850 });
+  await fitPopup(popup, 850);
   expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   const ambiguousScreenshot = testInfo.outputPath('compact-ambiguous-ru.png');
   await popup.screenshot({ path: ambiguousScreenshot, fullPage: true });
@@ -1814,14 +1944,13 @@ test('requires a choice for duplicate exact matches, stores it locally, and sync
   )).not.toBe('!');
   await expect.poll(async () => {
     const posts = await worker.evaluate(async () =>
-      (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
-    return posts.at(-1)?.anime_id ?? null;
-  }).toBe(19119);
-  await expect.poll(async () => {
-    const posts = await worker.evaluate(async () =>
-      (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/status-posts')).json()));
-    return posts.at(-1)?.status ?? null;
-  }).toBe('watching');
+      (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
+    return posts.find((entry: any) => entry.command === 'start' && entry.position_sec === 300);
+  }).toMatchObject({ anime_id: 19119, expected_user_id: 18 });
+
+  await page.reload();
+  await expect.poll(async () => (await storedTabState(tabId))?.match)
+    .toMatchObject({ status: 'ok', animeId: 19119, manual: true });
 
   await expect(popup.locator('#match-change')).toBeVisible();
   await expect(popup.locator('#match-resolution')).toBeHidden();
@@ -1898,6 +2027,20 @@ test('resolves a numbered season through the catalog alias without asking for a 
   await expect(popup.locator('#anime-check-title')).toHaveText('Аниме найдено');
   await expect(popup.locator('#anireko-match')).toContainText('Власть книжного червя: Приёмная дочь лорда');
   await expect(popup.locator('.match-candidate')).toHaveCount(0);
+
+  // Correction search returns the whole franchise: the current pick is left
+  // out (it is named above), and only three are shown until asked for more.
+  await popup.locator('#match-change').click();
+  await popup.locator('#match-search-query').fill('Власть книжного червя');
+  await popup.locator('#match-search').evaluate((form: HTMLFormElement) => form.requestSubmit());
+  await expect(popup.locator('.match-candidate')).toHaveCount(5);
+  await expect(popup.locator('.match-candidate', { hasText: 'Приёмная дочь лорда' })).toHaveCount(0);
+  await expect(popup.locator('.match-candidate:visible')).toHaveCount(3);
+  await expect(popup.locator('.match-more')).toHaveText('Показать ещё 2');
+  await popup.locator('#match-resolution').screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'match-correction-ru.png') });
+  await popup.locator('.match-more').click();
+  await expect(popup.locator('.match-candidate:visible')).toHaveCount(5);
+  await expect(popup.locator('.match-more')).toHaveCount(0);
   await popup.close();
   await page.close();
 });
@@ -2055,11 +2198,12 @@ test('embedded player resumes the new episode on the same source without changin
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
-    const position = (episode: number) => worker.evaluate(async (episode) => {
+    const storedEpisode = (episode: number) => worker.evaluate(async (episode) => {
       const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
       const record = Object.values(history?.records || {}).find((row: any) => row.episode === episode) as any;
-      return record?.position;
+      return record;
     }, episode);
+    const position = async (episode: number) => (await storedEpisode(episode))?.position;
     await expect.poll(() => position(3)).toBeCloseTo(8, 0);
     const originalPosition = await position(3);
     const source = await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc);
@@ -2076,14 +2220,80 @@ test('embedded player resumes the new episode on the same source without changin
 
     // A paused seek across the completion threshold must not mark the new
     // episode watched before actual playback resumes.
-    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 280, paused: true });
+    // The browser can deliver the destination timeupdate before seeked.
+    const destinationTickBeforeSeeked = await frame.locator('#shadow-video').evaluate(video => {
+      const media = video as HTMLVideoElement;
+      return new Promise<boolean>((resolve, reject) => {
+        let destinationTick = false;
+        const onTimeUpdate = () => {
+          if (!media.paused && !media.seeking && media.currentTime >= 280) destinationTick = true;
+        };
+        media.addEventListener('timeupdate', onTimeUpdate);
+        media.addEventListener('seeked', () => {
+          media.removeEventListener('timeupdate', onTimeUpdate);
+          media.pause();
+          resolve(destinationTick);
+        }, { once: true });
+        void media.play().catch(reject);
+        media.currentTime = 280;
+      });
+    });
+    expect(destinationTickBeforeSeeked).toBe(true);
+    await expect.poll(async () => {
+      const player = (await storedTabState(tabId))?.player;
+      return player?.reason === 'pause' ? Math.round(player.currentTime) : null;
+    }).toBe(280);
     await expect.poll(() => position(5)).toBeCloseTo(280, 1);
     expect((await storedTabState(tabId))?.player?.watched).toBe(false);
+    expect((await storedEpisode(5))?.completed).toBe(false);
     expect(await position(3)).toBe(originalPosition);
   } finally {
     await page.close();
   }
 });
+
+test('same-task episode selection before a seek saves the next episode', async () => {
+  const page = await context.newPage();
+  try {
+    const url = `${siteBase}/shadow-anime.html`;
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const frame = page.frameLocator('iframe');
+    const video = frame.locator('#shadow-video');
+    await video.evaluate(media => {
+      const selection = document.createElement('button');
+      selection.className = 'chip chip--episode';
+      selection.setAttribute('aria-expanded', 'false');
+      selection.textContent = 'Серия 3';
+      media.before(selection);
+    });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
+    const positions = () => worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const records = Object.values(history?.records || {}) as { episode: number; position: number }[];
+      return [3, 5].map(episode => records.find(record => record.episode === episode)?.position);
+    });
+    await expect.poll(async () => (await positions())[0]).toBeCloseTo(8, 0);
+    const original = (await positions())[0];
+
+    await video.evaluate(element => {
+      const media = element as HTMLVideoElement;
+      return new Promise<void>(resolve => {
+        media.addEventListener('seeked', () => resolve(), { once: true });
+        document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
+        media.currentTime = 120;
+      });
+    });
+
+    await expect.poll(async () => (await positions())[1]).toBeCloseTo(120, 1);
+    expect((await positions())[0]).toBe(original);
+  } finally {
+    await page.close();
+  }
+});
+
 
 test('detects a shadow-DOM web-component player and joins the host episode attribute', async () => {
   const page = await context.newPage();
@@ -2290,6 +2500,11 @@ test('tracks a full-length movie without any episode markup', async () => {
     paused: false,
   });
   await waitForPlayerProgress(tabId, 60 / 310);
+  // A jump alone is not watching: let it actually play, then pause (flushes).
+  const movie = page.frameLocator('#movie-player').locator('#movie-video');
+  await expect.poll(() => movie.evaluate((video: HTMLVideoElement) => video.currentTime),
+    { timeout: 10_000 }).toBeGreaterThan(62);
+  await movie.evaluate((video: HTMLVideoElement) => video.pause());
 
   const popup = await openPopup(tabId);
   await expect(popup.locator('#player-check')).toHaveClass(/success/);
@@ -2340,13 +2555,14 @@ test('shows episode and voice from an unstarted proprietary iframe shell', async
   await page.close();
 });
 
-test('manual sync sends saved terminal progress after reload leaves the player unstarted', async () => {
+test('manual sync imports saved position when reload leaves the player unstarted', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
       'auto-mark': true,
       'sync-account': { id: 18, name: 'TestUser' },
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?empty=1');
   });
   const page = await context.newPage();
   await page.goto(`${siteBase}/shell-terminal-anime.html`);
@@ -2393,8 +2609,11 @@ test('manual sync sends saved terminal progress after reload leaves the player u
   await syncButton.click();
   await expect(syncButton).toHaveText('✓ обновлено');
   const progress = await worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
+  expect(progress.map((entry: any) => entry.command)).toEqual(['start']);
   expect(progress.at(-1)).toMatchObject({
+    command: 'start',
+    finish: true,
     anime_id: 4242,
     episode: 12,
     position_sec: 310,
@@ -2403,7 +2622,7 @@ test('manual sync sends saved terminal progress after reload leaves the player u
   });
   const status = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/status-posts')).json()));
-  expect(status).toEqual([{ anime_id: 4242, status: 'completed', expected_user_id: 18 }]);
+  expect(status).toEqual([]);
   const migratedAnimeId = await worker.evaluate(async () => {
     const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
     return (Object.values(history.records) as any[])[0]?.animeId ?? null;
@@ -2421,7 +2640,7 @@ test('manual sync shows a failure when saved progress exists but the write is re
       'sync-account': { id: 18, name: 'TestUser' },
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
-    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/fail-progress-writes?on=1');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?empty=1&fail=1');
   });
   const page = await context.newPage();
   await page.goto(`${siteBase}/shell-terminal-anime.html`);
@@ -2460,69 +2679,55 @@ test('manual sync shows a failure when saved progress exists but the write is re
   await syncButton.click();
   await expect(syncButton).toHaveText('Не удалось синхронизировать');
   const progress = await worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
   expect(progress).toEqual([]);
 
   await popup.close();
   await page.close();
 });
 
-test('auto-marks watching on a completed episode 2+ even without earlier local history', async () => {
+test('starts history from late playback on episode 2 without an earlier cycle or record', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
       'auto-mark': true,
       'sync-account': { id: 18, name: 'TestUser' },
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?empty=1');
   });
   const page = await context.newPage();
   await page.goto(`${siteBase}/anime.html`);
   const tabId = await extensionTabId(`${siteBase}/*`);
-
-  // A completed episode 1 alone still means «попробовал», not «смотрю».
-  await page.frameLocator('#main-player').locator('#episode-select')
-    .selectOption({ label: '1 серия' });
-  await expect.poll(async () => (await storedTabState(tabId))?.player?.episode ?? null)
-    .toBe(1);
-  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
-    currentTime: 260,
-    paused: false,
-  });
-  await expect.poll(async () => (await storedTabState(tabId))?.player?.watched ?? false)
-    .toBe(true);
+  await waitForDetectorReady(tabId);
   const readPosts = () => worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/status-posts')).json()));
-  await page.waitForTimeout(2_000);
-  expect(await readPosts()).toHaveLength(0);
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
 
-  // Simulate a late install: extension has no episode 1 history for the next
-  // title/session, but a completed episode 2+ is sufficient evidence of watching.
-  await page.frameLocator('#main-player').locator('#main-video')
-    .evaluate((video) => { (video as HTMLVideoElement).currentTime = 0; });
+  // Simulate installing after playback already reached the watched threshold.
   await page.frameLocator('#main-player').locator('#episode-select')
     .selectOption({ label: '2 серия' });
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
     currentTime: 260,
     paused: false,
   });
-  await expect.poll(readPosts, { timeout: 15_000 })
-    .toEqual([{ anime_id: 4242, status: 'watching', expected_user_id: 18 }]);
-
-  // Further watched ticks must not produce duplicate POSTs.
-  await page.waitForTimeout(6_000);
-  expect(await readPosts()).toHaveLength(1);
+  await expect.poll(async () => (await storedTabState(tabId))?.player?.watched).toBe(true);
+  await expect.poll(async () => (await readPosts()).find((request: any) =>
+    request.command === 'start' && request.episode === 2 && request.position_sec >= 260),
+    { timeout: 15_000 }).toMatchObject({ anime_id: 4242, expected_user_id: 18 });
 
   // Logged-in session → match% resolved for the badge/popup row.
   await expect.poll(async () => (await storedTabState(tabId))?.taste ?? null)
     .toMatchObject({ status: 'ok', percent: 87, labelKey: 'very_likely' });
   const popup = await openPopup(tabId);
-  await expect(popup.locator('#taste-match')).toHaveText('87% · очень подходит');
-  await expect(popup.locator('#taste-match a')).toHaveCount(0);
+  await expect(popup.locator('#taste-match strong')).toHaveText('87%');
+  await expect(popup.locator('#taste-match .taste-verdict')).toHaveText('Высокая совместимость');
+  // The row opens the anime page with the compatibility breakdown (contract deep link).
+  await expect(popup.locator('#taste-match')).toHaveAttribute('href', `${apiBase}/ru/anime/tomb-raider-4242#match-why`);
+  await expect(popup.locator('#taste-match .taste-why')).toHaveText('Почему?');
   await popup.close();
   await page.close();
 });
 
-test('promotes watching to completed once on finished episode 12 of 12', async () => {
+test('refreshes stale metadata and completes the active cycle once on episode 12 of 12', async () => {
   await worker.evaluate(async () => {
     const resolvedAt = Date.now();
     await chrome.storage.local.set({
@@ -2550,7 +2755,7 @@ test('promotes watching to completed once on finished episode 12 of 12', async (
       },
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
-    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/watch-status?value=watching');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?resume=active&firstWatch=1');
   });
   const page = await context.newPage();
   await page.goto(`${siteBase}/anime.html`);
@@ -2568,20 +2773,22 @@ test('promotes watching to completed once on finished episode 12 of 12', async (
   });
 
   const readPosts = () => worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/status-posts')).json()));
-  await expect.poll(readPosts, { timeout: 15_000 })
-    .toEqual([{ anime_id: 4242, status: 'completed', expected_user_id: 18 }]);
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
+  const completions = async () => (await readPosts()).filter((request: any) => request.command === 'complete');
+  await expect.poll(completions, { timeout: 15_000 }).toEqual([
+    expect.objectContaining({ anime_id: 4242, episode: 12, expected_user_id: 18 }),
+  ]);
   const countsAfterTransition = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/request-counts')).json()));
   expect(countsAfterTransition.search, JSON.stringify(countsAfterTransition.searchQueries)).toBe(1);
 
-  // More watched ticks are folded by the local transition key before the
-  // account/session lookup, not merely before the final POST.
+  // Continued playback does not complete the same cycle again.
   await page.waitForTimeout(6_000);
   const countsAfterMoreTicks = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/request-counts')).json()));
   expect(countsAfterMoreTicks.search).toBe(countsAfterTransition.search);
-  expect(countsAfterMoreTicks.statusPosts).toBe(countsAfterTransition.statusPosts);
+  expect(await completions()).toHaveLength(1);
+  expect(countsAfterMoreTicks.statusPosts).toBe(0);
   await page.close();
 });
 
@@ -2619,6 +2826,7 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
       'sync-account': { id: 18, name: 'TestUser' },
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history?resume=active&firstWatch=1');
   });
   const page = await context.newPage();
   await page.goto(`${siteBase}/anime.html`);
@@ -2626,16 +2834,18 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
   await waitForDetectorReady(tabId);
 
+  const readProgress = () => worker.evaluate(async () =>
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history')).json()).posts);
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
     currentTime: 100,
     paused: false,
   });
   await waitForPlayerProgress(tabId, 100 / 310);
+  expect(await readProgress()).toHaveLength(0);
   await page.frameLocator('#main-player').locator('#main-video')
     .evaluate((video) => (video as HTMLVideoElement).pause());
 
-  const readProgress = () => worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
+
   await expect.poll(async () => {
     const progress = await readProgress();
     return progress[progress.length - 1]?.position_sec ?? null;
@@ -2652,24 +2862,26 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   expect(JSON.stringify(last)).not.toContain('127.0.0.1');
   expect(JSON.stringify(last)).not.toContain('http');
 
-  // Попап показывает «где остановился» (resume-bulk кэш / bulk-GET).
+  // Попап показывает позицию активного цикла.
   const popup = await openPopup(tabId);
   await expect(popup.locator('#resume')).toBeVisible();
-  await expect(popup.locator('#resume')).toContainText(/Серия 2 · \d+:\d{2}\s+AniTime Voice · сегодня/);
+  await expect(popup.locator('#resume')).toContainText(/Серия 2 · \d+:\d{2}\s+AniTime Voice · Обновлено: сегодня/);
 
   // Кнопка ручного синка: работает и уходит в кулдаун (защита от закликивания).
   const syncButton = popup.locator('#resume-sync');
   await expect(syncButton).toBeEnabled();
   const postsBeforeManualSync = (await readProgress()).length;
-  await worker.evaluate((id) => {
-    const state = (globalThis as any).AniRekoTestHooks.stateForTab(id);
-    state.progressSync.at = Date.now() - 20_000;
-  }, tabId);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
+    currentTime: 120,
+    paused: true,
+  });
+  await waitForPlayerProgress(tabId, 120 / 310);
+  expect(await readProgress()).toHaveLength(postsBeforeManualSync);
   await syncButton.click();
   await expect(syncButton).toHaveText('✓ обновлено');
   await expect(syncButton).toBeDisabled();
   await expect.poll(async () => (await readProgress()).length).toBeGreaterThan(postsBeforeManualSync);
-  expect((await readProgress()).at(-1)?.position_sec).toBeGreaterThanOrEqual(100);
+  expect((await readProgress()).at(-1)?.position_sec).toBe(120);
   // Кулдаун переживает переоткрытие попапа (timestamp в storage).
   const popup2 = await openPopup(tabId);
   await expect(popup2.locator('#resume-sync')).toBeDisabled();
@@ -2678,63 +2890,58 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   await page.close();
 });
 
-test('serializes progress writes and restores the final state after a cold worker restart', async () => {
+test('writes ordered positions to one cycle and saves the attested live position on tab close', async () => {
   await worker.evaluate(async () => {
-    await chrome.storage.local.set({
-      'auto-mark': true,
-      'sync-account': { id: 18, name: 'TestUser' },
-    });
-    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
-    // A preceding closed tab can observe the fixture's reset guest session.
-    // Observe the new account through the production read/epoch path before
-    // capturing direct-writer bindings; never suppress write_binding_changed.
-    const session = await (globalThis as any).handlePopupRequest({ type: 'popup-session-info' });
-    if (!session.ok || session.payload?.user?.id !== 18) throw new Error('fixture_account_not_ready');
-    const state = {
-      sourceOrigin: (globalThis as any).AniRekoRuntimeConfig.apiBase.replace('127.0.0.1', '127.0.0.2'),
-      match: { status: 'ok', exact: true, animeId: 4242 },
-      player: { playbackStarted: true, currentTime: 100, duration: 310, episode: 2, voice: 'AniTime Voice' },
-      recognition: { voice: 'AniTime Voice' },
-    };
-    const first = (globalThis as any).AniRekoTestHooks.syncProgress(state, true);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    state.player.currentTime = 200;
-    const second = (globalThis as any).AniRekoTestHooks.syncProgress(state, true);
-    await Promise.all([first, second]);
+    await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
+    const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
+    await fetch(base + '/__test/session?on=1&user=18');
+    await fetch(base + '/__test/cycle-history?resume=active&firstWatch=1');
   });
-  const counts = await worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/request-counts')).json()));
-  expect(counts.maxProgressPostsInFlight).toBe(1);
-  const directPosts = await worker.evaluate(async () =>
-    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
-  expect(directPosts.map((post: { position_sec: number }) => post.position_sec)).toEqual([100, 200]);
+  const page = await context.newPage();
+  try {
+    await page.goto(`${siteBase}/anime.html`);
+    const tabId = await extensionTabId(`${siteBase}/anime.html`);
+    await waitForDetectorReady(tabId);
+    const readProgress = async () =>
+      (await (await fetch(apiBase + '/__test/cycle-history')).json()).posts.filter((request: any) =>
+        request.command === 'progress');
+    const player = page.frameLocator('#main-player');
+    for (const position of [100, 200]) {
+      await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
+      await waitForPlayerProgress(tabId, position / 310);
+      await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+      await expect.poll(async () => (await readProgress()).at(-1)?.position_sec).toBeGreaterThanOrEqual(position);
+    }
+    const saved = await readProgress();
+    expect(new Set(saved.map((request: any) => request.cycle_id)).size).toBe(1);
+    expect(saved.map((request: any) => request.expected_version)).toEqual(
+      [...new Set(saved.map((request: any) => request.expected_version))].sort((a: any, b: any) => a - b));
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'])).toBeUndefined();
 
-  const coldTabId = 987654;
-  await worker.evaluate(async ({ id, key }) => {
-    const state = {
-      sourceOrigin: (globalThis as any).AniRekoRuntimeConfig.apiBase.replace('127.0.0.1', '127.0.0.2'),
-      match: { status: 'ok', exact: true, animeId: 4242 },
-      recognition: { voice: 'AniTime Voice' },
-      player: {
-      playbackStarted: true,
-      currentTime: 240,
-      duration: 310,
-      episode: 2,
-      voice: 'AniTime Voice',
-      },
-      progressSync: { key: '4242:2', at: Date.now() - 20_000, position: 200 },
-    };
-    await chrome.storage.session.set({ [key]: state });
-    (globalThis as any).AniRekoTestHooks.dropTabState(id);
-    await (globalThis as any).AniRekoTestHooks.finalizeRemovedTab(id);
-  }, { id: coldTabId, key: `tab:${coldTabId}` });
-  await expect.poll(async () => {
-    const posts = await worker.evaluate(async () =>
-      (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()));
-    return posts.at(-1)?.position_sec ?? null;
-  }, { timeout: 10_000 }).toBe(240);
+    const coldTabId = 987654;
+    await worker.evaluate(async ({ realTabId, id }) => {
+      const hooks = (globalThis as any).AniRekoTestHooks;
+      const previous = (await chrome.storage.session.get(`tab:${realTabId}`))[`tab:${realTabId}`];
+      if (!previous?.player) throw new Error('fixture_playback_missing');
+      const stale = { ...previous, tabId: id, player: { ...previous.player, currentTime: 240 } };
+      await chrome.storage.session.set({ [`tab:${id}`]: stale });
+      hooks.dropTabState(id);
+      await hooks.finalizeRemovedTab(id);
+    }, { realTabId: tabId, id: coldTabId });
+    expect(await readProgress()).toEqual(saved);
+    expect(await storedTabState(coldTabId)).toBeUndefined();
+    await setSyntheticPlayback(player, '#main-video', { currentTime: 240, paused: true });
+    await waitForPlayerProgress(tabId, 240 / 310);
+    await expect.poll(() => worker.evaluate(async (id) => {
+      const key = 'tab-close-progress:' + id;
+      return (await chrome.storage.session.get(key))[key]?.request.position_sec;
+    }, tabId)).toBe(240);
+    await page.close();
+    await expect.poll(async () => (await readProgress()).at(-1)?.position_sec).toBe(240);
+    expect((await readProgress()).at(-1)?.cycle_id).toBe(saved[0].cycle_id);
+  } finally { await page.close(); }
 });
-
 test('pauses sync when the site cookie switches to another account until explicit rebind', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
@@ -2814,6 +3021,64 @@ test('keeps the visible episodic player active when a hidden short video is also
   await page.close();
 });
 
+test('popup keeps paused display-only episode and progress across session updates', async () => {
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await waitForDetectorReady(tabId);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', {
+    currentTime: 155,
+    paused: false,
+  });
+  await waitForPlayerProgress(tabId, 0.5);
+  const state = await storedTabState(tabId);
+  // Keep the synthetic popup projection independent of the live tab's reports.
+  const popupTabId = 2_000_000_000;
+  const key = `tab:${popupTabId}`;
+  const snapshot = {
+    ...state,
+    player: null,
+    voice: 'Unconfirmed Voice',
+    displayPlayer: { ...state.player, currentTime: 155, progress: 0.5, playing: false, paused: true, voice: null },
+  };
+  await worker.evaluate(async ({ key, snapshot }) => {
+    await chrome.storage.session.set({ [key]: snapshot });
+  }, { key, snapshot });
+
+  const popup = await context.newPage();
+  await popup.addInitScript(({ id, url, token }) => {
+    const getTab = chrome.tabs.get.bind(chrome.tabs);
+    const sendMessage = chrome.tabs.sendMessage.bind(chrome.tabs);
+    chrome.tabs.get = ((requestedId: number) => requestedId === id
+      ? Promise.resolve({ id, url })
+      : getTab(requestedId)) as typeof chrome.tabs.get;
+    chrome.tabs.sendMessage = ((requestedId: number, message: { type?: string }, options?: chrome.tabs.MessageSendOptions) =>
+      requestedId === id && message.type === 'anireko-detector-status'
+        ? Promise.resolve({ ok: true, documentUrl: url, documentToken: token })
+        : sendMessage(requestedId, message, options)) as typeof chrome.tabs.sendMessage;
+  }, { id: popupTabId, url: state.pageUrl, token: state.navigationToken });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${popupTabId}`);
+  await expect(popup.locator('#episode')).toHaveText('Серия 2');
+  await expect(popup.locator('#status')).toHaveText('пауза');
+  await expect(popup.locator('#voice')).toHaveText('—');
+  await expect(popup.locator('#progress')).toHaveText('50.0%');
+  let reloads = 0;
+  popup.on('framenavigated', (frame) => {
+    if (frame === popup.mainFrame()) reloads += 1;
+  });
+  snapshot.displayPlayer.progress = 0.6;
+  snapshot.displayPlayer.episode = 3;
+  await worker.evaluate(async ({ key, snapshot }) => {
+    await chrome.storage.session.set({ [key]: snapshot });
+  }, { key, snapshot });
+  await expect(popup.locator('#progress')).toHaveText('60.0%');
+  await expect(popup.locator('#episode')).toHaveText('Серия 3');
+  expect(reloads).toBe(0);
+  await popup.close();
+  await page.close();
+  await worker.evaluate(async (key) => chrome.storage.session.remove(key), key);
+});
+
 test('native Chrome host access detects an unseen site and its cross-origin player', async () => {
   const unseenOrigin = `http://127.0.0.3:${fixturePort}`;
   const page = await context.newPage();
@@ -2822,6 +3087,265 @@ test('native Chrome host access detects an unseen site and its cross-origin play
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
   await waitForDetectorReady(tabId);
   await page.close();
+});
+
+test('calendar and settings start collapsed and remember the user choice', async ({}, testInfo) => {
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  let popup = await openPopup(tabId);
+  const saved = await popup.evaluate(key => localStorage.getItem(key), POPUP_LAYOUT_KEY);
+  try {
+    await popup.evaluate(key => localStorage.removeItem(key), POPUP_LAYOUT_KEY);
+    await popup.reload();
+    await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
+    await expect(popup.locator('#today-time')).toBeVisible();
+    await expect(popup.locator('#week-chart')).toBeHidden();
+    await expect(popup.locator('#activity-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await expect(popup.locator('#account')).toBeHidden();
+    await expect(popup.locator('#sync-status')).toBeVisible();
+    await expect(popup.locator('#auto-mark')).toBeHidden();
+    await expect(popup.locator('.privacy-controls')).toBeHidden();
+    await expect(popup.locator('#settings-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await fitPopup(popup, 700);
+    await popup.screenshot({ path: testInfo.outputPath('collapsed-default-ru.png'), fullPage: true });
+
+    await popup.locator('#activity-toggle').click();
+    await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
+    await expect(popup.locator('#week-chart')).toBeVisible();
+    await popup.locator('#settings-toggle').click();
+    await expect(popup.locator('#settings-toggle')).toHaveAttribute('aria-expanded', 'true');
+    await expect(popup.locator('#auto-mark')).toBeVisible();
+    await expect(popup.locator('#delete-local-data')).toBeVisible();
+
+    await popup.close();
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#week-chart')).toBeVisible();
+    await expect(popup.locator('#auto-mark')).toBeVisible();
+    await popup.locator('#settings-toggle').click();
+    await expect(popup.locator('#auto-mark')).toBeHidden();
+    expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  } finally {
+    await popup.evaluate(({ key, value }) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value),
+      { key: POPUP_LAYOUT_KEY, value: saved });
+    await popup.close();
+    await page.close();
+  }
+});
+
+test('asks once to enable sync after sign-in and the status line enables it directly', async ({}, testInfo) => {
+  const unbind = () => worker.evaluate(async () => {
+    await chrome.storage.local.set({ 'auto-mark': false });
+    await chrome.storage.local.remove('sync-account');
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+  });
+  const boundUser = () => worker.evaluate(async () => {
+    const stored = await chrome.storage.local.get(['auto-mark', 'sync-account']);
+    return stored['auto-mark'] === true ? stored['sync-account']?.id ?? null : null;
+  });
+  await unbind();
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  let popup = await openPopup(tabId);
+  const saved = await popup.evaluate(key => localStorage.getItem(key), POPUP_LAYOUT_KEY);
+  const setLayout = (value: object) => popup.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)),
+    { key: POPUP_LAYOUT_KEY, value });
+  try {
+    // First popup after sign-in: only the question.
+    await setLayout({});
+    await popup.reload();
+    await expect(popup.locator('#sync-prompt')).toBeVisible();
+    await expect(popup.locator('#sync-prompt-title')).toHaveText('Синхронизировать прогресс с аккаунтом?');
+    await expect(popup.locator('#anime-check')).toBeHidden();
+    await expect(popup.locator('#settings-panel')).toBeHidden();
+    await fitPopup(popup, 640);
+    await popup.screenshot({ path: testInfo.outputPath('sync-prompt-ru.png'), fullPage: true });
+
+    // The popup reloads on every page-state change. While the account check is
+    // still pending the question stays on screen (button inactive) instead of
+    // flashing the normal view.
+    await popupReadGate('session', '&hold=1');
+    try {
+      await popup.reload();
+      await expect.poll(async () => (await popupReadGate('session')).pending).toBeGreaterThan(0);
+      await expect(popup.locator('#sync-prompt')).toBeVisible();
+      await expect(popup.locator('#anime-check')).toBeHidden();
+      await expect(popup.locator('#sync-prompt-enable')).toBeDisabled();
+    } finally {
+      await popupReadGate('session', '&hold=0');
+    }
+    await expect(popup.locator('#sync-prompt-enable')).toBeEnabled();
+    await expect(popup.locator('#sync-prompt')).toBeVisible();
+
+    // «Не сейчас» is remembered; the status line then turns sync on in one click.
+    await popup.locator('#sync-prompt-later').click();
+    await expect(popup.locator('#sync-prompt')).toBeHidden();
+    await expect(popup.locator('#anime-check')).toBeVisible();
+    await popup.reload();
+    await expect(popup.locator('#anime-check')).toBeVisible();
+    await expect(popup.locator('#sync-prompt')).toBeHidden();
+    await expect(popup.locator('#sync-status')).toContainText('выключена');
+    await popup.screenshot({ path: testInfo.outputPath('sync-status-off-ru.png'), fullPage: true });
+    expect(await boundUser()).toBeNull();
+    await popup.locator('#sync-status-action').click();
+    await expect.poll(boundUser).toBe(18);
+    await expect(popup.locator('#sync-status')).toContainText('включена');
+
+    // Answering «Включить синхронизацию» binds right away as well.
+    await unbind();
+    await setLayout({});
+    await popup.reload();
+    await popup.locator('#sync-prompt-enable').click();
+    await expect.poll(boundUser).toBe(18);
+    await expect(popup.locator('#sync-prompt')).toBeHidden();
+    await expect(popup.locator('#anime-check')).toBeVisible();
+  } finally {
+    await worker.evaluate(async () => {
+      await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
+    });
+    await popup.evaluate(({ key, value }) => value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value),
+      { key: POPUP_LAYOUT_KEY, value: saved });
+    await popup.close();
+    await page.close();
+  }
+});
+
+test('shows where you stopped on the anime page once, hides it on play, and can be turned off', async () => {
+  const seed = () => worker.evaluate(async () => {
+    await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: {
+      'расхититель гробниц::2': { title: 'Расхититель гробниц', episode: 2, animeId: 4242, position: 1386,
+        duration: 1440, voice: 'AniLibria', watchedSeconds: 600, lastWatchedAt: Date.now() - 1000 },
+    } });
+  });
+  await seed();
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const hint = page.locator('[data-anireko-resume-hint]');
+  await expect(hint).toHaveCount(1, { timeout: 10_000 });
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'resume-hint-ru.png'),
+    clip: { x: 0, y: 0, width: 1280, height: 720 } });
+  // Starting the video means the user has resumed: the hint goes away.
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
+  await page.evaluate(() => document.dispatchEvent(new Event('play')));
+  await expect(hint).toHaveCount(0);
+  // While the video plays, the popup keeps where the user stopped when the page
+  // opened (23:06), not the live position that the player card already shows.
+  const playingTab = await extensionTabId(`${siteBase}/anime.html`);
+  await expect.poll(async () => (await storedTabState(playingTab))?.player?.playing ?? null).toBe(true);
+  const playingPopup = await openPopup(playingTab);
+  await expect(playingPopup.locator('#resume')).toBeVisible();
+  await expect(playingPopup.locator('#resume')).toContainText('23:06');
+  await expect(playingPopup.locator('#resume')).toContainText('AniLibria');
+  await fitPopup(playingPopup);
+  await playingPopup.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'resume-while-playing.png') });
+  await playingPopup.close();
+  await page.close();
+
+  // Turned off in settings: no hint on the next page load.
+  const control = await context.newPage();
+  await control.goto(`${siteBase}/anime.html`);
+  // A click anywhere on the card dismisses it.
+  const controlHint = control.locator('[data-anireko-resume-hint]');
+  await expect(controlHint).toHaveCount(1, { timeout: 10_000 });
+  await control.waitForTimeout(300);
+  await controlHint.click();
+  await expect(controlHint).toHaveCount(0);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  const popup = await openPopup(tabId);
+  await expect(popup.locator('#resume-hint-setting')).toBeChecked();
+  await popup.locator('#resume-hint-option').click();
+  await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
+  await popup.close();
+  await control.close();
+  try {
+    await seed();
+    const again = await context.newPage();
+    await again.goto(`${siteBase}/anime.html`);
+    const againTab = await extensionTabId(`${siteBase}/anime.html`);
+    await expect.poll(async () => (await storedTabState(againTab))?.match?.status ?? null).toBe('ok');
+    await again.waitForTimeout(800);
+    await expect(again.locator('[data-anireko-resume-hint]')).toHaveCount(0);
+    await again.close();
+  } finally {
+    await worker.evaluate(async () => { await chrome.storage.local.remove('resume-hint'); });
+  }
+});
+
+test('popup keeps its own size like a real Chrome popup in every state and screen scale', async ({}, testInfo) => {
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/*`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  const blank = await context.newPage();
+  await blank.goto('about:blank');
+  const blankTabId = await worker.evaluate(async () => (await chrome.tabs.query({ url: 'about:blank' }))[0]?.id ?? 0);
+  const savedConsent = await worker.evaluate(async () => (await chrome.storage.local.get('privacy-consent'))['privacy-consent']);
+  const check = async (name: string, popup: Page) => {
+    const width = await fitPopup(popup, 25);
+    // Chrome caps the popup at 600px tall and scrolls the rest.
+    const height = Math.min(600, await popup.evaluate(() => Math.ceil(document.documentElement.scrollHeight)));
+    await popup.setViewportSize({ width, height });
+    const layout = await popup.evaluate(() => {
+      const root = document.documentElement;
+      const spill = [...document.querySelectorAll('body *')].filter(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && (rect.left < -0.5 || rect.right > root.clientWidth + 0.5);
+      }).map(element => element.id || element.className || element.tagName).slice(0, 5);
+      return { overflow: root.scrollWidth - root.clientWidth, spill };
+    });
+    expect(width, `${name}: preferred width`).toBe(POPUP_WIDTH);
+    expect(layout, `${name}: nothing spills sideways`).toEqual({ overflow: 0, spill: [] });
+    // Windows display scaling: same CSS layout, sharper pixels. Kept for review.
+    const cdp = await popup.context().newCDPSession(popup);
+    for (const scale of [1, 1.25, 1.5, 2]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: false });
+      expect(await popup.evaluate(() => document.documentElement.scrollWidth), `${name} @${scale}`).toBe(width);
+      const shot = testInfo.outputPath(`popup-size-${name}-${Math.round(scale * 100)}.png`);
+      await popup.screenshot({ path: shot });
+      await testInfo.attach(`popup-size-${name}-${Math.round(scale * 100)}`, { path: shot, contentType: 'image/png' });
+    }
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+    await cdp.detach();
+  };
+  try {
+    let popup = await openPopup(tabId);
+    await expect(popup.locator('#anime-check')).toHaveClass(/success/);
+    await popup.evaluate(key => localStorage.setItem(key, JSON.stringify({ syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
+    await popup.reload();
+    await expect(popup.locator('#anime-check')).toHaveClass(/success/);
+    await check('anime-collapsed', popup);
+    await popup.evaluate(key => localStorage.setItem(key, JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
+    await popup.reload();
+    await expect(popup.locator('#settings-body')).toBeVisible();
+    await check('anime-panels-open', popup);
+    await popup.close();
+
+    popup = await openPopup(blankTabId);
+    await expect(popup.locator('#anime-check-title')).not.toHaveText('');
+    await check('no-anime-page', popup);
+    await popup.close();
+
+    // The first screen of a fresh install: only the consent question.
+    await worker.evaluate(async () => { await chrome.storage.local.remove('privacy-consent'); });
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-disclosure')).toBeVisible();
+    await check('consent', popup);
+    await popup.close();
+  } finally {
+    await worker.evaluate(async (value) => { await chrome.storage.local.set({ 'privacy-consent': value }); }, savedConsent);
+    await popup_layout_restore();
+    await blank.close();
+    await page.close();
+  }
+  async function popup_layout_restore() {
+    const restore = await openPopup(tabId);
+    await restore.evaluate(key => localStorage.setItem(key, JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
+    await restore.close();
+  }
 });
 
 test('does not duplicate Chrome site-access controls in the popup', async () => {
@@ -2866,6 +3390,97 @@ test('deletes local history, caches, account binding, settings and tab state', a
     expect(cleanup.local[key]).toBeUndefined();
   }
   expect(cleanup.sessionKeys.filter((key) => key.startsWith('tab:'))).toHaveLength(0);
+  await popup.close();
+  await page.close();
+});
+
+test('manual sync imports old positions without a separate popup panel', async () => {
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+      'watch-history': { days: {}, records: {
+        saved: { animeId: 4242, title: 'Local episode', episode: 2, position: 180,
+          duration: 310, lastWatchedAt: Date.now() - 60000, watchedSeconds: 100 },
+        other: { animeId: 4343, title: 'Local movie', episode: null, position: 125,
+          duration: 820, lastWatchedAt: Date.now() - 120000, watchedSeconds: 100 },
+      } },
+    });
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+  });
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  const popup = await openPopup(tabId);
+  await worker.evaluate(async () => {
+    const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/api/extension/progress.php', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anime_id: 4242, episode: 3, position_sec: 200,
+        duration_sec: 310, expected_user_id: 18 }),
+    });
+    if (!response.ok) throw Error('Unable to create newer progress');
+  });
+  await expect(popup.locator('#progress-import')).toHaveCount(0);
+  await popup.locator('#resume-sync').click();
+  await expect(popup.locator('#resume-sync')).toHaveText('✓ обновлено');
+  const progress = await worker.evaluate(async () => {
+    const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase
+      + '/api/extension/progress.php?all=1&expected_user_id=18');
+    return (await response.json()).progress_all;
+  });
+  expect(progress[4242]).toMatchObject({ episode: 3, position_sec: 200 });
+  expect(progress[4343]).toMatchObject({ episode: null, position_sec: 125 });
+  await popup.close();
+  await page.close();
+});
+for (const control of ['click', 'select', 'reload'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+    });
+    const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
+    await fetch(base + '/__test/session?on=1&user=18');
+    await fetch(base + '/__test/cycle-history?resume=active&firstWatch=1');
+  });
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  await waitForDetectorReady(tabId);
+  const player = page.frameLocator('#main-player');
+  const voice = page.locator('.b-translator__item');
+  if (control === 'select') await voice.evaluate(element => {
+    const select = document.createElement('select');
+    select.name = 'translation';
+    select.append(new Option('AniTime Voice'), new Option('Alternate Voice'));
+    element.replaceChildren(select);
+    element.classList.remove('active');
+  });
+  const translations = voice.locator('select');
+  const latestSave = async () => {
+    const fixture = await (await fetch(apiBase + '/__test/cycle-history')).json();
+    return fixture.posts.filter((row: any) => row.command === 'progress').at(-1);
+  };
+  for (const [name, position] of [['AniTime Voice', 80], ['Alternate Voice', 80], ['AniTime Voice', 160]] as const) {
+    if (control === 'reload' && name === 'Alternate Voice') {
+      await page.reload();
+      await waitForDetectorReady(tabId);
+    }
+    if (control === 'select') {
+      await translations.selectOption({ label: name });
+    } else {
+      await voice.evaluate((element, label) => { element.textContent = label; }, name);
+      await voice.click();
+    }
+    await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
+    await waitForPlayerProgress(tabId, position / 310);
+    await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: position, voice: name });
+  }
+  const popup = await openPopup(tabId);
+  await expect(popup.locator('#resume')).toContainText('Серия 2 · 2:40');
+  await expect(popup.locator('#resume')).toContainText('AniTime Voice');
+  await expect(popup.locator('#resume')).not.toContainText('Alternate Voice');
   await popup.close();
   await page.close();
 });

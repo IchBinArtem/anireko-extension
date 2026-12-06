@@ -5,7 +5,8 @@
     if (action === 'history-command') {
       const command = { command: input.command, command_id: input.command_id, expected_version: input.expected_version };
       if (input.command !== 'start') command.cycle_id = input.cycle_id;
-      if (input.command === 'progress' || input.command === 'complete') {
+      if (input.command === 'progress' || input.command === 'complete'
+        || (input.command === 'start' && Object.hasOwn(input, 'position_sec'))) {
         // PHP /usD includes dotall: LF is valid. Reject only invalid UTF-8
         // equivalents (unpaired surrogates), never repair the original voice.
         if (input.voice !== null && Array.from(input.voice).some((character) => {
@@ -14,6 +15,7 @@
           })) throw new Error('history_hash_invalid');
         Object.assign(command, { episode: input.episode, position_sec: input.position_sec,
           duration_sec: input.duration_sec, voice: input.voice });
+        if (input.finish === true) command.finish = true;
       }
       return JSON.stringify({ history_id: input.history_id, anime_id: input.anime_id,
         expected_effective_anime_id: input.expected_effective_anime_id,
