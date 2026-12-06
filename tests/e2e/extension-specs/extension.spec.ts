@@ -3433,6 +3433,77 @@ test('manual sync imports old positions without a separate popup panel', async (
   await popup.close();
   await page.close();
 });
+test('disabling account sync keeps anime and live progress visible on a new page', async () => {
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({
+      'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+    });
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
+  });
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  await waitForDetectorReady(tabId);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
+  await waitForPlayerProgress(tabId, 80 / 310);
+  const popup = await openPopup(tabId);
+  await expect(popup.locator('#sync-status')).toContainText('включена');
+  await popup.locator('#auto-mark').uncheck();
+  await expect(popup.locator('#sync-status')).toContainText('выключена');
+  await popup.close();
+  await page.close();
+
+  const next = await context.newPage();
+  await next.goto(`${siteBase}/anime.html`);
+  const nextId = await extensionTabId(`${siteBase}/anime.html`);
+  await waitForDetectorReady(nextId);
+  await setSyntheticPlayback(next.frameLocator('#main-player'), '#main-video', { currentTime: 160, paused: false });
+  await waitForPlayerProgress(nextId, 160 / 310);
+  const localPopup = await openPopup(nextId);
+  await expect(localPopup.locator('#sync-status')).toContainText('выключена');
+  await expect(localPopup.locator('#title')).toBeVisible();
+  await expect(localPopup.locator('#title')).toHaveText('Расхититель гробниц');
+  await expect(localPopup.locator('#episode')).toHaveText('Серия 2');
+  await expect(localPopup.locator('#player-check')).toHaveClass(/success/);
+  await expect(localPopup.locator('#progress-time')).toHaveText('2:40 / 5:10');
+  await localPopup.close();
+  await next.close();
+});
+
+test('clean extension storage tracks locally after privacy consent without an account', async () => {
+  const consent = await worker.evaluate(async () => {
+    const stored = await chrome.storage.local.get('privacy-consent');
+    await chrome.storage.local.clear();
+    await chrome.storage.session.clear();
+    (globalThis as any).AniRekoTestHooks.resetVolatileCaches();
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=0');
+    return stored['privacy-consent'];
+  });
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    await page.goto(`${siteBase}/anime.html`);
+    const tabId = await extensionTabId(`${siteBase}/anime.html`);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-disclosure')).toBeVisible();
+    await expect(popup.locator('#anime-check')).toBeHidden();
+    await Promise.all([popup.waitForEvent('close'), popup.locator('#privacy-accept').click()]);
+    await waitForDetectorReady(tabId);
+    await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 160, paused: false });
+    await waitForPlayerProgress(tabId, 160 / 310);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#title')).toBeVisible();
+    await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
+    await expect(popup.locator('#episode')).toHaveText('Серия 2');
+    await expect(popup.locator('#player-check')).toHaveClass(/success/);
+    await expect(popup.locator('#progress-time')).toHaveText('2:40 / 5:10');
+  } finally {
+    await popup?.close();
+    await page.close();
+    await worker.evaluate(value => chrome.storage.local.set({ 'privacy-consent': value }), consent);
+  }
+});
+
 for (const control of ['click', 'select', 'reload'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
@@ -3482,5 +3553,38 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
   await expect(popup.locator('#resume')).toContainText('AniTime Voice');
   await expect(popup.locator('#resume')).not.toContainText('Alternate Voice');
   await popup.close();
+  if (control === 'click') {
+    await page.reload();
+    await expect(page.locator('[data-anireko-resume-hint]')).toBeVisible();
+    await expect.poll(async () => (await storedTabState(tabId))?.resumeAtOpen)
+      .toMatchObject({ episode: 2, position: 160, voice: 'AniTime Voice' });
+  }
   await page.close();
+  if (control !== 'click') return;
+
+  // Model reinstall by dropping extension storage while retaining the account's
+  // server state, then grant consent and rebind through the popup.
+  await worker.evaluate(async () => {
+    await (globalThis as any).AniRekoTestHooks.resetLocalStorage();
+    await chrome.storage.local.remove('privacy-consent');
+    await chrome.storage.session.clear();
+    (globalThis as any).AniRekoTestHooks.resetVolatileCaches();
+  });
+  const restoredPage = await context.newPage();
+  await restoredPage.goto(`${siteBase}/anime.html`);
+  const restoredId = await extensionTabId(`${siteBase}/anime.html`);
+  let restoredPopup = await openPopup(restoredId);
+  try {
+    await expect(restoredPopup.locator('#privacy-disclosure')).toBeVisible();
+    await restoredPopup.evaluate(key => localStorage.removeItem(key), POPUP_LAYOUT_KEY);
+    await Promise.all([restoredPopup.waitForEvent('close'), restoredPopup.locator('#privacy-accept').click()]);
+    await waitForDetectorReady(restoredId);
+    restoredPopup = await openPopup(restoredId);
+    await restoredPopup.locator('#sync-prompt-enable').click();
+    await expect(restoredPopup.locator('#resume')).toContainText('Серия 2 · 2:40');
+    await expect(restoredPopup.locator('#resume')).toContainText('AniTime Voice');
+  } finally {
+    await restoredPopup.close();
+    await restoredPage.close();
+  }
 });
