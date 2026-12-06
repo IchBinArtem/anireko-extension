@@ -2905,6 +2905,8 @@ function closeProgressIdentity(event) {
     player.playerInstanceId, player.mediaGeneration, player.episode, Math.round(player.duration)]);
 }
 
+const pendingWatchedProgress = new WeakMap();
+
 async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(), event = captureProgressEvent(state), cycleCapture = null, natural = null) {
   if (!progressEventCurrent(event, writeBinding)) return;
   const match = event.match;
@@ -2916,6 +2918,10 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   const sync = state.progressSync || {};
   const key = `${match.animeId}:${player.episode ?? 'full'}`;
   const voice = player.voice || event.topVoice || event.recognition?.voice || null;
+  const pendingWatched = pendingWatchedProgress.get(state);
+  const retryWatched = player.watched && pendingWatched?.revision === writeBinding.revision
+    && pendingWatched.identity === closeProgressIdentity(event);
+  urgent ||= retryWatched;
   const skipProgressUpload = !urgent || (sync.key === key && sync.position === Math.round(player.currentTime)
     && (sync.voice ?? null) === voice);
   const position = Math.round(player.currentTime);
@@ -2976,8 +2982,10 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   if (cycleCapture) {
     if (skipProgressUpload && cycleCapture.intent.request.command === 'progress') return;
     try {
-      if (await deliverCapturedCycle(cycleCapture, event, writeBinding, syncAccount.userId)
-        && progressEventCurrent(event, writeBinding)) state.progressSync = { key, at: now, position, voice };
+      if (await deliverCapturedCycle(cycleCapture, event, writeBinding, syncAccount.userId)) {
+        if (retryWatched && pendingWatchedProgress.get(state) === pendingWatched) pendingWatchedProgress.delete(state);
+        if (progressEventCurrent(event, writeBinding)) state.progressSync = { key, at: now, position, voice };
+      }
     } catch {
       if (progressEventCurrent(event, writeBinding)) state.syncWriteFailed = true;
     }
@@ -2998,6 +3006,10 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
 }
 function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), liveState = state, previousPlayer = null) {
   let event = captureProgressEvent(state, liveState);
+  if (urgent && event.player?.watched && !previousPlayer?.watched) {
+    const identity = closeProgressIdentity(event);
+    if (identity) pendingWatchedProgress.set(state, { identity, revision: writeBinding.revision });
+  }
   const natural = naturalWatchInterval(event, previousPlayer, writeBinding);
   const refreshOnEnd = event.player?.ended === true && event.player.reason === 'ended'
     && event.player.watched && AniRekoAutoMark.needsMetadataRefresh(event.match, event.player.episode);

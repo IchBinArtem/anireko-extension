@@ -2890,6 +2890,54 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   await page.close();
 });
 
+for (const refreshBeforeWatched of [false, true]) {
+  test(`uploads watched crossing and cross-origin tab close (refresh: ${refreshBeforeWatched})`, async () => {
+    await worker.evaluate(async () => {
+      await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
+      const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
+      await fetch(base + '/__test/session?on=1&user=18');
+      await fetch(base + '/__test/cycle-history?resume=active&firstWatch=1');
+    });
+    const page = await context.newPage();
+    try {
+      const url = `${siteBase}/anime.html`;
+      await page.goto(url);
+      const tabId = await extensionTabId(url);
+      await waitForDetectorReady(tabId);
+      const iframe = page.locator('#main-player');
+      expect(new URL((await iframe.getAttribute('src'))!, url).origin).not.toBe(new URL(url).origin);
+      const currentOnServer = async () =>
+        (await (await fetch(apiBase + '/__test/cycle-history')).json()).current;
+      expect(await currentOnServer()).toMatchObject({ episode: 1, position_sec: 1371, kind: 'watching' });
+      const playAt = async (position: number) => {
+        await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: position, paused: false });
+        await waitForPlayerProgress(tabId, position / 310);
+      };
+      await playAt(200);
+      expect((await storedTabState(tabId))?.player).toMatchObject({ playing: true, watched: false });
+      // A worker restart or history refresh can leave no prepared capability
+      // when the first watched observation arrives.
+      if (refreshBeforeWatched) await worker.evaluate(() => (globalThis as any).invalidateWatchController());
+      await playAt(260);
+      await expect.poll(async () => (await storedTabState(tabId))?.player?.watched).toBe(true);
+      await expect.poll(currentOnServer, { timeout: 10_000 }).toMatchObject({
+        episode: 2, position_sec: refreshBeforeWatched ? expect.any(Number) : 260,
+      });
+      const watched = await currentOnServer();
+      expect(watched.position_sec).toBeGreaterThanOrEqual(260);
+      await playAt(280);
+      expect((await storedTabState(tabId))?.player).toMatchObject({ playing: true, watched: true });
+      await expect.poll(() => worker.evaluate(async (id) => {
+        const key = 'tab-close-progress:' + id;
+        return (await chrome.storage.session.get(key))[key]?.request.position_sec;
+      }, tabId)).toBe(280);
+      expect(await currentOnServer()).toEqual(watched);
+      await page.close();
+      await expect.poll(currentOnServer).toMatchObject({ episode: 2, position_sec: 280, cycle_id: watched.cycle_id });
+    } finally { await page.close(); }
+  });
+}
+
 test('writes ordered positions to one cycle and saves the attested live position on tab close', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });

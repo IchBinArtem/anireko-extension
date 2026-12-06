@@ -1393,7 +1393,7 @@
         };
       }
     }
-    if (!playing && !cycleOwned && !resume) {
+    if (!playing && (!cycleOwned || Number.isFinite(resume?.at))) {
       const titleKey = String(recognition.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
       const records = Object.entries(stored['watch-history']?.records || {})
         .filter(([recordKey, record]) => confirmedAnimeId !== null
@@ -1403,7 +1403,11 @@
         .map(([, record]) => record)
         .filter((record) => Number.isFinite(record.position) && record.position > 0);
       const last = records.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
-      if (last) {
+      const sameObservation = resume && last?.episode === resume.episode
+        && Math.round(last.position) === resume.position && (last.voice || null) === resume.voice
+        && Math.floor(last.lastWatchedAt / 1000) * 1000 === resume.at;
+      if (last && (!resume || (Number.isFinite(last.lastWatchedAt)
+        && last.lastWatchedAt > (Number.isFinite(resume.at) ? resume.at : 0) && !sameObservation))) {
         resume = {
           episode: last.episode,
           position: last.position,

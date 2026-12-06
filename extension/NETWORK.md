@@ -96,8 +96,11 @@ requires a new play for that account/title. This guard is local, never uploaded.
 Original retry/settlement revokes pre-command cycle capabilities; its receipt is
 not publication of current-document state, which requires an explicit fresh read.
 Ordinary playback checkpoints update local watch history without posting a playhead
-on a timer. Pause, native media end, page exit, player replacement and tab close can
-flush a verified position. Consecutive boundaries at the same saved position share
+on a timer. Crossing the watched threshold, pause, native media end, page exit,
+player replacement and tab close can flush a verified position. If the cycle
+binding is unavailable at the watched transition, the next verified observation
+of the same player and episode can flush it after the binding is ready.
+Consecutive boundaries at the same saved position share
 one upload. Automatic start, resume and completion retain their own evidence checks.
 Pending commands retry their exact original UUID/body/CAS on eligible playback or popup
 events after a persisted delay, with exponential backoff from five minutes to six hours

@@ -133,6 +133,25 @@ test('current active and sole paused cycle restore episode, position and voice w
   }
 });
 
+test('resume uses the newer local or server observation for the confirmed title', async () => {
+  const older = Date.parse('2026-10-04T12:00:00Z');
+  const newer = Date.parse('2026-10-06T12:00:00Z');
+  for (const cycleOwned of [false, true]) {
+    const watchProjection = cycleOwned ? cycleResumeProjection('active')
+      : { snapshot: { history_adopted: false } };
+    for (const at of [older, newer]) {
+      const resume = await renderCycleResume(watchProjection, {
+        bulk: { 101: { episode: 1, position_sec: 1371, watched_at: '2026-10-05T12:00:00Z' } },
+        records: {
+          'local::2': { ...history(101), episode: 2, lastWatchedAt: at },
+          'other::3': { ...history(202), lastWatchedAt: newer + 1 },
+        },
+      });
+      assert.match(resume.textContent, at === newer ? /^episodeLabel:2 · 10:00/ : /^episodeLabel:1 · 22:51/);
+    }
+  }
+});
+
 test('cycle position survives an absent or mismatched historical timestamp row', async () => {
   for (const mode of ['absent', 'voice', 'status', 'identity', 'invalidDate']) {
     const projection = cycleResumeProjection();

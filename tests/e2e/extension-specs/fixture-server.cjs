@@ -465,7 +465,7 @@ const server = http.createServer((request, response) => {
     if (settings.get('repair') === '1') cycleRepairEnabled = true;
     if (settings.get('lostAck') === '1') { cycleLoseNextAck = true; cycleLoseSettlementAck = true; }
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ posts: cyclePosts, settlementPosts: cycleSettlementPosts }));
+    response.end(JSON.stringify({ current: cycleCurrent, posts: cyclePosts, settlementPosts: cycleSettlementPosts }));
     return;
   }
   if (request.url.startsWith('/api/extension/history.php')) {
