@@ -259,6 +259,7 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 .resume-meta { display: block; margin-top: 2px; }
 .viewing-row-muted .viewing-position { color: var(--text-2); font-weight: 600; }
 .viewing-row-muted .viewing-icon { color: var(--text-3); background: var(--surface-3); }
+#watch-save-warning .viewing-label { color: var(--warn); font-weight: 600; }
 .ok { color: var(--success); }
 .warn { color: var(--warn); }
 

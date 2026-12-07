@@ -3173,7 +3173,7 @@ for (const refreshBeforeWatched of [false, true]) {
   });
 }
 
-test('playback reuses a fresh account and history and does not retry POST 403', async () => {
+test('playback reuses a fresh account and history and does not retry POST 403', async ({}, testInfo) => {
   const { page, tabId } = await localPopupPage();
   let reopened: Page | undefined;
   let popup: Page | undefined;
@@ -3212,11 +3212,19 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     expect((await popupReadGate('history')).reads).toBe(counts.history);
     await fetch(apiBase + '/__test/cycle-history?reject=0');
     popup = await openPopup(repeatId);
+    const warning = popup.locator('#watch-save-warning');
+    await expect(warning).toBeVisible();
+    await popup.locator('#anime-fields').screenshot({ path: testInfo.outputPath('save-rejected.png') });
+    expect(await posts()).toBe(1);
+    expect((await popupReadGate('session')).reads).toBe(counts.session);
+    expect((await popupReadGate('history')).reads).toBe(counts.history);
     await openSettings(popup);
     await popup.locator('#resume-sync').click();
     await expect.poll(async () => (await (await fetch(apiBase + '/__test/cycle-history')).json()).posts.length).toBe(1);
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'])).toBeUndefined();
+    await expect(warning).toBeHidden();
+    await popup.locator('#anime-fields').screenshot({ path: testInfo.outputPath('save-recovered.png') });
   } finally { await popup?.close(); await reopened?.close(); await page.close(); }
 });
 

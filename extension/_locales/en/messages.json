@@ -92,6 +92,8 @@
   "loginOnSite": { "message": "Sign in on the website" },
   "syncButton": { "message": "⟳ sync" },
   "syncButtonTitle": { "message": "Get progress from other devices" },
+  "watchNotSaved": { "message": "Not saved on the website" },
+  "watchNotSavedHint": { "message": "Use Sync in Settings to retry." },
   "syncDescription": { "message": "Sync with AniReko: watching status and episode progress (episode, position, voice track)" },
   "privacyShort": { "message": "Privacy" },
   "deleteLocalData": { "message": "Delete local data" },

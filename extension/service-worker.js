@@ -1765,10 +1765,12 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
         await setSession(binding, { [`watch-init-rejected:${commandEvent.tabId}`]: {
           documentId: commandEvent.topDocumentId, navigationToken: commandEvent.navigationToken,
           episode: commandEvent.player?.episode ?? null, revision: binding.revision,
+          userId: capability.userId, animeId: commandEvent.match.animeId,
         } });
         console.warn('AniReko history initialization rejected', response.status);
       }
       if (!response.ok) return response;
+      await removeSession(binding, `watch-init-rejected:${commandEvent.tabId}`);
     } else {
       const lineage = intent.request.command === 'complete'
         ? await watchMediaLineage(commandEvent, binding, intent.request.episode, intent.request.duration_sec) : null;
@@ -3511,7 +3513,6 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
   const event = captureProgressEvent(state);
   if (liveUsable && (event.playerReference !== livePlayer || !progressEventCurrent(event, writeBinding))) return noWrite;
   if (!await verifyWatchDocument(event, writeBinding)) return noWrite;
-  await removeSession(writeBinding, `watch-init-rejected:${event.tabId}`);
   const trust = await trustedWriteContext(event);
   if (!trust.ok) {
     state.syncDeniedReason = trust.reason;
@@ -4372,6 +4373,34 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return bindPopupAnime(message, writeBinding);
     case 'popup-unbind-anime':
       return unbindPopupAnime(message, writeBinding);
+    case 'popup-watch-save-status': {
+      const state = stateByTab[String(message.tabId)];
+      const animeId = state?.match?.animeId;
+      if (!confirmedAnimeMatch(state?.match) || animeId !== message.animeId) return null;
+      const event = captureProgressEvent(state);
+      const initKey = `watch-init-rejected:${event.tabId}`;
+      const journalKey = AniRekoWatchCommandJournal.key;
+      const [local, session] = await Promise.all([
+        chrome.storage.local.get(['auto-mark', SYNC_ACCOUNT_KEY, WATCH_RECOVERY_KEY, journalKey]),
+        chrome.storage.session.get([POPUP_SESSION_KEY, initKey]),
+      ]);
+      const userId = local[SYNC_ACCOUNT_KEY]?.id;
+      if (!watchDocumentCurrent(event, writeBinding) || !stateMatchesLatestReceipt(event.tabId, state)
+        || !await privacyConsentAccepted() || local['auto-mark'] !== true
+        || !Number.isSafeInteger(userId) || userId < 1 || userId !== message.expectedUserId
+        || session[POPUP_SESSION_KEY]?.user?.id !== userId
+        || !watchDocumentCurrent(event, writeBinding)) return null;
+      const rejection = local[WATCH_RECOVERY_KEY];
+      const pending = local[journalKey]?.request;
+      const init = session[initKey];
+      return { rejected: Boolean(
+        ((rejection?.rejected === 400 || rejection?.rejected === 403)
+          && rejection.commandId === pending?.command_id
+          && pending.expected_user_id === userId && pending.anime_id === animeId)
+        || (init?.userId === userId && init.animeId === animeId && init.revision === writeBinding.revision
+          && init.documentId === event.topDocumentId && init.navigationToken === event.navigationToken)
+      ) };
+    }
     case 'popup-sync-current': {
       await currentSessionInfo(true, writeBinding);
       requireLocalWrite(writeBinding);

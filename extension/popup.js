@@ -1250,7 +1250,25 @@
       if (watchHistoryOffline) await renderResume(false);
     }
   }
+  const saveWarning = document.getElementById('watch-save-warning');
+  let saveWarningRequest = 0;
+  async function renderWatchSaveWarning() {
+    const request = ++saveWarningRequest;
+    if (!syncAccountActive || match?.status !== 'ok') {
+      saveWarning.hidden = true;
+      return;
+    }
+    const result = await requestBackground('popup-watch-save-status', {
+      tabId: tab?.id, animeId: Number(match.animeId), expectedUserId: currentUserId,
+    }).catch(() => null);
+    if (request === saveWarningRequest) saveWarning.hidden = result?.rejected !== true;
+  }
   chrome.storage.onChanged.addListener((changes, area) => {
+    if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1']
+      || changes['auto-mark'] || changes['sync-account']))
+      || (area === 'session' && (changes[`watch-init-rejected:${tab?.id}`] || changes['popup-session-info-v1']))) {
+      renderWatchSaveWarning();
+    }
     const snapshotChange = changes[`popup-history:${currentUserId}:${match?.animeId}`];
     if (area === 'local' && snapshotChange?.oldValue && snapshotChange.newValue?.snapshot?.readiness === 'ready'
       && Date.now() - snapshotChange.oldValue.fetchedAt >= 24 * 60 * 60_000 && syncAccountActive) {
@@ -1261,6 +1279,7 @@
       renderWatchCycle().then(() => renderResume(false)).catch(() => {});
     }
   });
+  renderWatchSaveWarning();
   renderWatchCycle().then(() => renderResume(false)).catch(() => {});
 
   async function loadResumeBulk(force) {

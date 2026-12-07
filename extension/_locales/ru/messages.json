@@ -92,6 +92,8 @@
   "loginOnSite": { "message": "Войти на сайте" },
   "syncButton": { "message": "⟳ синхронизировать" },
   "syncButtonTitle": { "message": "Подтянуть прогресс с других устройств" },
+  "watchNotSaved": { "message": "Не сохранено на сайте" },
+  "watchNotSavedHint": { "message": "Повторить можно через «Синхронизировать» в настройках." },
   "syncDescription": { "message": "Синхронизация с AniReko: статус «смотрю» и прогресс серий (серия, позиция, озвучка)" },
   "privacyShort": { "message": "Конфиденциальность" },
   "deleteLocalData": { "message": "Удалить локальные данные" },
