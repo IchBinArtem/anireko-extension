@@ -47,7 +47,7 @@
   function bindDisclosure(toggleIds, containerId, preference, defaultOpen) {
     const toggles = toggleIds.map(id => document.getElementById(id));
     const container = document.getElementById(containerId);
-    let open = typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
+    let open = preference && typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
     const apply = () => {
       if (open) container.classList.remove('collapsed');
       else container.classList.add('collapsed');
@@ -56,7 +56,7 @@
     const setOpen = (value, persist) => {
       open = value;
       apply();
-      if (persist) {
+      if (persist && preference) {
         layout[preference] = open;
         try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* view state only */ }
       }
@@ -68,7 +68,7 @@
     return { reveal() { setOpen(true, false); } };
   }
   bindDisclosure(['activity-toggle'], 'stats-card', 'activity', false);
-  const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', 'settings', false);
+  const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', null, false);
   // First popup after sign-in asks once whether to sync; the answer is kept
   // with the layout so the question never comes back on its own.
   // The popup reloads itself whenever the tab's page state changes, and the
@@ -275,7 +275,6 @@
       diagnosticsSetting.disabled = true;
       diagnosticsError.textContent = t('diagnosticsSaveFailed');
       diagnosticsError.hidden = false;
-      settingsDisclosure.reveal();
     }
   }
   chrome.storage.onChanged.addListener((changes, area) => {
