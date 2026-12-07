@@ -3114,7 +3114,7 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
       }) as typeof chrome.storage.local.get;
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       chrome.runtime.sendMessage = ((message: { type: string }) => {
-        if (message.type === 'popup-watch-save-status') return Promise.resolve({ rejected });
+        if (message.type === 'popup-watch-save-status') return Promise.resolve({ rejected, episode: hasLive ? 5 : null });
         if (message.type === 'popup-watch-history') return Promise.resolve({ ok: false, status: 503 });
         return send(message);
       }) as typeof chrome.runtime.sendMessage;
@@ -3136,6 +3136,10 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
         const rows = popup.locator('#anime-fields > .viewing-row:not([hidden])');
         await expect.poll(() => rows.evaluateAll(items => items.map(item => item.id)), { message: name })
           .toEqual(expected);
+        if (rejected === 'yes') {
+          await expect(popup.locator('#watch-save-label')).toHaveText(live === 'yes'
+            ? 'Серия 5 не сохранена на сайте' : 'Просмотр не сохранён на сайте');
+        }
         expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
         await popup.locator(expected.length ? '#anime-fields' : '#player-check')
           .screenshot({ path: path.join(folder, name + '.png') });
@@ -3285,6 +3289,7 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     popup = await openPopup(repeatId);
     const warning = popup.locator('#watch-save-warning');
     await expect(warning).toBeVisible();
+    await expect(popup.locator('#watch-save-label')).toHaveText('Серия 2 не сохранена на сайте');
     const folder = path.join(path.dirname(testInfo.outputDir), 'viewing-matrix');
     fs.mkdirSync(folder, { recursive: true });
     await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-rejected.png') });

@@ -4398,13 +4398,15 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       const rejection = local[WATCH_RECOVERY_KEY];
       const pending = local[journalKey]?.request;
       const init = session[initKey];
-      return { rejected: Boolean(
-        ((rejection?.rejected === 400 || rejection?.rejected === 403)
-          && rejection.commandId === pending?.command_id
-          && pending.expected_user_id === userId && pending.anime_id === animeId)
-        || (init?.userId === userId && init.animeId === animeId && init.revision === writeBinding.revision
-          && init.documentId === event.topDocumentId && init.navigationToken === event.navigationToken)
-      ) };
+      const commandRejected = (rejection?.rejected === 400 || rejection?.rejected === 403)
+        && rejection.commandId === pending?.command_id
+        && pending.expected_user_id === userId && pending.anime_id === animeId;
+      const initializeRejected = init?.userId === userId && init.animeId === animeId
+        && init.revision === writeBinding.revision
+        && init.documentId === event.topDocumentId && init.navigationToken === event.navigationToken;
+      const episode = commandRejected ? pending.episode : initializeRejected ? init.episode : null;
+      return { rejected: Boolean(commandRejected || initializeRejected),
+        episode: Number.isSafeInteger(episode) && episode > 0 ? episode : null };
     }
     case 'popup-sync-current': {
       const session = await currentSessionInfo(true, writeBinding);

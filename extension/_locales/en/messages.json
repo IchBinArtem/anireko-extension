@@ -92,7 +92,11 @@
   "loginOnSite": { "message": "Sign in on the website" },
   "syncButton": { "message": "⟳ sync" },
   "syncButtonTitle": { "message": "Get progress from other devices" },
-  "watchNotSaved": { "message": "Not saved on the website" },
+  "watchNotSaved": { "message": "Viewing progress was not saved on the website" },
+  "watchEpisodeNotSaved": {
+    "message": "Episode $NUMBER$ was not saved on the website",
+    "placeholders": { "number": { "content": "$1" } }
+  },
   "watchSaveRetry": { "message": "Sync" },
   "watchSaveSignIn": { "message": "Sign in on the website with your own account" },
   "watchSaveForbidden": { "message": "The website rejected the save from this version of the extension" },

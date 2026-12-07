@@ -1298,6 +1298,10 @@
       readWatchSaveStatus(), chrome.storage.session.get(saveRetryKey).catch(() => ({})),
     ]);
     if (request !== saveWarningRequest || saveRetryBusy) return;
+    if (result?.rejected === true) {
+      document.getElementById('watch-save-label').textContent = Number.isSafeInteger(result.episode) && result.episode > 0
+        ? t('watchEpisodeNotSaved', String(result.episode)) : t('watchNotSaved');
+    }
     saveWarning.hidden = result?.rejected !== true;
     showSaveRetryState(storedRetry[saveRetryKey]);
   }

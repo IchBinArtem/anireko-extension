@@ -92,7 +92,11 @@
   "loginOnSite": { "message": "Войти на сайте" },
   "syncButton": { "message": "⟳ синхронизировать" },
   "syncButtonTitle": { "message": "Подтянуть прогресс с других устройств" },
-  "watchNotSaved": { "message": "Не сохранено на сайте" },
+  "watchNotSaved": { "message": "Просмотр не сохранён на сайте" },
+  "watchEpisodeNotSaved": {
+    "message": "Серия $NUMBER$ не сохранена на сайте",
+    "placeholders": { "number": { "content": "$1" } }
+  },
   "watchSaveRetry": { "message": "Синхронизировать" },
   "watchSaveSignIn": { "message": "Войдите на сайте под своим аккаунтом" },
   "watchSaveForbidden": { "message": "Сайт отклонил запись от этой версии расширения" },
