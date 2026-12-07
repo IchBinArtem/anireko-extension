@@ -3114,7 +3114,9 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
       }) as typeof chrome.storage.local.get;
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       chrome.runtime.sendMessage = ((message: { type: string }) => {
-        if (message.type === 'popup-watch-save-status') return Promise.resolve({ rejected, episode: hasLive ? 5 : null });
+        if (message.type === 'popup-watch-save-status') {
+          return Promise.resolve({ rejected, episode: params.has('movie') ? null : Number(params.get('unsavedEpisode')) });
+        }
         if (message.type === 'popup-watch-history') return Promise.resolve({ ok: false, status: 503 });
         return send(message);
       }) as typeof chrome.runtime.sendMessage;
@@ -3124,7 +3126,9 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
     for (const live of ['no', 'yes']) for (const resume of ['none', 'same', 'other']) {
       for (const launch of ['none', 'same', 'other']) for (const rejected of ['no', 'yes']) {
         const name = `live-${live}_resume-${resume}_launch-${launch}_rejected-${rejected}`;
-        const params = new URLSearchParams({ tabId: String(tabId), live, resume, launch, rejected });
+        const unsavedEpisode = live === 'yes' || resume === 'same' || launch === 'same' ? '4'
+          : resume === 'other' ? '2' : launch === 'other' ? '3' : '4';
+        const params = new URLSearchParams({ tabId: String(tabId), live, resume, launch, rejected, unsavedEpisode });
         await popup.goto(`chrome-extension://${extensionId}/popup.html?${params}`);
         await expect(popup.locator('#watch-current')).toBeVisible();
         const expected = [
@@ -3137,14 +3141,16 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
         await expect.poll(() => rows.evaluateAll(items => items.map(item => item.id)), { message: name })
           .toEqual(expected);
         if (rejected === 'yes') {
-          await expect(popup.locator('#watch-save-label')).toHaveText(live === 'yes'
-            ? 'Серия 5 не сохранена на сайте' : 'Просмотр не сохранён на сайте');
+          await expect(popup.locator('#watch-save-label')).toHaveText(`Серия ${unsavedEpisode} не сохранена на сайте`);
         }
         expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
         await popup.locator(expected.length ? '#anime-fields' : '#player-check')
           .screenshot({ path: path.join(folder, name + '.png') });
       }
     }
+    await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&rejected=yes&movie=1&resume=none&launch=none`);
+    await expect(popup.locator('#watch-save-label')).toHaveText('Просмотр не сохранён на сайте');
+    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'movie-rejected.png') });
   } finally { await popup.close(); await page.close(); }
 });
 
@@ -3281,6 +3287,13 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await reopened.goto(url);
     const repeatId = await extensionTabId(url);
     await waitForDetectorReady(repeatId);
+    popup = await openPopup(repeatId);
+    await expect(popup.locator('#playback-row')).toBeHidden();
+    await expect(popup.locator('#watch-save-label')).toHaveText('Серия 2 не сохранена на сайте');
+    const folder = path.join(path.dirname(testInfo.outputDir), 'viewing-matrix');
+    fs.mkdirSync(folder, { recursive: true });
+    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-rejected-no-playback.png') });
+    await popup.close();
     await setSyntheticPlayback(reopened.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
     await waitForPlayerProgress(repeatId, 80 / 310);
     expect(await posts()).toBe(1);
@@ -3290,8 +3303,6 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     const warning = popup.locator('#watch-save-warning');
     await expect(warning).toBeVisible();
     await expect(popup.locator('#watch-save-label')).toHaveText('Серия 2 не сохранена на сайте');
-    const folder = path.join(path.dirname(testInfo.outputDir), 'viewing-matrix');
-    fs.mkdirSync(folder, { recursive: true });
     await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-rejected.png') });
     expect(await posts()).toBe(1);
     expect((await popupReadGate('session')).reads).toBe(counts.session);
