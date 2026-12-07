@@ -3171,9 +3171,10 @@ test('pauses sync when the site cookie switches to another account until explici
 
   popup.once('dialog', (dialog) => dialog.accept());
   await openSettings(popup);
-  await popup.locator('#auto-mark').click();
+  await Promise.all([popup.waitForEvent('domcontentloaded'), popup.locator('#auto-mark').click()]);
   await expect.poll(async () => worker.evaluate(async () =>
     (await chrome.storage.local.get('sync-account'))['sync-account']?.id)).toBe(953);
+  await popup.close();
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
       'auto-mark': true,
@@ -3181,7 +3182,6 @@ test('pauses sync when the site cookie switches to another account until explici
     });
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
   });
-  await popup.close();
   await page.close();
 });
 
@@ -3451,6 +3451,7 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   const tabId = await extensionTabId(`${siteBase}/anime.html`);
   const popup = await openPopup(tabId);
   await expect(popup.locator('#resume-hint-setting')).toBeChecked();
+  await openSettings(popup);
   await popup.locator('#resume-hint-option').click();
   await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
   await popup.close();
