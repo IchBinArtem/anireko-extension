@@ -264,7 +264,10 @@
   "settingsTitle": { "message": "Настройки" },
   "activityToggle": { "message": "Календарь" },
   "activityHint": { "message": "Выберите квадратик: дата и записанное время просмотра." },
-  "activityLegend": { "message": "Зелёный: <15 / 15–29 / 30–59 / 60+ мин. Пустая рамка: нет записи, не обязательно ноль." },
+  "activityLegend": { "message": "Интенсивность растёт от <15 до 15–29, 30–59 и 60+ мин. Пустая клетка означает, что в этом браузере нет данных о просмотре." },
+  "activityLess": { "message": "Меньше" },
+  "activityMore": { "message": "Больше" },
+  "activityFromAccount": { "message": "из аккаунта" },
   "activityUnknown": { "message": "Нет записи" },
   "activityEpisodesDetail": { "message": "Серии, которые в этот день смотрели хотя бы немного; открытая без просмотра серия не считается" }
 }

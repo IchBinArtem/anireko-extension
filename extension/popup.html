@@ -121,7 +121,18 @@
           <div class="activity-map" id="week-chart" data-i18n-aria-label="activityCalendarAria"></div>
           <p class="activity-detail" id="activity-detail" aria-live="polite" data-i18n="activityHint"></p>
           <div class="activity-entries" id="activity-entries"></div>
-          <p class="activity-legend" id="activity-legend" data-i18n="activityLegend"></p>
+          <div class="activity-legend" id="activity-legend">
+            <span data-i18n="activityLess"></span>
+            <span class="activity-swatch level-unknown" aria-hidden="true"></span>
+            <span class="activity-swatch level-1" aria-hidden="true"></span>
+            <span class="activity-swatch level-2" aria-hidden="true"></span>
+            <span class="activity-swatch level-3" aria-hidden="true"></span>
+            <span class="activity-swatch level-4" aria-hidden="true"></span>
+            <span data-i18n="activityMore"></span>
+            <span aria-hidden="true">·</span>
+            <span class="activity-swatch account-only" aria-hidden="true"></span>
+            <span data-i18n="activityFromAccount"></span>
+          </div>
         </div>
       </section>
       <p class="hint" id="hint" data-i18n="localHistoryHint"></p>

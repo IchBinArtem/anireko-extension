@@ -100,7 +100,7 @@ test('account bookmarks add neutral saved-progress details without creating loca
   assert.ok(cell.className.includes('level-unknown'));
   assert.ok(cell.className.includes('account-only'));
   assert.equal(get('today-time').textContent, 'activityUnknown');
-  assert.ok(get('activity-legend').textContent.includes('activityAccountLegend'));
+  assert.ok(get('activity-legend').title.includes('activityAccountLegend'));
   const entries = get('activity-entries').children;
   assert.equal(entries[0].textContent, 'activityAccountNote');
   assert.equal(entries[1].children[0].textContent, '<unsafe>');

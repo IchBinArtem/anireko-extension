@@ -527,7 +527,7 @@
     const days = AniRekoActivity.calendar(history, now, 12, accountDays);
     const hasAccountRecords = days.some(day => day.accountCount > 0);
     set('activity-heading', t(hasAccountRecords ? 'activityHeadingAccount' : 'activityHeading'));
-    set('activity-legend', t('activityLegend') + (hasAccountRecords ? ` ${t('activityAccountLegend')}` : ''));
+    document.getElementById('activity-legend').title = t('activityLegend') + ` ${t('activityAccountLegend')}`;
     const dayLabel = day => `${day.date.toLocaleDateString(dateLocale, { day: 'numeric', month: 'short', year: 'numeric' })} · ${day.seconds === null
       ? t('activityUnknown') : t('minutesShort', String(Math.floor(day.seconds / 60)))}${day.accountCount > 0 ? ` · ${t('activityAccountSaved')}` : ''}`;
     const chart = document.getElementById('week-chart');

@@ -264,7 +264,10 @@
   "settingsTitle": { "message": "Settings" },
   "activityToggle": { "message": "Calendar" },
   "activityHint": { "message": "Select a square for its date and recorded watch time." },
-  "activityLegend": { "message": "Green: <15 / 15–29 / 30–59 / 60+ min. Empty outline: no record, not necessarily zero." },
+  "activityLegend": { "message": "Intensity increases from <15 to 15–29, 30–59, and 60+ min. An empty cell means this browser has no viewing data." },
+  "activityLess": { "message": "Less" },
+  "activityMore": { "message": "More" },
+  "activityFromAccount": { "message": "from account" },
   "activityUnknown": { "message": "No record" },
   "activityEpisodesDetail": { "message": "Episodes played at least briefly that day; an episode only opened is not counted" }
 }
