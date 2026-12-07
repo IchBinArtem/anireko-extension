@@ -282,6 +282,7 @@ async function localPopupPage(accountName = 'TestUser', cycleScenario = '') {
   const page = await context.newPage();
   await page.goto(`${siteBase}/anime.html`);
   const tabId = await extensionTabId(`${siteBase}/*`);
+  await waitForDetectorReady(tabId);
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: false });
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: true });
@@ -371,6 +372,11 @@ for (const scenario of ['same-episode', 'waiting', 'not-started'] as const) {
       const tabId = await extensionTabId(`${siteBase}/anime.html`);
       await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
       await expect.poll(async () => Boolean((await storedTabState(tabId))?.player)).toBe(true);
+      // The waiting card displays the player count. Both iframe detectors
+      // must report before taking a pixel-exact screenshot.
+      if (scenario !== 'same-episode') {
+        await expect.poll(async () => Object.keys((await storedTabState(tabId))?.players || {}).length).toBe(2);
+      }
       if (scenario === 'same-episode') {
         const frame = page.frameLocator('#main-player');
         await setSyntheticPlayback(frame, '#main-video', { currentTime: 121, paused: false });

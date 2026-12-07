@@ -120,6 +120,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         build = job_block(self.workflow, "verify-build")
         self.assertIn("    name: verify-build", build)
 
+    def test_feature_branches_are_checked_through_pull_requests(self) -> None:
+        header = self.workflow.split("jobs:", maxsplit=1)[0]
+        self.assertIn("  push:\n    branches: [main]\n", header)
+        self.assertIn('    tags: ["v*"]', header)
+        self.assertIn("github.event.pull_request.number || github.run_id", header)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", header)
+
     def test_dependabot_covers_actions_and_e2e_npm_dependencies(self) -> None:
         dependabot = DEPENDABOT.read_text(encoding="utf-8")
         self.assertIn("package-ecosystem: github-actions", dependabot)

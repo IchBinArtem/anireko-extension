@@ -3,7 +3,7 @@ name: Extension release
 on:
   pull_request:
   push:
-    branches: ['**']
+    branches: [main]
     paths:
       - "extension/**"
       - "tests/e2e/extension-specs/**"
@@ -22,6 +22,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify-popup-screenshots:
