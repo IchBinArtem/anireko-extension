@@ -3531,9 +3531,11 @@ test('asks once to enable sync after sign-in and the status line enables it dire
     await expect(popup.locator('#sync-status')).toContainText('выключена');
     await popup.screenshot({ path: testInfo.outputPath('sync-status-off-ru.png'), fullPage: true });
     expect(await boundUser()).toBeNull();
+    const sessionReadsBeforeEnable = (await popupReadGate('session')).reads;
     await popup.locator('#sync-status-action').click();
     await expect.poll(boundUser).toBe(18);
     await expect(popup.locator('#sync-status')).toContainText('включена');
+    expect((await popupReadGate('session')).reads).toBe(sessionReadsBeforeEnable + 1);
 
     // Answering «Включить синхронизацию» binds right away as well.
     await unbind();

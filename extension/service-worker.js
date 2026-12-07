@@ -4548,10 +4548,14 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           if (keys.length) await chrome.storage.session.remove(keys);
         }
         if (clearResume) await chrome.storage.local.remove('resume-sync-at');
-        await chrome.storage.session.remove(POPUP_SESSION_KEY);
-        sessionInfoCache = null;
-        sessionInfoExpiresAt = 0;
-        sessionInfoInFlight = null;
+        // Enabling sync just confirmed this account. Keep that session for
+        // the popup reload; the preference change still rotates write authority.
+        if (message.operation !== 'enable-sync') {
+          await chrome.storage.session.remove(POPUP_SESSION_KEY);
+          sessionInfoCache = null;
+          sessionInfoExpiresAt = 0;
+          sessionInfoInFlight = null;
+        }
       });
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
