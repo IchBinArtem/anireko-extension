@@ -216,6 +216,7 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 #player-check { margin-top: 10px; padding: 8px 10px 9px; row-gap: 0; border: 0; border-radius: 10px; background: var(--surface-2); }
 #player-check.waiting #player-check-title { color: var(--warn); }
 #player-check.success #player-check-title { color: var(--success); }
+#player-check-title { overflow-wrap: anywhere; }
 /* Waiting: the title already says it; the empty status row is noise. */
 #player-check.waiting > .check-copy > .playback-summary { display: none; }
 /* Playing: chips and the time row carry the episode and timing. */

@@ -158,6 +158,7 @@
   "animeNotConfirmedTitle": { "message": "Anime could not be confirmed" },
   "metadataTitleMissing": { "message": "No title was extracted from page metadata" },
   "playerReadyTitle": { "message": "Player fully connected" },
+  "nowWatching": { "message": "Now watching" },
   "playerWaitingTitle": { "message": "Player found — waiting for video" },
   "playerMissingTitle": { "message": "Player not found yet" },
   "episodeLabel": {

@@ -158,6 +158,7 @@
   "animeNotConfirmedTitle": { "message": "Не удалось подтвердить аниме" },
   "metadataTitleMissing": { "message": "Название не извлечено из метаданных" },
   "playerReadyTitle": { "message": "Плеер полностью подключён" },
+  "nowWatching": { "message": "Сейчас смотрю" },
   "playerWaitingTitle": { "message": "Плеер найден — ждём видео" },
   "playerMissingTitle": { "message": "Плеер пока не найден" },
   "episodeLabel": {

@@ -985,16 +985,18 @@
       && Number.isFinite(player.currentTime)
       && Number.isFinite(player.duration)
       && player.duration > 0;
+    const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
+    const playerHeading = [t('nowWatching'), episode == null ? null : t('episodeLabel', String(episode)),
+      displayVoice(value)].filter(Boolean).join(' · ');
     setCheck(
       'player-check',
       playerReady ? 'success' : playerFound ? 'waiting' : 'pending',
       playerReady ? '✓' : playerFound ? '▶' : '·',
-      playerReady ? t('playerReadyTitle') : playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
+      playerReady ? playerHeading : playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
       playerReady
         ? `${player.episode != null ? t('episodeLabel', String(player.episode)) : t('movieUnmarked')} · ${t('minutesShort', String(Math.round(player.duration / 60)))} · ${t('timingReadable')}`
         : playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
     );
-    const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
     set('episode', episode != null ? t('episodeLabel', String(episode)) : t('episodeUnknown'));
     set('voice', displayVoice(value));
     // An empty voice is a placeholder dash; as a chip it would read as data.
@@ -1005,12 +1007,15 @@
     document.getElementById('player-count-label').textContent = playerCount
       ? ` ${t(`playerCount${pluralCategory(playerCount)}`)}`
       : '';
-    // Technical player details stay available on hover, not as visible text.
-    document.getElementById('player-check').title = player?.player
+    const technology = player?.player
       ? [player.player, playerCount ? countLabel('playerCount', playerCount) : null].filter(Boolean).join(' · ') : '';
+    document.getElementById('player-check').title = technology;
+    if (playerFound && !playerReady && technology) {
+      set('player-check-detail', `${t('playToReadTiming')} · ${technology}`);
+    }
     const rate = Number.isFinite(player?.playbackRate) ? player.playbackRate : 1;
     const rateSuffix = rate !== 1 ? ` ×${rate}` : '';
-    set('status', player?.watched ? t('statusWatched')
+    set('status', player?.watched ? `${t('statusWatched')}${rateSuffix}`
       : player?.playing ? `${t('statusWatching')}${rateSuffix}`
         : player?.playbackStarted ? `${t('statusPaused')}${rateSuffix}` : playerFound ? t('statusWaiting') : null);
     document.getElementById('status').className = `status-chip${player?.watched ? ' ok' : ''}`;
