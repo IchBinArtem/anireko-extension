@@ -235,7 +235,7 @@ function noteSessionIdentity(result) {
 
 async function currentSessionInfo(force = false, writeBinding = captureLocalWrite(), ttl = SESSION_INFO_TTL_MS) {
   requireLocalWrite(writeBinding);
-  if (!force && ttl === POPUP_SESSION_TTL_MS && !sessionInfoCache && !sessionInfoInFlight) {
+  if (!force && !sessionInfoCache && !sessionInfoInFlight) {
     const saved = (await chrome.storage.session.get(POPUP_SESSION_KEY))[POPUP_SESSION_KEY];
     requireLocalWrite(writeBinding);
     const age = Date.now() - saved?.fetchedAt;
@@ -269,7 +269,7 @@ async function currentSessionInfo(force = false, writeBinding = captureLocalWrit
   return pending;
 }
 
-async function activeSyncAccount(writeBinding = captureLocalWrite(), forceSession = true, ttl = SESSION_INFO_TTL_MS) {
+async function activeSyncAccount(writeBinding = captureLocalWrite(), forceSession = false, ttl = SESSION_INFO_TTL_MS) {
   if (!await privacyConsentAccepted()) return null;
   const stored = await chrome.storage.local.get(['auto-mark', SYNC_ACCOUNT_KEY]);
   const bound = stored[SYNC_ACCOUNT_KEY];
@@ -1302,16 +1302,23 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
   if (!isCurrent()) return null;
   let entry = watchHistoryReads.get(event.liveState);
   const sameBinding = watchHistoryBindingCurrent(entry, event, writeBinding, userId);
-  if (!sameBinding || (refresh && !entry.pending)) {
+  if (!sameBinding || (!entry.pending && (refresh || Date.now() - entry.fetchedAt >= POPUP_HISTORY_TTL_MS))) {
     entry = { userId, animeId: event.match.animeId, revision: writeBinding.revision,
       generation: watchControllerGeneration, refreshRevision: watchRefreshRevision,
       pageUrl: event.pageUrl, documentId: event.topDocumentId, navigationToken: event.navigationToken,
       sourceOrigin: event.sourceOrigin,
-      snapshot: null, pending: null };
+      snapshot: null, pending: null, fetchedAt: Date.now() };
     watchHistoryReads.set(event.liveState, entry);
     entry.pending = (async () => {
       try {
-        const response = await apiClient.request('history-read', {
+        const key = popupHistoryKey(userId, entry.animeId);
+        const saved = refresh ? null : (await chrome.storage.local.get(key))[key];
+        const age = Date.now() - saved?.fetchedAt;
+        const reuse = age >= 0 && age < POPUP_HISTORY_TTL_MS
+          && validWatchHistorySnapshot(saved.snapshot, userId, entry.animeId);
+        if (watchHistoryReads.get(event.liveState) !== entry
+          || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return;
+        const response = reuse ? { ok: true, status: 200, payload: saved.snapshot } : await apiClient.request('history-read', {
           anime_id: entry.animeId, expected_user_id: userId,
         });
         if (watchHistoryReads.get(event.liveState) !== entry
@@ -1322,7 +1329,8 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
           // Copy to prevent an async consumer or popup from changing admission.
           entry.snapshot = JSON.parse(JSON.stringify(response.payload));
           watchSnapshotRefreshRevisions.set(entry.snapshot, { generation: entry.generation, revision: entry.refreshRevision });
-          await savePopupHistory(writeBinding, userId, entry.animeId, entry.snapshot);
+          if (reuse) entry.fetchedAt = saved.fetchedAt;
+          else await savePopupHistory(writeBinding, userId, entry.animeId, entry.snapshot);
         }
       } catch { /* unavailable remains unknown, not an implicit legacy fallback */ }
       finally { entry.pending = null; }
@@ -1491,6 +1499,10 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
       }
       requireLocalWrite(binding);
       const response = await apiClient.request(action, request);
+      if (action !== 'history-read' && [401, 409].includes(response.status)) {
+        sessionInfoExpiresAt = 0;
+        await removeSession(binding, POPUP_SESSION_KEY).catch(() => {});
+      }
       if (action !== 'history-read' && (response.ok || response.status === 409
         || response.status === 0 || response.status >= 500)) {
         const original = action === 'history-settle' ? request.request : request;
@@ -1504,7 +1516,10 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
         await savePopupHistory(binding, request.expected_user_id, request.anime_id, response.payload).catch(() => {});
       }
       const commandId = action === 'history-settle' ? request.request?.command_id : request.command_id;
-      if (commandId && Number.isFinite(response?.retryAfterMs) && response.retryAfterMs > 0) {
+      if (commandId && action !== 'history-read' && [400, 403].includes(response.status)) {
+        await setLocal(binding, { [WATCH_RECOVERY_KEY]: { commandId, rejected: response.status } });
+        console.warn('AniReko history command rejected', response.status);
+      } else if (commandId && Number.isFinite(response?.retryAfterMs) && response.retryAfterMs > 0) {
         await rememberWatchRetryAfter(binding, commandId, response.retryAfterMs);
       }
       return response;
@@ -1746,6 +1761,13 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
     let updatedSnapshot = null;
     if (capability.command === 'initialize') {
       const response = await apiClient.request('history-initialize', { expected_user_id: capability.userId });
+      if (response.status === 400 || response.status === 403) {
+        await setSession(binding, { [`watch-init-rejected:${commandEvent.tabId}`]: {
+          documentId: commandEvent.topDocumentId, navigationToken: commandEvent.navigationToken,
+          episode: commandEvent.player?.episode ?? null, revision: binding.revision,
+        } });
+        console.warn('AniReko history initialization rejected', response.status);
+      }
       if (!response.ok) return response;
     } else {
       const lineage = intent.request.command === 'complete'
@@ -2506,8 +2528,8 @@ async function refreshAcknowledgedWatchProgress(binding, userId, animeId, comman
 
 // Recover only the original same-account intent, using the existing idempotent
 // journal. Persist admission before network so worker restarts cannot burst.
-function recoverPendingWatch(binding) {
-  if (watchRecoveryFlight || watchMutation || Date.now() < watchRecoveryCheckAt) return;
+function recoverPendingWatch(binding, episodeChange = null) {
+  if (watchRecoveryFlight || watchMutation || (!episodeChange && Date.now() < watchRecoveryCheckAt)) return;
   watchRecoveryCheckAt = Date.now() + 60_000;
   watchRecoveryFlight = (async () => {
     const journal = createWatchJournal(binding);
@@ -2523,6 +2545,17 @@ function recoverPendingWatch(binding) {
       if (watchMutation || !localWriteCurrent(binding)) return;
       const previous = stored[WATCH_RECOVERY_KEY];
       const now = Date.now();
+      if (previous?.commandId === commandId && previous.rejected) {
+        if (episodeChange && watchDocumentCurrent(episodeChange, binding)
+          && pending.request.anime_id === episodeChange.match.animeId
+          && pending.binding.document_id === episodeChange.topDocumentId
+          && pending.binding.navigation_token === episodeChange.navigationToken
+          && (await activeSyncAccount(binding))?.userId === pending.request.expected_user_id
+          && watchDocumentCurrent(episodeChange, binding)) {
+          await retryWatchCommand(binding, commandId);
+        }
+        return;
+      }
       if (!previous || previous.commandId !== commandId || !Number.isFinite(previous.nextAt)) {
         await setLocal(binding, { [WATCH_RECOVERY_KEY]: { commandId, nextAt: now + 60_000 } });
         return;
@@ -2983,6 +3016,17 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   if (!confirmedAnimeMatch(match)) return;
   if (!player?.playbackStarted || !Number.isFinite(player.currentTime)
     || !Number.isFinite(player.duration) || player.duration < 300) return;
+  const recovery = await chrome.storage.local.get([WATCH_RECOVERY_KEY, AniRekoWatchCommandJournal.key]);
+  const rejected = recovery[WATCH_RECOVERY_KEY];
+  if (rejected?.rejected
+    && rejected.commandId === recovery[AniRekoWatchCommandJournal.key]?.request?.command_id) return;
+  const initKey = `watch-init-rejected:${event.tabId}`;
+  const initRejection = (await chrome.storage.session.get(initKey))[initKey];
+  if (initRejection?.documentId === event.topDocumentId
+    && initRejection?.navigationToken === event.navigationToken
+    && initRejection?.revision === writeBinding.revision
+    && initRejection?.episode === (player.episode ?? null)) return;
+  if (!progressEventCurrent(event, writeBinding)) return;
   const now = Date.now();
   const sync = state.progressSync || {};
   const key = `${match.animeId}:${player.episode ?? 'full'}`;
@@ -3155,7 +3199,11 @@ function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), li
     .finally(() => {
       if (cycleCapture) watchCycleJournals.delete(cycleCapture.journal);
       if (progressSyncQueues.get(state) === queued) progressSyncQueues.delete(state);
-      if (event.player?.playbackStarted && localWriteCurrent(writeBinding)) recoverPendingWatch(writeBinding);
+      if (event.player?.playbackStarted && localWriteCurrent(writeBinding)) {
+        const episodeChange = previousPlayer?.episode != null && event.player.episode != null
+          && previousPlayer.episode !== event.player.episode && progressEventCurrent(event, writeBinding);
+        recoverPendingWatch(writeBinding, episodeChange ? event : null);
+      }
     });
   progressSyncQueues.set(state, queued);
   return queued;
@@ -3463,6 +3511,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
   const event = captureProgressEvent(state);
   if (liveUsable && (event.playerReference !== livePlayer || !progressEventCurrent(event, writeBinding))) return noWrite;
   if (!await verifyWatchDocument(event, writeBinding)) return noWrite;
+  await removeSession(writeBinding, `watch-init-rejected:${event.tabId}`);
   const trust = await trustedWriteContext(event);
   if (!trust.ok) {
     state.syncDeniedReason = trust.reason;
@@ -4324,14 +4373,24 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
     case 'popup-unbind-anime':
       return unbindPopupAnime(message, writeBinding);
     case 'popup-sync-current': {
+      await currentSessionInfo(true, writeBinding);
+      requireLocalWrite(writeBinding);
       const state = stateByTab[String(message.tabId)];
       const userId = Number(message.expectedUserId);
       const animeId = state?.match?.animeId;
       const key = Number.isSafeInteger(userId) && Number.isSafeInteger(animeId)
         ? popupHistoryKey(userId, animeId) : null;
       const before = key ? (await chrome.storage.local.get(key))[key]?.fetchedAt : null;
-      const result = await (message.confirmLegacyHistory === true
-        ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding));
+      const local = await chrome.storage.local.get([WATCH_RECOVERY_KEY, AniRekoWatchCommandJournal.key]);
+      const rejected = local[WATCH_RECOVERY_KEY];
+      const pending = local[AniRekoWatchCommandJournal.key]?.request;
+      const retry = rejected?.rejected && rejected.commandId === pending?.command_id
+        && pending.expected_user_id === userId && pending.anime_id === animeId
+        && (await activeSyncAccount(writeBinding))?.userId === userId
+        && await verifyWatchDocument(captureProgressEvent(state), writeBinding);
+      const result = retry ? await retryWatchCommand(writeBinding, pending.command_id)
+        : await (message.confirmLegacyHistory === true
+          ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding));
       const after = key ? (await chrome.storage.local.get(key))[key]?.fetchedAt : null;
       requireLocalWrite(writeBinding);
       return { ...result, payload: { ...result.payload, historyRefreshed: after != null && after !== before } };
@@ -4709,7 +4768,7 @@ async function flushTabProgress(tabId, writeBinding, removed) {
     if (account?.userId !== request.expected_user_id || watchMutation || !stillCurrent()) return;
     if (!live || live.generation !== watchControllerGeneration
       || !watchRequestRefreshCurrent(live.refreshRevision, request)) {
-      const snapshot = await readWatchHistory(event, writeBinding, account.userId, true, true);
+      const snapshot = await readWatchHistory(event, writeBinding, account.userId, false, true);
       const origin = snapshot?.origins?.find(row => row.history_id === request.history_id
         && row.anime_id === request.anime_id && row.state?.current?.cycle_id === request.cycle_id);
       if (snapshot?.readiness !== 'ready' || snapshot.foreground.cycle_id !== request.cycle_id
@@ -4753,7 +4812,7 @@ async function clearRemovedTab(tabId, writeBinding, id, storageKey, closeKey) {
   delete tabStateFlushAt[id];
   invalidateActionPresentation(tabId);
   if (localWriteCurrent(writeBinding)) {
-    await removeSession(writeBinding, [storageKey, closeKey]);
+    await removeSession(writeBinding, [storageKey, closeKey, `watch-init-rejected:${tabId}`]);
     const stored = await chrome.storage.session.get(null);
     const ownedStops = Object.keys(stored).filter(key => /^watch-manual-stop:\d+:\d+:\d+$/u.test(key)
       && key.endsWith(`:${tabId}`));

@@ -47,6 +47,8 @@ function releasePopupReads(kind) {
 let cycleHistoryEnabled = false;
 let cycleImportEmpty = false;
 let failCycleWrites = false;
+let rejectCycleWrites = false;
+let rejectedCyclePosts = 0;
 let cycleMovie = false;
 let cycleCompleted = 1;
 let lastCycleCompletion = null;
@@ -484,6 +486,7 @@ const server = http.createServer((request, response) => {
     const settings = new URL(request.url, 'http://localhost').searchParams;
     if (settings.has('empty')) cycleImportEmpty = true;
     if (settings.has('fail')) failCycleWrites = true;
+    if (settings.has('reject')) rejectCycleWrites = settings.get('reject') === '1';
     if (['active', 'paused'].includes(settings.get('resume'))) {
       cycleCurrent = { cycle_id: cycleId, status: settings.get('resume'), kind: settings.has('firstWatch') ? 'watching' : 'rewatching',
         tracked_start_ordinal: 2, episode: settings.has('episode') ? Number(settings.get('episode')) : 1,
@@ -496,7 +499,8 @@ const server = http.createServer((request, response) => {
     if (settings.get('repair') === '1') cycleRepairEnabled = true;
     if (settings.get('lostAck') === '1') { cycleLoseNextAck = true; cycleLoseSettlementAck = true; }
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ current: cycleCurrent, posts: cyclePosts, settlementPosts: cycleSettlementPosts }));
+    response.end(JSON.stringify({ current: cycleCurrent, posts: cyclePosts, settlementPosts: cycleSettlementPosts,
+      rejectedPosts: rejectedCyclePosts }));
     return;
   }
   if (request.url.startsWith('/api/extension/history.php')) {
@@ -563,6 +567,12 @@ const server = http.createServer((request, response) => {
         || payload.history_id !== cycleHistoryId || payload.expected_version !== cycleVersion
         || payload.expected_foreground_generation !== cycleGeneration) {
         response.writeHead(409, { 'content-type': 'application/json' }); response.end('{}'); return;
+      }
+      if (rejectCycleWrites) {
+        rejectedCyclePosts++;
+        response.writeHead(403, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'history_csrf_rejected' }));
+        return;
       }
       if (failCycleWrites) {
         response.writeHead(503, { 'content-type': 'application/json' });
@@ -959,6 +969,8 @@ const server = http.createServer((request, response) => {
     cycleHistoryEnabled = false; cycleMovie = false; cycleCompleted = 1;
     cycleImportEmpty = false;
     failCycleWrites = false;
+    rejectCycleWrites = false;
+    rejectedCyclePosts = 0;
     lastCycleCompletion = null;
     finalPositionReceipt = null;
     cycleRepairEnabled = false; cycleCurrent = null; cycleVersion = 0; cycleGeneration = 0; cyclePosts.length = 0;

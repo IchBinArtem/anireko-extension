@@ -5,11 +5,16 @@ All production requests are built by `lib/api-client.js` from the immutable `htt
 Popup renders the validated current document's local title/player/progress and
 browser activity before waiting for account/history reads. Popup reads reuse a
 successful session check for up to ten minutes, including across worker suspension.
-Only the account ID and display name are saved in browser session storage. Mutations still require their own
-fresh authorization. The account/title history snapshot is kept in local storage
+Only the account ID and display name are saved in browser session storage.
+Playback and its journal share a session check for up to 60 seconds. Explicit Sync
+and rebind refresh it. The API still checks the bound user on every write.
+A rejected account or conflict response expires cached authorization.
+The account/title history snapshot is kept in local storage
 for popup rendering. Missing snapshots load asynchronously, and snapshots at
 least 24 hours old refresh in the background. The journal's authoritative history
-read after a write also updates the saved popup snapshot.
+read after a write also updates the saved popup snapshot. Playback can reuse
+that same snapshot for up to 24 hours within the existing account and document
+guards. The command receipt is historical, so it cannot replace the readback.
 Account, history and resume render in order. When a navigation interrupts the
 refresh after an acknowledged progress POST, the popup can finish the
 account-bound history GET described below. Unknown adopted history still suppresses resume.
@@ -120,6 +125,9 @@ and the server's longer Retry-After. A fresh authorized matching account is requ
 in the journal. While a progress command is pending, the latest verified position in its
 document and cycle replaces the deferred position on disk. Recovery confirms the
 predecessor and checks the current cycle version before sending the deferred position.
+A 400 or 403 stops automatic retries of that command. A verified episode change
+in its original document, or an explicit retry or Sync for that account and title,
+can try the immutable command again.
 A completion waiting for recovery keeps priority. Previously acknowledged results
 use a fresh read, not another command.
 Day detail snapshots remain in local

@@ -7,6 +7,26 @@ const test = require('node:test');
 const extensionDir = path.join(__dirname, '..');
 const serviceWorkerPath = process.env.ANIREKO_SW_UNDER_TEST || path.join(extensionDir, 'service-worker.js');
 
+test('playback account checks reuse the session while explicit checks force one refresh', async () => {
+  let requests = 0;
+  const { context, storage } = loadServiceWorker({
+    fetchImpl: async (url) => {
+      assert.match(String(url), /session-info\.php/);
+      requests++;
+      return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 18 } }) };
+    },
+  });
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  const binding = context.captureLocalWrite();
+  for (let check = 0; check < 3; check++) {
+    assert.equal((await context.activeSyncAccount(binding))?.userId, 18);
+  }
+  assert.equal(requests, 1);
+  assert.equal((await context.activeSyncAccount(binding, true))?.userId, 18);
+  assert.equal((await context.activeSyncAccount(binding))?.userId, 18);
+  assert.equal(requests, 2);
+});
+
 test('late cold history hydration cannot discard another tab’s locally saved position', async () => {
   const { context, storage } = loadServiceWorker({});
   const originalGet = storage.local.get;
