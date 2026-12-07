@@ -413,6 +413,9 @@ test('public export contains every source and fixture used by release verificati
     'tests/e2e/extension-specs/global-setup.cjs',
     'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-resume-390-win32.png',
     'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-second-watch-390-win32.png',
+    'tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-not-started-390-win32.png',
+    'tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-same-episode-390-win32.png',
+    'tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-waiting-390-win32.png',
     'tests/e2e/extension-specs/ad.mp4',
     'tests/e2e/extension-specs/episode.mp4',
   ];
@@ -421,7 +424,7 @@ test('public export contains every source and fixture used by release verificati
     assert.equal(fs.existsSync(path.join(repo, relative)), true, `public source misses ${relative}`);
   }
 
-  assert.equal(listed.size, 67, 'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 70, 'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',

@@ -4,10 +4,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 
-test('player lives in the anime card; resume follows it and precedes history controls and activity', () => {
+test('player diagnostics precede the shared viewing rows, history controls and activity', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'popup.html'), 'utf8');
   assert.ok(html.indexOf('id="anime-check"') < html.indexOf('id="player-check"'));
   assert.ok(html.indexOf('id="player-check"') < html.indexOf('id="anime-fields"'));
+  assert.ok(html.indexOf('id="anime-fields"') < html.indexOf('id="playback-row"'));
+  assert.ok(html.indexOf('id="playback-row"') < html.indexOf('id="resume-row"'));
+  assert.ok(html.indexOf('id="resume-row"') < html.indexOf('id="last-launch-row"'));
   assert.ok(html.indexOf('id="anime-fields"') < html.indexOf('id="watch-cycle-card"'));
   assert.ok(html.indexOf('id="anime-fields"') < html.indexOf('id="stats-card"'));
 });

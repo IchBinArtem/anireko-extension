@@ -16,7 +16,7 @@
   "watchOriginalTarget": {"message":"Original anime: ID $N$","placeholders":{"n":{"content":"$1"}}},
   "watchPendingOtherAccount": {"message":"The unconfirmed save belongs to another account"},
   "watchAction_reconcile": {"message":"Select watch history"},
-  "watchPreviouslyCompleted": {"message":"Fully watched"},
+  "watchPreviouslyCompleted": {"message":"Finished before"},
   "watchManualControls": {"message":"Manual controls"},
   "watchCompletedCount": {"message":"Completed $N$ times","placeholders":{"n":{"content":"$1"}}},
   "watchCompletedLowerBound": {"message":"At least $N$ confirmed completions","placeholders":{"n":{"content":"$1"}}},
@@ -159,6 +159,7 @@
   "metadataTitleMissing": { "message": "No title was extracted from page metadata" },
   "playerReadyTitle": { "message": "Player fully connected" },
   "nowWatching": { "message": "Now watching" },
+  "lastLaunchLabel": { "message": "Last started" },
   "playerWaitingTitle": { "message": "Player found — waiting for video" },
   "playerMissingTitle": { "message": "Player not found yet" },
   "episodeLabel": {

@@ -5,19 +5,25 @@ const vm = require('node:vm');
 const test = require('node:test');
 require('../lib/activity.js');
 
-async function render({ match, records, playing = false, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
+async function render({ match, records, playing = false, livePlayer = { playing }, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function renderResume(force, localOnly = false) {');
   const end = source.indexOf('  if (!syncAccountActive) renderResume(false);', start);
   assert.ok(start >= 0 && end > start, 'execute the actual production renderer');
   const elements = {
+    'resume-row': { hidden: true },
     'resume-label': { hidden: true },
+    'last-launch-row': { hidden: true },
+    'last-launch-position': {},
+    'last-launch-meta': {},
     resume: { hidden: true, textContent: '', append(...items) { this.textContent += items.map(item => item.textContent ?? item).join(''); } },
   };
   const context = vm.createContext({
     AniRekoActivity: globalThis.AniRekoActivity,
     animeFound: true,
     player: { playing },
+    displayPlayer: () => livePlayer,
+    latestDisplayState: tabState,
     state: tabState,
     match,
     syncAccountActive,
@@ -34,14 +40,17 @@ async function render({ match, records, playing = false, tabState = { navigation
     },
     document: { getElementById: (id) => elements[id], createElement: () => ({ textContent: '' }) },
   });
-  vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderResume;`, context);
+  const renderingHelpers = source.slice(source.indexOf('  const clockTime ='), source.indexOf('  const renderPlaybackProgress ='));
+  vm.runInContext(`${renderingHelpers}\n${source.slice(start, end)}\n globalThis.run = renderResume;`, context);
   await context.run(false);
   if (transition) {
     context.watchProjection = transition;
     await context.run(false);
     assert.equal(elements['resume-label'].hidden, true);
   }
-  return elements.resume;
+  return { ...elements.resume, rowHidden: elements['resume-row'].hidden,
+    lastLaunchHidden: elements['last-launch-row'].hidden, lastLaunchPosition: elements['last-launch-position'].textContent,
+    lastLaunchMeta: elements['last-launch-meta'].textContent };
 }
 
 const history = (animeId, position = 600) => ({ animeId, position, episode: 3, lastWatchedAt: 1 });
@@ -165,7 +174,19 @@ test('a short earlier episode is displayed as the last launch below the establis
     },
   });
   assert.match(resume.textContent, /^episodeLabel:7 · 13:00/);
-  assert.match(resume.textContent, /resumeLastLaunch:episodeLabel:1 · 0:19 · todayLower/);
+  assert.equal(resume.lastLaunchHidden, false);
+  assert.equal(resume.lastLaunchPosition, 'episodeLabel:1 · 0:19');
+  assert.equal(resume.lastLaunchMeta, 'todayLower');
+});
+
+test('popup shows the saved point only when it differs from current playback', async () => {
+  for (const [episode, currentTime, hidden] of [[3, 539, false], [3, 540, true], [3, 680, true], [2, 600, false]]) {
+    const resume = await render({
+      match: { status: 'ok', animeId: 101 }, records: { 'naruto::3': history(101) },
+      livePlayer: { episode, currentTime, duration: 900, playbackStarted: true },
+    });
+    assert.equal(resume.rowHidden, hidden, `episode ${episode} at ${currentTime}s`);
+  }
 });
 
 test('cycle position survives an absent or mismatched historical timestamp row', async () => {
@@ -291,6 +312,7 @@ test('actual repair renderer requires a human choice in every group and preserve
       if (type === 'popup-watch-history') return { ok: true, payload: projection };
       mutations.push({ type, input }); return { ok: true };
     }, document: { createElement: element, getElementById: id => elements.get(id) } });
+  context.clearResume = () => {};
   vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderWatchCycle;`, context);
   await context.run();
   const radios = nodes.filter(node => node.tag === 'input');
@@ -348,6 +370,7 @@ test('failed explicit action remains visible after a fresh nonpending projection
       return { ok: false };
     },
     document: { createElement: element, getElementById: id => elements.get(id) } });
+  context.clearResume = () => {};
   vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderWatchCycle;`, context);
   await context.run();
   const button = elements.get('watch-actions').children.find(child => child.tagName === 'BUTTON');
@@ -402,6 +425,7 @@ test('actual cycle renderer retains completion and shows only component tracked 
       return { ok: true, payload: projection };
     }, document: { createElement: element, getElementById: (id) => elements.get(id) },
   });
+  context.clearResume = () => {};
   vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderWatchCycle;`, context);
   await context.run();
   assert.equal(elements.get('watch-completion').textContent, 'watchPreviouslyCompleted');

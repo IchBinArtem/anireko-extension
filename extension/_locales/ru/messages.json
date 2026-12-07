@@ -16,7 +16,7 @@
   "watchOriginalTarget": {"message":"Исходное аниме: ID $N$","placeholders":{"n":{"content":"$1"}}},
   "watchPendingOtherAccount": {"message":"Неподтверждённое сохранение связано с другим аккаунтом"},
   "watchAction_reconcile": {"message":"Выбрать историю просмотра"},
-  "watchPreviouslyCompleted": {"message":"Полностью просмотрено"},
+  "watchPreviouslyCompleted": {"message":"Тайтл досмотрен ранее"},
   "watchManualControls": {"message":"Управление вручную"},
   "watchCompletedCount": {"message":"Завершено $N$ раз","placeholders":{"n":{"content":"$1"}}},
   "watchCompletedLowerBound": {"message":"Подтверждено не менее $N$ завершений","placeholders":{"n":{"content":"$1"}}},
@@ -159,6 +159,7 @@
   "metadataTitleMissing": { "message": "Название не извлечено из метаданных" },
   "playerReadyTitle": { "message": "Плеер полностью подключён" },
   "nowWatching": { "message": "Сейчас смотрю" },
+  "lastLaunchLabel": { "message": "Последний запуск" },
   "playerWaitingTitle": { "message": "Плеер найден — ждём видео" },
   "playerMissingTitle": { "message": "Плеер пока не найден" },
   "episodeLabel": {

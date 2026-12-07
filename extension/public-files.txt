@@ -56,6 +56,9 @@ tests/e2e/extension-specs/episode.mp4
 tests/e2e/extension-specs/extension.spec.ts
 tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-resume-390-win32.png
 tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-second-watch-390-win32.png
+tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-not-started-390-win32.png
+tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-same-episode-390-win32.png
+tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-waiting-390-win32.png
 tests/e2e/extension-specs/extension-restart.spec.ts
 tests/e2e/extension-specs/fixture-server.cjs
 tests/e2e/extension-specs/global-setup.cjs

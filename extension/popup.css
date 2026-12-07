@@ -111,14 +111,13 @@ h1 { margin: 0; font-size: 14.5px; line-height: 1.15; letter-spacing: -.01em; }
 .check-icon { grid-column: 1; grid-row: 1; }
 .check-copy > strong { grid-column: 2; grid-row: 1; align-self: center; min-width: 0; }
 .check-copy > span { grid-column: 2; grid-row: 2; min-width: 0; overflow-wrap: anywhere; }
-.check-copy > .recognized-only, .check-copy > .playback-summary { grid-column: 1 / -1; min-width: 0; }
+.check-copy > .recognized-only { grid-column: 1 / -1; min-width: 0; }
 .check-copy > strong, .check-copy > span { display: block; }
 .check-copy > strong { font-size: 13px; line-height: 1.25; }
 .check-copy > span { color: var(--text-2); font-size: 11.5px; line-height: 1.35; }
 .check-card.success > .check-icon { background: var(--success); color: #062b1e; }
 .check-card.waiting > .check-icon { background: var(--warn); color: #2b1a00; }
 .check-card.pending > .check-icon { background: var(--surface-3); color: var(--text-3); }
-.check-card.pending > .check-copy > .playback-summary { display: none; }
 
 /* Anime hero */
 .anime-card { overflow: hidden; }
@@ -215,28 +214,13 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 /* Player block, inside the anime card */
 #player-check { margin-top: 10px; padding: 8px 10px 9px; row-gap: 0; border: 0; border-radius: 10px; background: var(--surface-2); }
 #player-check.waiting #player-check-title { color: var(--warn); }
-#player-check.success #player-check-title { color: var(--success); }
 #player-check-title { overflow-wrap: anywhere; }
-/* Waiting: the title already says it; the empty status row is noise. */
-#player-check.waiting > .check-copy > .playback-summary { display: none; }
-/* Playing: chips and the time row carry the episode and timing. */
-#player-check.success #player-check-detail { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-/* Player technology is diagnostics, shown as the block's tooltip only. */
-#player-check .player-tech { display: none; }
-.progress-time { margin-left: 2px; color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
-.progress-time:empty { display: none; }
-.progress-time:not(:empty) + #progress { color: var(--text-3); font-weight: 500; }
 #player-check .check-icon { width: 18px; height: 18px; font-size: 10px; }
 #player-check .check-copy > strong { font-size: 12.5px; }
 #player-check .check-copy > span { font-size: 11px; }
-.playback-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; margin-top: 2px; min-width: 0; }
-.playback-summary > strong { color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
-.status-chip { padding: 1px 8px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; }
-.status-chip.ok { background: var(--success-soft); color: var(--success); }
-.player-tech { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; margin-left: auto; color: var(--text-3); font-size: 11px; overflow-wrap: anywhere; }
-.progress-track { position: relative; flex: 1 0 100%; height: 4px; overflow: hidden; border-radius: 999px; background: var(--surface-3); }
+.progress-track { position: relative; grid-column: 2; height: 4px; margin-top: 4px; overflow: hidden; border-radius: 999px; background: var(--surface-3); }
 .progress-fill { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent-light)); transition: width .3s ease; }
-#player-check.success .progress-fill.done { background: var(--success); }
+.progress-fill.done { background: var(--success); }
 
 /* Recovery / report */
 .not-found-report { margin: 8px 0 0; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
@@ -256,25 +240,33 @@ a.taste-match[href]:hover { background: var(--surface-3); }
   border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
 }
 .checks > #anime-fields { margin-top: 0; }
-#anime-fields {
-  grid-template-columns: 30px minmax(0, 1fr); column-gap: 10px; align-items: center;
+#anime-fields:not(:has(.viewing-row:not([hidden]))) { display: none; }
+.viewing-row {
+  display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 2px 10px;
+  line-height: 1.35; overflow-wrap: anywhere;
 }
-#anime-fields::before {
-  content: ""; grid-row: 1 / span 2; width: 30px; height: 30px; border-radius: 9px;
-  background: var(--info-soft) no-repeat center / 13px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%237cc4ff' d='M8 5v14l11-7z'/%3E%3C/svg%3E");
+.viewing-row:not([hidden]) ~ .viewing-row:not([hidden]) {
+  margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line);
 }
-#anime-fields:not(:has(#resume:not([hidden]))) { display: none; }
-#resume-label { grid-column: 2; color: var(--text-3); font-size: 11px; }
-#anime-fields > #resume { grid-column: 2; color: var(--text); font-size: 13.5px; font-weight: 700; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-#resume .resume-meta { display: block; margin-top: 1px; color: var(--text-2); font-size: 12px; font-weight: 400; }
+.viewing-icon {
+  display: grid; place-items: center; align-self: start; grid-row: 1 / span 3;
+  width: 30px; height: 30px; border-radius: 9px; color: var(--info); background: var(--info-soft); font-size: 13px;
+}
+.viewing-label { grid-column: 2; color: var(--text-3); font-size: 11px; }
+.viewing-position { grid-column: 2; color: var(--text); font-size: 13.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.viewing-meta, .resume-meta { color: var(--text-2); font-size: 12px; font-weight: 400; }
+.viewing-meta { grid-column: 2; }
+.resume-meta { display: block; margin-top: 2px; }
+.viewing-row-muted .viewing-position { color: var(--text-2); font-weight: 600; }
+.viewing-row-muted .viewing-icon { color: var(--text-3); background: var(--surface-3); }
 .ok { color: var(--success); }
 .warn { color: var(--warn); }
 
 #watch-cycle-card { margin-top: 8px; gap: 4px; }
 .checks > #watch-cycle-card { margin-top: 0; }
 /* One watch, one card: where you stopped on top, its completion state below a divider. */
-#anime-fields:has(+ #watch-cycle-card:not([hidden])) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-.checks > #anime-fields:has(#resume:not([hidden])) + #watch-cycle-card:not([hidden]) {
+#anime-fields:has(.viewing-row:not([hidden])):has(+ #watch-cycle-card:not([hidden])) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.checks > #anime-fields:has(.viewing-row:not([hidden])) + #watch-cycle-card:not([hidden]) {
   margin-top: -8px; border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0;
 }
 #watch-completion {

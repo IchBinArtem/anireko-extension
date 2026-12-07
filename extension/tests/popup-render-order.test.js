@@ -23,7 +23,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
       disabled: id === 'auto-mark', checked: false, dataset: {}, style: {}, children: [], events: {},
-      classList: { add() {}, remove() {} }, setAttribute() {},
+      classList: { add() {}, remove() {} }, attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
       addEventListener(type, listener) { this.events[type] = listener; },
@@ -245,9 +245,9 @@ test('preference revocation during detector startup is reconciled before cached 
 });
 function localVisible(ui) {
   assert.equal(ui.get('anime-check-detail').textContent, 'Current anime');
-  assert.equal(ui.get('progress').textContent, '10.0%');
+  assert.equal(ui.get('progress').attributes['aria-valuenow'], '10.0');
   assert.equal(ui.get('episode').textContent, 'episodeLabel:3');
-  assert.equal(ui.get('player').textContent, 'html5');
+  assert.equal(ui.get('playback-row').title, 'html5');
   assert.equal(ui.get('status').textContent, 'statusPaused');
   assert.equal(ui.get('stats-card').hidden, false);
   assert.equal(ui.get('today-time').textContent, 'activityUnknown');
@@ -297,7 +297,7 @@ test('local-first rendering still rejects the stale native detector document bef
   const ui = popup({ account: authorized(18), projection: history(true), staleDocument: true });
   await ui.done;
   assert.notEqual(ui.get('anime-check-detail').textContent, 'Current anime');
-  assert.equal(ui.get('progress').textContent, '');
+  assert.equal(ui.get('progress').attributes['aria-valuenow'], undefined);
   assert.ok(!ui.calls.some(call => call.type === 'popup-session-info'));
 });
 
@@ -336,7 +336,7 @@ test('progress arriving while account is pending is not overwritten by the older
   ui.publishProgress(.25);
   gate.resolve(authorized(18));
   await ui.done; await tick();
-  assert.equal(ui.get('progress').textContent, '25.0%');
+  assert.equal(ui.get('progress').attributes['aria-valuenow'], '25.0');
 });
 
 test('unknown or malformed adopted history keeps legacy resume hidden on opening', async () => {

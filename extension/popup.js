@@ -119,15 +119,35 @@
     const tail = `${String(Math.floor((value % 3600) / 60)).padStart(value >= 3600 ? 2 : 1, '0')}:${String(value % 60).padStart(2, '0')}`;
     return value >= 3600 ? `${Math.floor(value / 3600)}:${tail}` : tail;
   };
-  const renderProgressFill = (player) => {
-    const time = document.getElementById('progress-time');
-    time.textContent = Number.isFinite(player?.currentTime) && Number.isFinite(player?.duration) && player.duration > 0
-      && player.playbackStarted === true ? `${clockTime(player.currentTime)} / ${clockTime(player.duration)}` : '';
+  let displayedResume = null;
+  const clearResume = () => {
+    displayedResume = null;
+    document.getElementById('resume-row').hidden = true;
+    document.getElementById('last-launch-row').hidden = true;
+    document.getElementById('resume-label').hidden = true;
+    const resume = document.getElementById('resume');
+    resume.hidden = true;
+    resume.textContent = '';
+  };
+  const playbackReady = (player) => player?.playbackStarted === true && Number.isFinite(player.currentTime)
+    && Number.isFinite(player.duration) && player.duration > 0;
+  const updateResumeVisibility = (player) => {
+    const show = displayedResume && (!playbackReady(player)
+      || (player.episode ?? null) !== (displayedResume.episode ?? null)
+      || displayedResume.position - player.currentTime > 60);
+    document.getElementById('resume-row').hidden = !show;
+  };
+  const renderPlaybackProgress = (player) => {
+    document.getElementById('progress-time').textContent = playbackReady(player)
+      ? `${clockTime(player.currentTime)} / ${clockTime(player.duration)}` : '';
+    const track = document.getElementById('progress');
     const fill = document.getElementById('progress-fill');
-    const progress = Number(player?.progress);
-    fill.style.width = Number.isFinite(progress) ? `${Math.max(0, Math.min(1, progress)) * 100}%` : '0%';
+    const progress = Number.isFinite(player?.progress) ? Math.max(0, Math.min(1, player.progress)) * 100 : 0;
+    track.setAttribute('aria-valuenow', progress.toFixed(1));
+    fill.style.width = `${progress}%`;
     if (player?.watched === true) fill.classList.add('done');
     else fill.classList.remove('done');
+    updateResumeVisibility(player);
   };
   // Site deep links. They are listed in api-contract.json "deep_links", which
   // the AniReko site tests, so neither side can drop one silently.
@@ -227,12 +247,7 @@
         if (playerFieldsReady) renderPlayerFields(nextState);
         return;
       }
-      const progressElement = document.getElementById('progress');
-      if (progressElement) {
-        const progress = displayPlayer(nextState)?.progress;
-        progressElement.textContent = progress == null ? '—' : `${(progress * 100).toFixed(1)}%`;
-      }
-      renderProgressFill(nextState.player);
+      renderPlaybackProgress(nextState.player);
     });
   }
 
@@ -668,9 +683,7 @@
     accountActivityEpoch++;
     accountActivityCache = null;
     syncAccountActive = false;
-    document.getElementById('resume').hidden = true;
-    document.getElementById('resume').textContent = '';
-    document.getElementById('resume-label').hidden = true;
+    clearResume();
     document.getElementById('watch-cycle-card').hidden = true;
     set('watch-completion', '');
     set('watch-current', '');
@@ -980,47 +993,40 @@
     const player = displayPlayer(value);
     const playerFound = Boolean(player);
     // Episode is optional for movies and unmarked players.
-    const playerReady = playerFound
-      && player.playbackStarted === true
-      && Number.isFinite(player.currentTime)
-      && Number.isFinite(player.duration)
-      && player.duration > 0;
+    const playerReady = playbackReady(player);
     const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
-    const playerHeading = [t('nowWatching'), episode == null ? null : t('episodeLabel', String(episode)),
-      displayVoice(value)].filter(Boolean).join(' · ');
+    document.getElementById('player-check').hidden = playerReady;
     setCheck(
       'player-check',
-      playerReady ? 'success' : playerFound ? 'waiting' : 'pending',
-      playerReady ? '✓' : playerFound ? '▶' : '·',
-      playerReady ? playerHeading : playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
-      playerReady
-        ? `${player.episode != null ? t('episodeLabel', String(player.episode)) : t('movieUnmarked')} · ${t('minutesShort', String(Math.round(player.duration / 60)))} · ${t('timingReadable')}`
-        : playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
+      playerFound ? 'waiting' : 'pending',
+      playerFound ? '▶' : '·',
+      playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
+      playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
     );
     set('episode', episode != null ? t('episodeLabel', String(episode)) : t('episodeUnknown'));
     set('voice', displayVoice(value));
     // An empty voice is a placeholder dash; as a chip it would read as data.
     document.getElementById('voice').hidden = !displayVoice(value);
-    set('player', player?.player);
     const playerCount = Object.keys(value.players || {}).length || (player?.player === 'iframe-shell' ? 1 : null);
-    set('player-count', playerCount);
-    document.getElementById('player-count-label').textContent = playerCount
-      ? ` ${t(`playerCount${pluralCategory(playerCount)}`)}`
-      : '';
     const technology = player?.player
       ? [player.player, playerCount ? countLabel('playerCount', playerCount) : null].filter(Boolean).join(' · ') : '';
     document.getElementById('player-check').title = technology;
+    const liveRow = document.getElementById('playback-row');
+    liveRow.hidden = !playerReady;
+    liveRow.title = technology;
     if (playerFound && !playerReady && technology) {
       set('player-check-detail', `${t('playToReadTiming')} · ${technology}`);
     }
-    const rate = Number.isFinite(player?.playbackRate) ? player.playbackRate : 1;
-    const rateSuffix = rate !== 1 ? ` ×${rate}` : '';
-    set('status', player?.watched ? `${t('statusWatched')}${rateSuffix}`
-      : player?.playing ? `${t('statusWatching')}${rateSuffix}`
-        : player?.playbackStarted ? `${t('statusPaused')}${rateSuffix}` : playerFound ? t('statusWaiting') : null);
-    document.getElementById('status').className = `status-chip${player?.watched ? ' ok' : ''}`;
-    set('progress', player?.progress == null ? null : `${(player.progress * 100).toFixed(1)}%`);
-    renderProgressFill(player);
+    if (playerReady) {
+      const voice = displayVoice(value);
+      const rate = Number.isFinite(player.playbackRate) ? player.playbackRate : 1;
+      document.getElementById('playback-icon').textContent = player.playing ? '▶' : '❚❚';
+      document.getElementById('playback-episode').textContent = episode == null ? '' : `${t('episodeLabel', String(episode))} · `;
+      document.getElementById('playback-voice').textContent = voice ? `${voice} · ` : '';
+      set('status', t(player.watched ? 'statusWatched' : player.playing ? 'statusWatching' : 'statusPaused'));
+      document.getElementById('playback-rate').textContent = rate === 1 ? '' : ` · ×${rate}`;
+    }
+    renderPlaybackProgress(player);
     const hint = document.getElementById('hint');
     hint.hidden = playerReady || (playerFound && matchConfirmed);
     if (!hint.hidden) set('hint', matchConfirmed ? t('animeFoundPlayVideo') : t('catalogMatchNotConfirmed'));
@@ -1111,12 +1117,7 @@
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
       watchProjection = response.payload;
       const snapshot = watchProjection.snapshot;
-      if (snapshot.history_adopted !== false) {
-        document.getElementById('resume-label').hidden = true;
-        const legacyResume = document.getElementById('resume');
-        legacyResume.hidden = true;
-        legacyResume.textContent = '';
-      }
+      if (snapshot.history_adopted !== false) clearResume();
       const origins = [...(snapshot.origins || []), ...(snapshot.selected_origin ? [snapshot.selected_origin] : [])];
       const currentOrigin = origins.find((origin) => origin.state?.current?.cycle_id === snapshot.foreground?.cycle_id);
       const count = snapshot.totals?.completed;
@@ -1243,9 +1244,7 @@
     } catch {
       if (!canPublish()) return;
       watchProjection = null;
-      document.getElementById('resume-label').hidden = true;
-      document.getElementById('resume').hidden = true;
-      document.getElementById('resume').textContent = '';
+      clearResume();
       set('watch-completion', t('watchHistoryUnavailable'));
       set('watch-current', t('watchNoLegacyFallback'));
       if (watchHistoryOffline) await renderResume(false);
@@ -1300,20 +1299,12 @@
   }
 
   async function renderResume(force, localOnly = false) {
-    document.getElementById('resume-label').hidden = true;
-    document.getElementById('resume').hidden = true;
-    document.getElementById('resume').textContent = '';
+    clearResume();
     if (!animeFound) return;
     const confirmedAnimeId = match?.status === 'ok'
       ? (typeof match.animeId === 'number' || typeof match.animeId === 'string' ? Number(match.animeId) : NaN)
       : null;
     if (confirmedAnimeId !== null && (!Number.isSafeInteger(confirmedAnimeId) || confirmedAnimeId < 1)) return;
-    const fmtTime = (sec) => {
-      const s = Math.max(0, Math.round(sec));
-      return s >= 3600
-        ? `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
-        : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-    };
     const fmtWhen = (ts) => {
       if (!Number.isFinite(ts)) return null;
       const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -1325,8 +1316,7 @@
     };
     let resume = null;
     let lastLaunch = null;
-    // While the video plays, live progress is in the player card; keep showing
-    // where the user stopped when this page opened instead.
+    // While the video plays, preserve where the user stopped before this visit.
     const playing = player?.playing === true;
     const atOpen = state.resumeAtOpen;
     if (playing) {
@@ -1441,7 +1431,7 @@
     if (!resume) return;
     const parts = [];
     if (resume.episode != null) parts.push(t('episodeLabel', String(resume.episode)));
-    parts.push(fmtTime(resume.position));
+    parts.push(clockTime(resume.position));
     const metadata = [];
     if (resume.voice) metadata.push(resume.voice);
     const when = fmtWhen(resume.at);
@@ -1456,14 +1446,15 @@
       detail.textContent = metadata.join(' · ');
       resumeElement.append(' ', detail);
     }
+    displayedResume = resume;
+    updateResumeVisibility(displayPlayer(latestDisplayState));
     const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;
     if (Number.isFinite(launchAt) && launchAt > resume.at
       && (lastLaunch.episode !== resume.episode || Math.round(lastLaunch.position) !== Math.round(resume.position))) {
-      const detail = document.createElement('span');
-      detail.className = 'resume-meta';
-      const episode = lastLaunch.episode == null ? '' : t('episodeLabel', String(lastLaunch.episode));
-      detail.textContent = t('resumeLastLaunch', [episode, fmtTime(lastLaunch.position), fmtWhen(launchAt)].filter(Boolean).join(' · '));
-      resumeElement.append(detail);
+      const episode = lastLaunch.episode == null ? null : t('episodeLabel', String(lastLaunch.episode));
+      document.getElementById('last-launch-position').textContent = [episode, clockTime(lastLaunch.position)].filter(Boolean).join(' · ');
+      document.getElementById('last-launch-meta').textContent = fmtWhen(launchAt);
+      document.getElementById('last-launch-row').hidden = false;
     }
   }
   if (!syncAccountActive) renderResume(false);

@@ -347,6 +347,60 @@ test('popup renders local resume and calendar when account and history are unava
   } finally { await popup?.close(); await page.close(); }
 });
 
+for (const scenario of ['same-episode', 'waiting', 'not-started'] as const) {
+  test(`popup viewing rows at 390 px (${scenario})`, async () => {
+    const savedAt = new Date(2026, 9, 5, 12).getTime();
+    if (scenario !== 'waiting') {
+      await worker.evaluate(async at => {
+        await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: {
+          'расхититель гробниц::2': { title: 'Расхититель гробниц', animeId: 4242, episode: 2,
+            position: 120, duration: 310, voice: 'Dream Cast', watchedSeconds: 100, lastWatchedAt: at },
+        } });
+      }, savedAt);
+    }
+    const page = await context.newPage();
+    let popup: Page | null = null;
+    try {
+      await page.goto(`${siteBase}/anime.html`);
+      const tabId = await extensionTabId(`${siteBase}/anime.html`);
+      await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
+      await expect.poll(async () => Boolean((await storedTabState(tabId))?.player)).toBe(true);
+      if (scenario === 'same-episode') {
+        const frame = page.frameLocator('#main-player');
+        await setSyntheticPlayback(frame, '#main-video', { currentTime: 121, paused: false });
+        await setSyntheticPlayback(frame, '#main-video', { currentTime: 121, paused: true });
+        await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
+          playbackStarted: true, playing: false, episode: 2,
+        });
+      }
+      popup = await openPopup(tabId, siteBase, new Date(2026, 10, 27, 12));
+      expect(await fitPopup(popup, 850)).toBe(390);
+      await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
+      if (scenario === 'same-episode') {
+        await expect(popup.locator('#playback-row')).toBeVisible();
+        await expect(popup.locator('#playback-position')).toHaveText('Серия 2 · 2:01 / 5:10');
+        await expect(popup.locator('#resume-row')).toBeHidden();
+        await expect(popup.locator('#player-check')).toBeHidden();
+      } else {
+        await expect(popup.locator('#playback-row')).toBeHidden();
+        await expect(popup.locator('#player-check')).toBeVisible();
+        if (scenario === 'waiting') {
+          await expect(popup.locator('#player-check-title')).toContainText('ждём видео');
+          await expect(popup.locator('#resume-row')).toBeHidden();
+        } else {
+          await expect(popup.locator('#resume')).toContainText('Серия 2 · 2:00 Dream Cast');
+        }
+      }
+      if (process.platform === 'win32') {
+        await expect(popup).toHaveScreenshot(`viewing-${scenario}-390.png`, { fullPage: true, maxDiffPixels: 0 });
+      }
+    } finally {
+      await popup?.close();
+      await page.close();
+    }
+  });
+}
+
 for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
   test(`popup current-cycle resume restores saved position and voice (${status})`, async ({}, testInfo) => {
     const accountName = status === 'active' ? 'Александра ОченьДлиннаяФамилияБезПробелов' : 'TestUser';
@@ -359,8 +413,7 @@ for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
         const scenario = scenarios[mode];
         await fetch(base + '/__test/cycle-history?resume=' + scenario);
       }, status);
-      // Resume is intentionally hidden during active playback. Establish the
-      // sensor's paused state, not only its earlier seek position, before opening.
+      // Establish the sensor's paused state before opening the popup.
       await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: true });
       await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(false);
       const compareScreenshot = (status === 'active' || status === 'rewatch') && process.platform === 'win32';
@@ -374,11 +427,15 @@ for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
       }
       popup = await openPopup(tabId, siteBase, compareScreenshot ? new Date(2026, 10, 27, 12) : undefined);
       await expect(popup.locator('#resume-label')).toHaveText('Где остановился');
+      await expect(popup.locator('#playback-position')).toHaveText('Серия 2 · 0:01 / 5:10');
+      await expect(popup.locator('#playback-icon')).toHaveText('❚❚');
+      await expect(popup.locator('#status')).toHaveText('пауза');
+      await expect(popup.locator('#player-check')).toBeHidden();
       await expect(popup.locator('#resume')).toBeVisible();
       await expect(popup.locator('#resume')).toContainText('Серия 1 · 22:51 Dream Cast');
       if (status === 'noDate') await expect(popup.locator('#resume')).toHaveText('Серия 1 · 22:51 Dream Cast');
       else await expect(popup.locator('#resume')).toContainText('Обновлено:');
-      await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
+      await expect(popup.locator('#watch-completion')).toHaveText('Тайтл досмотрен ранее');
       if (status === 'rewatch') await expect(popup.locator('#watch-current')).toHaveText('Смотрю 2-й раз');
       await expect(popup.locator('#watch-actions')).toBeEmpty();
       await expect(popup.locator('#watch-current')).not.toContainText(/Серия\s+\d+/);
@@ -386,7 +443,6 @@ for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
       for (const width of [POPUP_WIDTH]) {
         await fitPopup(popup, 850);
         const positions = await popup.evaluate(() => {
-          // The player block is part of the anime card since the redesign.
           const sections = ['#anime-check', '#anime-fields', '#watch-cycle-card',
             '#stats-card'].map((selector) => {
             const rect = document.querySelector(selector)!.getBoundingClientRect();
@@ -463,8 +519,9 @@ test('popup manual Sync refreshes the authoritative cycle resume in the same pop
     expect(commands.filter((item: any) => item.command === 'progress')).toHaveLength(1);
     expect(commands.find((item: any) => item.command === 'progress')).toMatchObject({ episode: 2, position_sec: 120, voice: 'AniTime Voice' });
     await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
-    await expect(popup.locator('#resume')).toContainText(/Серия 2 · 2:0\d\s+AniTime Voice/u);
-    await expect(popup.locator('#resume')).not.toContainText('Dream Cast');
+    await expect(popup.locator('#playback-position')).toHaveText(/Серия 2 · 2:0\d \/ 5:10/u);
+    await expect(popup.locator('#playback-voice')).toContainText('AniTime Voice');
+    await expect(popup.locator('#resume-row')).toBeHidden();
   } finally {
     await popup?.close();
     await page.close();
@@ -479,7 +536,7 @@ for (const kind of ['session', 'history'] as const) {
       try {
         if (warm) {
           const first = await openPopup(tabId);
-          await expect(first.locator('#watch-completion')).toContainText('Полностью просмотрено');
+          await expect(first.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
           await first.close();
         }
         const postsBefore = await worker.evaluate(async () => (await (await fetch(
@@ -489,20 +546,21 @@ for (const kind of ['session', 'history'] as const) {
         await popup.addInitScript(() => {
           const observer = new MutationObserver(() => {
             const title = document.getElementById('anime-check-detail')?.textContent;
-            const progress = document.getElementById('progress')?.textContent;
-            if (title && progress && progress.includes('%') && (window as any).__localFirstMs == null) {
+            const progress = document.getElementById('progress')?.getAttribute('aria-valuenow');
+            if (title && progress && (window as any).__localFirstMs == null) {
               (window as any).__localFirstMs = performance.now();
               observer.disconnect();
             }
           });
-          observer.observe(document, { subtree: true, childList: true, characterData: true });
+          observer.observe(document, { subtree: true, childList: true, characterData: true,
+            attributeFilter: ['aria-valuenow'] });
         });
         await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}`);
         await expect.poll(async () => (await popupReadGate(kind)).pending).toBeGreaterThan(0);
         await expect(popup.locator('#anime-check-detail')).toContainText('Расхититель гробниц', { timeout: 1500 });
-        await expect(popup.locator('#progress')).toHaveText(/\d+\.\d%/, { timeout: 1500 });
+        await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', /\d+\.\d/, { timeout: 1500 });
         await expect(popup.locator('#episode')).toContainText('2');
-        await expect(popup.locator('#player')).not.toHaveText('—');
+        await expect(popup.locator('#playback-row')).toHaveAttribute('title', /html5/);
         await expect(popup.locator('#status')).not.toHaveText('—');
         await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
         await expect(popup.locator('#today-time')).toHaveText('10 мин');
@@ -524,7 +582,7 @@ for (const kind of ['session', 'history'] as const) {
           contentType: 'application/json' });
         console.log('popup local-before-network ' + JSON.stringify({ kind, warm, localFirstMs }));
         await popupReadGate(kind, '&hold=0');
-        await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+        await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
         await expect(popup.locator('#resume-sync')).toBeEnabled();
         await expect(popup.locator('#resume')).toBeHidden();
         const postsAfter = await worker.evaluate(async () => (await (await fetch(
@@ -549,7 +607,7 @@ test('popup loads watch history while the same player reports progress', async (
     await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 2, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.currentTime).toBe(2);
     await popupReadGate('history', '&hold=0');
-    await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
   } finally {
     await popupReadGate('history', '&hold=0&status=200');
     await popup?.close();
@@ -564,7 +622,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await popupReadGate('session', '&hold=1');
     popup = await openPopup(tabId);
     await expect.poll(async () => (await popupReadGate('session')).pending).toBeGreaterThan(0);
-    await expect(popup.locator('#progress')).toHaveText(/\d+\.\d%/, { timeout: 1500 });
+    await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', /\d+\.\d/, { timeout: 1500 });
     await worker.evaluate(async () => {
       await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=953');
     });
@@ -578,7 +636,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await popupReadGate('session', '&hold=1&status=503');
     popup = await openPopup(tabId);
     await expect.poll(async () => (await popupReadGate('session')).pending).toBeGreaterThan(0);
-    await expect(popup.locator('#progress')).toHaveText(/\d+\.\d%/, { timeout: 1500 });
+    await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', /\d+\.\d/, { timeout: 1500 });
     await popupReadGate('session', '&hold=0');
     await openSettings(popup);
     await expect(popup.locator('#account-login')).toBeVisible();
@@ -596,7 +654,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
 // Exercise the existing immutable capability transport to create recovery fixtures.
 async function runCycleFixture(popup: Page, tabId: number, command = 'start') {
   // The removed button used to provide this readiness wait implicitly.
-  await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+  await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
   const outcome = await popup.evaluate(async ({ tabId, command }) => {
     const runtime = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' });
     const expectedRevision = runtime.payload.localWriteRevision;
@@ -627,7 +685,7 @@ test('paused playback preserves previous completion and keeps routine cycle cont
     popup = await openPopup(tabId);
     await fitPopup(popup, 600);
     await expect(popup.locator('#watch-cycle-card')).toBeVisible();
-    await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toHaveText('Тайтл досмотрен ранее');
     await expect(popup.locator('#watch-current')).toBeEmpty();
     await expect(popup.getByRole('button', { name: 'Начать новый просмотр', exact: true })).toHaveCount(0);
     await expect(popup.getByRole('button', { name: 'Подключить историю просмотров', exact: true })).toHaveCount(0);
@@ -645,7 +703,7 @@ test('paused playback preserves previous completion and keeps routine cycle cont
     expect(completionBox!.y + completionBox!.height).toBeLessThanOrEqual(600);
     expect(completionBox!.y).toBeLessThan(activityBox!.y);
     await expect(popup.locator('#watch-current')).not.toContainText('Цикл');
-    await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toHaveText('Тайтл досмотрен ранее');
     expect((await commands()).map((command: any) => command.command)).toEqual(['start']);
     const screenshotPath = testInfo.outputPath('watch-cycle-popup.png');
     await popup.screenshot({ path: screenshotPath, fullPage: true });
@@ -653,7 +711,7 @@ test('paused playback preserves previous completion and keeps routine cycle cont
     await runCycleFixture(popup, tabId, 'pause');
     await expect(popup.locator('#watch-current')).toContainText('Просмотр на паузе');
     await expect(popup.locator('#watch-actions')).toBeEmpty();
-    await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toHaveText('Тайтл досмотрен ранее');
     await expect(popup.locator('#watch-current')).toContainText('Просмотр на паузе');
     expect((await commands()).map((command: any) => command.command)).toEqual(['start', 'pause']);
     await expect(popup.locator('#resume')).toBeHidden();
@@ -692,7 +750,7 @@ test('natural playback starts a repeat without popup and later confirms already 
     expect((await commands())[0].command).toBe('start', 'no retrobound progress before Start');
     popup = await openPopup(tabId);
     await fitPopup(popup, 600);
-    await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toHaveText('Тайтл досмотрен ранее');
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
     const completionBox = await popup.locator('#watch-completion').boundingBox();
     const activityBox = await popup.locator('#stats-card').boundingBox();
@@ -789,7 +847,7 @@ test('native movie Complete80 then close/reopen starts one repeat without popup 
     await expect.poll(async () => (await commandsFromFixture()).filter((r: any) => r.command === 'start').length,
       { timeout: 18000 }).toBe(2);
     popup = await openPopup(tabId);
-    await expect(popup.locator('#watch-completion')).toHaveText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toHaveText('Тайтл досмотрен ранее');
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
     expect((await commandsFromFixture()).filter((r: any) => r.command === 'complete')).toHaveLength(1);
   } catch (error) {
@@ -888,7 +946,7 @@ test('cycle recovery silently settles a lost ACK across account transfer and pop
     popup = await openPopup(tabId);
     await expect.poll(pending).toBeUndefined();
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
-    await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
     await expect(popup.locator('#watch-feedback')).toBeEmpty();
     await expect(popup.locator('#watch-actions')).toBeEmpty();
     const observed = await receipts();
@@ -936,7 +994,7 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
     await runCycleFixture(popup, tabId, 'cancel');
     await expect(popup.locator('#watch-current')).toBeEmpty();
     await expect(popup.getByRole('button', { name: 'Начать новый просмотр', exact: true })).toHaveCount(0);
-    await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
     expect((await commands()).filter((request: any) => request.command === 'cancel')).toHaveLength(1);
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'])).toBeUndefined();
@@ -1030,13 +1088,13 @@ test('cycle repair requires separate explicit choices for complete related group
     await expect(apply).toBeDisabled();
     await groups.nth(1).getByRole('radio').nth(0).check();
     await expect(apply).toBeEnabled();
-    await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
     const screenshotPath = testInfo.outputPath('watch-choice-popup.png');
     await popup.screenshot({ path: screenshotPath, fullPage: true });
     await testInfo.attach('watch-choice-popup', { path: screenshotPath, contentType: 'image/png' });
     await apply.click();
     await expect(groups).toHaveCount(0);
-    await expect(popup.locator('#watch-completion')).toContainText('Полностью просмотрено');
+    await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
     const posts = await worker.evaluate(async () => {
       const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/cycle-history');
       return (await response.json()).posts;
@@ -1583,10 +1641,10 @@ test('recognizes anime before playback and confirms player after playback starts
   }, { timeout: 25_000 }).toBeGreaterThan(3);
   // The popup owns semantic-transition reloads through storage.onChanged.
   // A second test-driven reload races the extension navigation and can abort it.
-  await expect(popup.locator('#player-check')).toHaveClass(/success/);
+  await expect(popup.locator('#playback-row')).toBeVisible();
   await expect(popup.locator('#episode')).toHaveText('Серия 2');
   await expect(popup.locator('#status')).toHaveText('смотрю');
-  await expect(popup.locator('#progress')).toHaveText(/\d+\.\d%/);
+  await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', /\d+\.\d/);
   let popupReloads = 0;
   popup.on('framenavigated', (frame) => {
     if (frame === popup.mainFrame()) popupReloads += 1;
@@ -1598,7 +1656,7 @@ test('recognizes anime before playback and confirms player after playback starts
     next.player.progress = 0.42;
     await chrome.storage.session.set({ [key]: next });
   }, `tab:${tabId}`);
-  await expect(popup.locator('#progress')).toHaveText('42.0%');
+  await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', '42.0');
   await popup.waitForTimeout(250);
   expect(popupReloads).toBe(0);
   await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
@@ -1649,7 +1707,7 @@ test('associates the relayed Kodik episode with the visible nested video', async
     await setSyntheticPlayback(video, '#nested-video', { currentTime: 155, paused: false });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(7);
     popup = await openPopup(tabId);
-    await expect(popup.locator('#player-check')).toHaveClass(/success/);
+    await expect(popup.locator('#playback-row')).toBeVisible();
     await expect(popup.locator('#episode')).toHaveText('Серия 7');
   } finally { await popup?.close(); await page.close(); }
 });
@@ -1680,8 +1738,8 @@ test('connects playback through a visible two-level cross-origin iframe chain', 
   await setSyntheticPlayback(nestedPlayer, '#nested-video', { currentTime: 155, paused: true });
   await waitForPlayerProgress(tabId, 0.5);
   const popup = await openPopup(tabId);
-  await expect(popup.locator('#player-check')).toHaveClass(/success/);
-  await expect(popup.locator('#progress')).toHaveText('50.0%');
+  await expect(popup.locator('#playback-row')).toBeVisible();
+  await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', '50.0');
   await expect(popup.locator('#episode')).toHaveText('Серия 2');
 
   await page.frameLocator('#outer-player').locator('#nested-video-frame').evaluate((frame) => {
@@ -2600,8 +2658,8 @@ test('tracks a full-length movie without any episode markup', async () => {
   await movie.evaluate((video: HTMLVideoElement) => video.pause());
 
   const popup = await openPopup(tabId);
-  await expect(popup.locator('#player-check')).toHaveClass(/success/);
-  await expect(popup.locator('#player-check-detail')).toContainText('Фильм / серия не размечена');
+  await expect(popup.locator('#playback-row')).toBeVisible();
+  await expect(popup.locator('#playback-position')).toHaveText(/^\d+:\d{2} \/ 5:10$/);
   await popup.close();
 
   // Episode-less record lands under the ::full key (duration 310s >= 300s guard).
@@ -2638,7 +2696,7 @@ test('shows episode and voice from an unstarted proprietary iframe shell', async
   await expect(popup.locator('#player-check')).toHaveClass(/waiting/u);
   await expect(popup.locator('#episode')).toHaveText('Серия 6');
   await expect(popup.locator('#voice')).toHaveText('AniTime Voice');
-  await expect(popup.locator('#player-count')).toHaveText('1');
+  await expect(popup.locator('#player-check')).toHaveAttribute('title', 'iframe-shell · 1 плеер');
   const syncButton = popup.locator('#resume-sync');
   await expect(syncButton).toBeEnabled();
   await openSettings(popup);
@@ -2959,10 +3017,11 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
   expect(JSON.stringify(last)).not.toContain('127.0.0.1');
   expect(JSON.stringify(last)).not.toContain('http');
 
-  // Попап показывает позицию активного цикла.
+  // Текущая позиция и совпадающая серверная точка занимают одну строку.
   const popup = await openPopup(tabId);
-  await expect(popup.locator('#resume')).toBeVisible();
+  await expect(popup.locator('#playback-position')).toHaveText(/Серия 2 · \d+:\d{2} \/ 5:10/);
   await expect(popup.locator('#resume')).toContainText(/Серия 2 · \d+:\d{2}\s+AniTime Voice · Обновлено: сегодня/);
+  await expect(popup.locator('#resume-row')).toBeHidden();
 
   // Кнопка ручного синка: работает и уходит в кулдаун (защита от закликивания).
   const syncButton = popup.locator('#resume-sync');
@@ -3015,7 +3074,9 @@ test('a short earlier episode stays local and leaves the server resume on episod
     popup = await openPopup(tabId);
     await popup.setViewportSize({ width: 390, height: 700 });
     await expect(popup.locator('#resume')).toContainText('Серия 7 · 22:51');
-    await expect(popup.locator('#resume')).toContainText('Последний запуск: Серия 1 · 0:19 · сегодня');
+    await expect(popup.locator('#last-launch-row')).toBeVisible();
+    await expect(popup.locator('#last-launch-position')).toHaveText('Серия 1 · 0:19');
+    await expect(popup.locator('#last-launch-meta')).toHaveText('сегодня');
     expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     await popup.screenshot({ path: testInfo.outputPath('resume-popup-390.png') });
     await popup.close();
@@ -3206,9 +3267,9 @@ test('keeps the visible episodic player active when a hidden short video is also
   await page.waitForTimeout(150);
 
   const popup = await openPopup(tabId);
-  await expect(popup.locator('#player-count')).toHaveText('2');
+  await expect(popup.locator('#playback-row')).toHaveAttribute('title', /html5 · 2 плеера$/);
   await expect(popup.locator('#episode')).toHaveText('Серия 2');
-  await expect(popup.locator('#progress')).toHaveText('50.0%');
+  await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', '50.0');
   await expect(popup.locator('#status')).toHaveText('смотрю');
   await expect(popup.locator('#voice')).toHaveText('AniTime Voice');
   expect((await storedTabState(tabId))?.player?.episode).toBe(2);
@@ -3256,7 +3317,7 @@ test('popup keeps paused display-only episode and progress across session update
   await expect(popup.locator('#episode')).toHaveText('Серия 2');
   await expect(popup.locator('#status')).toHaveText('пауза');
   await expect(popup.locator('#voice')).toHaveText('—');
-  await expect(popup.locator('#progress')).toHaveText('50.0%');
+  await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', '50.0');
   let reloads = 0;
   popup.on('framenavigated', (frame) => {
     if (frame === popup.mainFrame()) reloads += 1;
@@ -3266,7 +3327,7 @@ test('popup keeps paused display-only episode and progress across session update
   await worker.evaluate(async ({ key, snapshot }) => {
     await chrome.storage.session.set({ [key]: snapshot });
   }, { key, snapshot });
-  await expect(popup.locator('#progress')).toHaveText('60.0%');
+  await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', '60.0');
   await expect(popup.locator('#episode')).toHaveText('Серия 3');
   expect(reloads).toBe(0);
   await popup.close();
@@ -3664,7 +3725,7 @@ test('disabling account sync keeps anime and live progress visible on a new page
   await expect(localPopup.locator('#title')).toBeVisible();
   await expect(localPopup.locator('#title')).toHaveText('Расхититель гробниц');
   await expect(localPopup.locator('#episode')).toHaveText('Серия 2');
-  await expect(localPopup.locator('#player-check')).toHaveClass(/success/);
+  await expect(localPopup.locator('#playback-row')).toBeVisible();
   await expect(localPopup.locator('#progress-time')).toHaveText('2:40 / 5:10');
   await localPopup.close();
   await next.close();
@@ -3695,7 +3756,7 @@ test('clean extension storage tracks locally after privacy consent without an ac
     await expect(popup.locator('#title')).toBeVisible();
     await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
     await expect(popup.locator('#episode')).toHaveText('Серия 2');
-    await expect(popup.locator('#player-check')).toHaveClass(/success/);
+    await expect(popup.locator('#playback-row')).toBeVisible();
     await expect(popup.locator('#progress-time')).toHaveText('2:40 / 5:10');
   } finally {
     await popup?.close();
