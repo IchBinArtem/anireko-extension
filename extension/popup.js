@@ -120,8 +120,10 @@
     return value >= 3600 ? `${Math.floor(value / 3600)}:${tail}` : tail;
   };
   let displayedResume = null;
+  let displayedLaunch = null;
   const clearResume = () => {
     displayedResume = null;
+    displayedLaunch = null;
     document.getElementById('resume-row').hidden = true;
     document.getElementById('last-launch-row').hidden = true;
     document.getElementById('resume-label').hidden = true;
@@ -131,11 +133,24 @@
   };
   const playbackReady = (player) => player?.playbackStarted === true && Number.isFinite(player.currentTime)
     && Number.isFinite(player.duration) && player.duration > 0;
+  const sameEpisode = (a, b) => (a.episode ?? null) === (b.episode ?? null);
+  const voiceKey = (voice) => typeof voice === 'string' ? voice.trim().toLowerCase() : '';
+  const sameViewingEntry = (a, b) => sameEpisode(a, b)
+    && (!voiceKey(a.voice) || !voiceKey(b.voice) || voiceKey(a.voice) === voiceKey(b.voice));
   const updateResumeVisibility = (player) => {
-    const show = displayedResume && (!playbackReady(player)
-      || (player.episode ?? null) !== (displayedResume.episode ?? null)
-      || displayedResume.position - player.currentTime > 60);
-    document.getElementById('resume-row').hidden = !show;
+    const live = playbackReady(player) ? {
+      episode: player.episode, currentTime: player.currentTime,
+      voice: displayVoice(latestDisplayState) || player.voice,
+    } : null;
+    const resume = displayedResume;
+    const launch = displayedLaunch;
+    const showResume = resume && (!live || (!sameViewingEntry(live, resume)
+      && !(sameEpisode(live, resume) && Math.abs(resume.position - live.currentTime) <= 60)));
+    const fromCurrentTab = launch?.navigationToken && launch.navigationToken === latestDisplayState?.navigationToken;
+    document.getElementById('resume-row').hidden = !showResume;
+    document.getElementById('last-launch-row').hidden = !launch
+      || Boolean(live && (fromCurrentTab || sameViewingEntry(live, launch)))
+      || Boolean(showResume && sameViewingEntry(resume, launch));
   };
   const renderPlaybackProgress = (player) => {
     document.getElementById('progress-time').textContent = playbackReady(player)
@@ -1251,22 +1266,84 @@
     }
   }
   const saveWarning = document.getElementById('watch-save-warning');
+  const saveRetry = document.getElementById('watch-save-retry');
+  const saveError = document.getElementById('watch-save-error');
+  const saveRetryKey = `watch-save-retry:${currentUserId}:${match?.animeId}`;
   let saveWarningRequest = 0;
+  let saveRetryTimer;
+  let saveRetryBusy = false;
+  const readWatchSaveStatus = () => requestBackground('popup-watch-save-status', {
+    tabId: tab?.id, animeId: Number(match.animeId), expectedUserId: currentUserId,
+  }).catch(() => null);
+  function showSaveRetryState(state) {
+    if (saveRetryTimer !== undefined) clearTimeout(saveRetryTimer);
+    saveRetryTimer = undefined;
+    const remaining = (state?.until ?? 0) - Date.now();
+    saveRetry.disabled = saveRetryBusy || remaining > 0;
+    saveError.textContent = state?.reason ? t(state.reason) : '';
+    saveError.hidden = !state?.reason;
+    if (remaining > 0) {
+      saveRetryTimer = setTimeout(() => {
+        saveRetry.disabled = saveRetryBusy;
+      }, remaining);
+    }
+  }
   async function renderWatchSaveWarning() {
     const request = ++saveWarningRequest;
     if (!syncAccountActive || match?.status !== 'ok') {
       saveWarning.hidden = true;
       return;
     }
-    const result = await requestBackground('popup-watch-save-status', {
-      tabId: tab?.id, animeId: Number(match.animeId), expectedUserId: currentUserId,
-    }).catch(() => null);
-    if (request === saveWarningRequest) saveWarning.hidden = result?.rejected !== true;
+    const [result, storedRetry] = await Promise.all([
+      readWatchSaveStatus(), chrome.storage.session.get(saveRetryKey).catch(() => ({})),
+    ]);
+    if (request !== saveWarningRequest || saveRetryBusy) return;
+    saveWarning.hidden = result?.rejected !== true;
+    showSaveRetryState(storedRetry[saveRetryKey]);
   }
+  saveRetry.addEventListener('click', async () => {
+    if (saveWarning.hidden || saveRetry.disabled || !syncAccountActive || saveRetryBusy) return;
+    saveRetryBusy = true;
+    ++saveWarningRequest;
+    pauseSessionStateReload = true;
+    saveRetry.setAttribute('aria-busy', 'true');
+    showSaveRetryState();
+    let response;
+    let retryState = { until: Date.now() + SYNC_COOLDOWN_MS };
+    try {
+      await chrome.storage.session.set({ [saveRetryKey]: retryState });
+      response = await requestBackground('popup-sync-current', {
+        tabId: tab?.id, expectedUserId: currentUserId, retryRejected: true,
+      });
+    } catch { /* Treat transport failure the same as an unavailable site. */ }
+    const status = response?.payload?.writeStatus ?? response?.status ?? 0;
+    const saved = response?.ok && !response.payload?.writeFailed
+      && (await readWatchSaveStatus())?.rejected === false;
+    if (saved) {
+      retryState = null;
+      saveWarning.hidden = true;
+      await chrome.storage.session.remove(saveRetryKey).catch(() => {});
+    } else {
+      const reason = status === 401 || response?.payload?.error === 'sync_account_mismatch' ? 'watchSaveSignIn'
+        : status === 403 ? 'watchSaveForbidden'
+          : status === 409 ? 'watchSaveAccountChanged'
+            : status === 0 || status >= 500 ? 'watchSaveUnavailable' : 'syncFailed';
+      retryState = { until: Date.now() + SYNC_COOLDOWN_MS, reason };
+      await chrome.storage.session.set({ [saveRetryKey]: retryState }).catch(() => {});
+    }
+    saveRetryBusy = false;
+    saveRetry.removeAttribute('aria-busy');
+    showSaveRetryState(retryState);
+    if (saved) {
+      await renderWatchCycle(false).then(() => renderResume(false)).catch(() => {});
+    }
+    pauseSessionStateReload = false;
+  });
   chrome.storage.onChanged.addListener((changes, area) => {
     if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1']
       || changes['auto-mark'] || changes['sync-account']))
-      || (area === 'session' && (changes[`watch-init-rejected:${tab?.id}`] || changes['popup-session-info-v1']))) {
+      || (area === 'session' && (changes[`watch-init-rejected:${tab?.id}`] || changes['popup-session-info-v1']
+        || changes[saveRetryKey]))) {
       renderWatchSaveWarning();
     }
     const snapshotChange = changes[`popup-history:${currentUserId}:${match?.animeId}`];
@@ -1339,10 +1416,11 @@
     const playing = player?.playing === true;
     const atOpen = state.resumeAtOpen;
     if (playing) {
-      if (!atOpen || atOpen.navigationToken !== state.navigationToken || confirmedAnimeId === null
-        || atOpen.animeId !== confirmedAnimeId || !(atOpen.position > 0)) return;
-      resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
-      lastLaunch = atOpen.lastLaunch;
+      if (atOpen?.navigationToken === state.navigationToken && confirmedAnimeId !== null
+        && atOpen.animeId === confirmedAnimeId && atOpen.position > 0) {
+        resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
+        lastLaunch = atOpen.lastLaunch;
+      }
     }
     const cycleOwned = !localOnly && !playing && syncAccountActive && !watchHistoryOffline
       && watchProjection?.snapshot?.history_adopted !== false;
@@ -1418,7 +1496,7 @@
         };
       }
     }
-    if (!playing && (!resume || !cycleOwned || Number.isFinite(resume.at))) {
+    if ((playing && !lastLaunch) || (!playing && (!resume || !cycleOwned || Number.isFinite(resume.at)))) {
       const titleKey = String(recognition.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
       const records = Object.entries(stored['watch-history']?.records || {})
         .filter(([recordKey, record]) => confirmedAnimeId !== null
@@ -1428,26 +1506,38 @@
         .map(([, record]) => record);
       lastLaunch = records.map(record => record?.lastLaunch).filter(Boolean)
         .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)[0];
-      const points = records.map(record => AniRekoActivity.resumePoint(record))
-        .filter((record) => Number.isFinite(record?.position) && record.position > 0);
-      const last = points.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
-      const sameObservation = resume && last?.episode === resume.episode
-        && Math.round(last.position) === resume.position && (last.voice || null) === resume.voice
-        && Math.floor(last.lastWatchedAt / 1000) * 1000 === resume.at;
-      if (last && (!resume || (Number.isFinite(last.lastWatchedAt)
-        && last.lastWatchedAt > (Number.isFinite(resume.at) ? resume.at : 0) && !sameObservation))) {
-        resume = {
-          episode: last.episode,
-          position: last.position,
-          voice: last.voice || null,
-          at: last.lastWatchedAt,
-        };
+      if (!playing) {
+        const points = records.map(record => AniRekoActivity.resumePoint(record))
+          .filter((record) => Number.isFinite(record?.position) && record.position > 0);
+        const last = points.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
+        const sameObservation = resume && last?.episode === resume.episode
+          && Math.round(last.position) === resume.position && (last.voice || null) === resume.voice
+          && Math.floor(last.lastWatchedAt / 1000) * 1000 === resume.at;
+        if (last && (!resume || (Number.isFinite(last.lastWatchedAt)
+          && last.lastWatchedAt > (Number.isFinite(resume.at) ? resume.at : 0) && !sameObservation))) {
+          resume = {
+            episode: last.episode,
+            position: last.position,
+            voice: last.voice || null,
+            at: last.lastWatchedAt,
+          };
+        }
       }
     }
     // A Start/adoption read can finish while the older bulk read awaits.
     if (!localOnly && !playing && !cycleOwned && syncAccountActive && !watchHistoryOffline
       && watchProjection?.snapshot?.history_adopted !== false) return;
-    if (!resume) return;
+    const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;
+    if (Number.isFinite(launchAt) && (!resume || launchAt > resume.at)) {
+      const episode = lastLaunch.episode == null ? null : t('episodeLabel', String(lastLaunch.episode));
+      document.getElementById('last-launch-position').textContent = [episode, clockTime(lastLaunch.position)].filter(Boolean).join(' · ');
+      document.getElementById('last-launch-meta').textContent = [lastLaunch.voice, fmtWhen(launchAt)].filter(Boolean).join(' · ');
+      displayedLaunch = lastLaunch;
+    }
+    if (!resume) {
+      updateResumeVisibility(displayPlayer(latestDisplayState));
+      return;
+    }
     const parts = [];
     if (resume.episode != null) parts.push(t('episodeLabel', String(resume.episode)));
     parts.push(clockTime(resume.position));
@@ -1467,14 +1557,6 @@
     }
     displayedResume = resume;
     updateResumeVisibility(displayPlayer(latestDisplayState));
-    const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;
-    if (Number.isFinite(launchAt) && launchAt > resume.at
-      && (lastLaunch.episode !== resume.episode || Math.round(lastLaunch.position) !== Math.round(resume.position))) {
-      const episode = lastLaunch.episode == null ? null : t('episodeLabel', String(lastLaunch.episode));
-      document.getElementById('last-launch-position').textContent = [episode, clockTime(lastLaunch.position)].filter(Boolean).join(' · ');
-      document.getElementById('last-launch-meta').textContent = fmtWhen(launchAt);
-      document.getElementById('last-launch-row').hidden = false;
-    }
   }
   if (!syncAccountActive) renderResume(false);
 

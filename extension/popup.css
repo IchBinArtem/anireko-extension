@@ -260,6 +260,19 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 .viewing-row-muted .viewing-position { color: var(--text-2); font-weight: 600; }
 .viewing-row-muted .viewing-icon { color: var(--text-3); background: var(--surface-3); }
 #watch-save-warning .viewing-label { color: var(--warn); font-weight: 600; }
+#watch-save-retry {
+  grid-column: 2; justify-self: start; max-width: 100%; padding: 3px 8px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--surface-3);
+  color: var(--text-2); font: inherit; font-size: 11px; cursor: pointer;
+}
+#watch-save-retry:disabled { opacity: .65; cursor: default; }
+#watch-save-retry[aria-busy="true"]::before {
+  content: ""; display: inline-block; vertical-align: -.1em; margin-right: 5px;
+  width: .75em; height: .75em; border: 1px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: watch-save-spin .8s linear infinite;
+}
+@keyframes watch-save-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #watch-save-retry[aria-busy="true"]::before { animation: none; } }
 .ok { color: var(--success); }
 .warn { color: var(--warn); }
 

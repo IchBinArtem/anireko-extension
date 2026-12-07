@@ -696,7 +696,8 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   const watched = best.completed || (best.duration > 0 && best.position / best.duration >= 0.8);
   const lastLaunch = latestLaunch && latestLaunch.lastWatchedAt > best.at
     && (latestLaunch.episode !== best.episode || Math.round(latestLaunch.position) !== Math.round(best.position))
-    ? { episode: latestLaunch.episode ?? null, position: latestLaunch.position, at: latestLaunch.lastWatchedAt }
+    ? { episode: latestLaunch.episode ?? null, position: latestLaunch.position, at: latestLaunch.lastWatchedAt,
+      voice: latestLaunch.voice || null, navigationToken: latestLaunch.navigationToken || null }
     : null;
   // Where the user stopped before this page opened. The popup keeps showing it
   // while the video plays; live progress would only repeat the player card.
@@ -710,7 +711,9 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
       title: String(state.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
-      watched, at: best.at > 0 ? best.at : null, lastLaunch }, { frameId: 0 });
+      watched, at: best.at > 0 ? best.at : null,
+      lastLaunch: lastLaunch && { episode: lastLaunch.episode, position: lastLaunch.position, at: lastLaunch.at },
+    }, { frameId: 0 });
   } catch { /* the page went away or has no detector */ }
 }
 
@@ -2068,7 +2071,7 @@ async function preserveEndBehindPendingCommand(event, binding, target, inFlight)
   return preserveDeferredWatchEnd(event, binding, target, witness);
 }
 
-async function retryWatchCommand(binding, expectedCommandId) {
+async function retryWatchCommand(binding, expectedCommandId, reportStatus = false) {
   if (watchMutation) throw new Error('history_capability_changed');
   const replayProgress = {};
   const reservation = reserveWatchMutation(replayProgress);
@@ -2150,7 +2153,8 @@ async function retryWatchCommand(binding, expectedCommandId) {
       }
       if (Number.isFinite(fresh?.retryAfterMs)) await rememberWatchRetryAfter(binding, expectedCommandId, fresh.retryAfterMs);
     }
-    if (!delivered.acknowledged && !delivered.settled) return { ok: false, status: 409,
+    if (!delivered.acknowledged && !delivered.settled) return { ok: false,
+      status: reportStatus ? delivered.response?.status ?? 0 : 409,
       payload: { pending: true, retryAfterMs: delivered.response?.retryAfterMs } };
     if (delivered.acknowledged) {
       await confirmDeferredEndPredecessor(binding, pending.request, replayProgress);
@@ -3540,7 +3544,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
     const liveEvent = liveUsable ? event : null;
     if (initialize) {
       const result = await executeWatchCapability(initialize.capabilityId, writeBinding, undefined, liveEvent);
-      if (!result.ok) return failed;
+      if (!result.ok) return { ...failed, writeStatus: result.status };
       projection = result.payload;
     }
     const start = projection.actions.find(action => action.command === 'start');
@@ -3680,7 +3684,7 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
       resumePoint: eligible && Math.round(player.currentTime) > 0 ? observation
         : (storedRecord === existing ? AniRekoActivity.resumePoint(existing) : null),
       lastLaunch: player.playbackStarted && Math.round(player.currentTime) > 0
-        ? observation : existing.lastLaunch,
+        ? { ...observation, navigationToken: event.navigationToken } : existing.lastLaunch,
     };
     const dateKey = localDateKey(player.observedAt);
     // The day counts what was actually watched: opening an episode page, a
@@ -4260,6 +4264,7 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), che
       progressSynced: Number(state.progressSync?.at || 0) > progressAt,
       statusSynced: false,
       writeFailed: syncOutcome.writeFailed,
+      ...(syncOutcome.writeStatus !== undefined && { writeStatus: syncOutcome.writeStatus }),
       confirmationRequired: syncOutcome.confirmationRequired === true,
       animeTitle: syncOutcome.animeTitle || null,
     },
@@ -4402,10 +4407,16 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       ) };
     }
     case 'popup-sync-current': {
-      await currentSessionInfo(true, writeBinding);
+      const session = await currentSessionInfo(true, writeBinding);
+      const userId = Number(message.expectedUserId);
+      if (message.retryRejected === true) {
+        if (!session.ok) return { ok: false, status: session.status };
+        const signedInId = Number(session.payload?.user?.id);
+        if (!session.payload?.success || !(signedInId > 0)) return { ok: false, status: 401 };
+        if (signedInId !== userId) return { ok: false, status: 409 };
+      }
       requireLocalWrite(writeBinding);
       const state = stateByTab[String(message.tabId)];
-      const userId = Number(message.expectedUserId);
       const animeId = state?.match?.animeId;
       const key = Number.isSafeInteger(userId) && Number.isSafeInteger(animeId)
         ? popupHistoryKey(userId, animeId) : null;
@@ -4417,8 +4428,8 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         && pending.expected_user_id === userId && pending.anime_id === animeId
         && (await activeSyncAccount(writeBinding))?.userId === userId
         && await verifyWatchDocument(captureProgressEvent(state), writeBinding);
-      const result = retry ? await retryWatchCommand(writeBinding, pending.command_id)
-        : await (message.confirmLegacyHistory === true
+      const result = retry ? await retryWatchCommand(writeBinding, pending.command_id, message.retryRejected === true)
+        : await (message.confirmLegacyHistory === true || message.retryRejected === true
           ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding));
       const after = key ? (await chrome.storage.local.get(key))[key]?.fetchedAt : null;
       requireLocalWrite(writeBinding);

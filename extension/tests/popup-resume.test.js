@@ -23,6 +23,7 @@ async function render({ match, records, playing = false, livePlayer = { playing 
     animeFound: true,
     player: { playing },
     displayPlayer: () => livePlayer,
+    displayVoice: () => livePlayer?.voice,
     latestDisplayState: tabState,
     state: tabState,
     match,
@@ -180,13 +181,43 @@ test('a short earlier episode is displayed as the last launch below the establis
 });
 
 test('popup shows the saved point only when it differs from current playback', async () => {
-  for (const [episode, currentTime, hidden] of [[3, 539, false], [3, 540, true], [3, 680, true], [2, 600, false]]) {
+  for (const [episode, currentTime, voice, hidden] of [
+    [3, 539, 'Voice A', true], [3, 540, 'Voice B', true], [3, 660, 'Voice B', true],
+    [3, 539, 'Voice B', false], [3, 661, 'Voice B', false], [2, 600, 'Voice A', false],
+  ]) {
     const resume = await render({
-      match: { status: 'ok', animeId: 101 }, records: { 'naruto::3': history(101) },
-      livePlayer: { episode, currentTime, duration: 900, playbackStarted: true },
+      match: { status: 'ok', animeId: 101 }, records: { 'naruto::3': { ...history(101), voice: 'Voice A' } },
+      livePlayer: { episode, currentTime, voice, duration: 900, playbackStarted: true },
     });
     assert.equal(resume.rowHidden, hidden, `episode ${episode} at ${currentTime}s`);
   }
+});
+
+test('popup hides a launch created by the current document and keeps a distinct voice from another document', async () => {
+  const livePlayer = { episode: 3, voice: 'Voice A', currentTime: 4, duration: 900, playbackStarted: true };
+  for (const [navigationToken, episode, voice, hidden] of [
+    ['nav-1', 4, 'Voice A', true],
+    ['other', 3, ' voice a ', true],
+    ['other', 3, 'Voice B', false],
+    ['other', 4, 'Voice A', false],
+  ]) {
+    const result = await render({
+      match: { status: 'ok', animeId: 101 }, livePlayer,
+      records: { 'naruto::3': { animeId: 101, resumePoint: null,
+        lastLaunch: { navigationToken, episode, voice, position: 4, lastWatchedAt: Date.now() } } },
+    });
+    assert.equal(result.lastLaunchHidden, hidden, `${navigationToken} episode ${episode} ${voice}`);
+  }
+});
+
+test('popup prefers the saved point when a later launch has the same episode and voice', async () => {
+  const result = await render({
+    match: { status: 'ok', animeId: 101 },
+    records: { 'naruto::3': { ...history(101), voice: 'Voice A',
+      lastLaunch: { episode: 3, voice: 'Voice A', position: 4, lastWatchedAt: Date.now() } } },
+  });
+  assert.equal(result.rowHidden, false);
+  assert.equal(result.lastLaunchHidden, true);
 });
 
 test('cycle position survives an absent or mismatched historical timestamp row', async () => {
@@ -280,7 +311,7 @@ test('cycle resume rejects malformed and terminal current projections', async ()
 test('actual repair renderer requires a human choice in every group and preserves text-only labels', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  chrome.storage.onChanged.addListener', start);
+  const end = source.indexOf('\n  const saveWarning', start);
   assert.ok(start >= 0 && end > start);
   const nodes = [];
   const element = tag => {
@@ -343,7 +374,7 @@ test('actual repair renderer requires a human choice in every group and preserve
 test('failed explicit action remains visible after a fresh nonpending projection', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  chrome.storage.onChanged.addListener', start);
+  const end = source.indexOf('\n  const saveWarning', start);
   const element = tag => ({ tagName: String(tag).toUpperCase(), children: [], events: {}, textContent: '',
     append(child) { this.children.push(child); }, replaceChildren(...children) { this.children = children; },
     addEventListener(type, callback) { this.events[type] = callback; },
@@ -399,7 +430,7 @@ test('late legacy bulk response cannot restore resume after adoption', async () 
 test('actual cycle renderer retains completion and shows only component tracked completions, not invented lifetime', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  chrome.storage.onChanged.addListener', start);
+  const end = source.indexOf('\n  const saveWarning', start);
   assert.ok(start >= 0 && end > start);
   const elements = new Map();
   const element = tag => ({ tagName: String(tag).toUpperCase(), hidden: true, textContent: '', children: [],
