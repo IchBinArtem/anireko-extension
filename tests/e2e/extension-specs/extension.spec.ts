@@ -227,9 +227,8 @@ async function setupExtension() {
   await expect(setupPopup.locator('#stats-card')).toBeHidden();
   await expect(setupPopup.locator('#settings-toggle')).toBeHidden();
   await setupPopup.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'consent-only-ru.png') });
-  // Real users start with the calendar and settings collapsed (covered by its
-  // own test). Panel contents are exercised everywhere else, so open them once
-  // for this profile; the choice is view-only localStorage of the popup origin.
+  // Keep the calendar open for the activity assertions. The legacy settings
+  // preference also exercises startup from a profile that previously saved it.
   await setupPopup.evaluate(key => localStorage.setItem(key,
     JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
   await setupPopup.locator('#privacy-accept').click();
@@ -508,11 +507,13 @@ for (const kind of ['session', 'history'] as const) {
         await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
         await expect(popup.locator('#today-time')).toHaveText('10 мин');
         await expect(popup.locator('#resume')).toBeHidden();
-        await expect(popup.locator('#resume-sync')).toBeDisabled();
         if (kind === 'session') {
+          await expect(popup.locator('#resume-sync')).toBeDisabled();
           await expect(popup.locator('#auto-mark')).toBeDisabled();
           await expect(popup.locator('#taste-match')).toBeHidden();
           await expect(popup.locator('#watch-cycle-card')).toBeHidden();
+        } else if (warm) {
+          await expect(popup.locator('#resume-sync')).toBeEnabled();
         }
         const held = await popupReadGate(kind);
         expect(held.held).toBe(true);
@@ -569,6 +570,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     });
     await popupReadGate('session', '&hold=0');
     await expect(popup.locator('#account-label')).toContainText('Demo YooKassa');
+    await openSettings(popup);
     await expect(popup.locator('#account-warning')).toBeVisible();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
     await expect(popup.locator('#taste-match')).toBeHidden();
@@ -578,6 +580,7 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect.poll(async () => (await popupReadGate('session')).pending).toBeGreaterThan(0);
     await expect(popup.locator('#progress')).toHaveText(/\d+\.\d%/, { timeout: 1500 });
     await popupReadGate('session', '&hold=0');
+    await openSettings(popup);
     await expect(popup.locator('#account-login')).toBeVisible();
     await expect(popup.locator('#auto-mark')).toBeDisabled();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
@@ -1531,6 +1534,7 @@ test('recognizes anime before playback and confirms player after playback starts
   }
   await expect(popup.locator('#hint')).toBeHidden();
   await expect(popup.locator('#account-label')).toHaveText('Авторизация — через сайт AniReko');
+  await openSettings(popup);
   await expect(popup.locator('#account-login')).toBeVisible();
   await expect(popup.locator('#account-login')).toHaveAttribute('href', `${apiBase}/ru/extension#anireko-login`);
   await expect(popup.locator('#header-login')).toHaveAttribute('href', `${apiBase}/ru/extension#anireko-login`);
@@ -1609,6 +1613,7 @@ test('recognizes anime before playback and confirms player after playback starts
   await expect(popup.locator('#voice')).toHaveText('AniTime Voice');
   await expect(popup.locator('.local-pill')).toHaveText('локально');
   await expect(popup.locator('#account-label')).toHaveText('Авторизация — через сайт AniReko');
+  await openSettings(popup);
   await expect(popup.locator('#account-login')).toBeVisible();
   await expect(popup.locator('#auto-mark')).toBeDisabled();
   // Fail closed: до явной привязки аккаунта синхронизация выключена.
@@ -3509,6 +3514,8 @@ test('popup keeps its own size like a real Chrome popup in every state and scree
     await check('anime-collapsed', popup);
     await popup.evaluate(key => localStorage.setItem(key, JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
     await popup.reload();
+    await expect(popup.locator('#settings-body')).toBeHidden();
+    await openSettings(popup);
     await expect(popup.locator('#settings-body')).toBeVisible();
     await check('anime-panels-open', popup);
     await popup.close();
