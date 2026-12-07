@@ -262,19 +262,19 @@ test('actual popup renders local details before pending fresh account and keeps 
     localVisible(ui);
     assert.equal(ui.get('auto-mark').disabled, true);
     assert.equal(ui.get('resume-sync').disabled, true);
-    assert.equal(ui.get('resume').hidden, true);
+    assert.equal(ui.get('resume').hidden, false);
     assert.ok(ui.calls.every(call => !/command|retry|sync-current|update-preferences/.test(call.type)));
   } finally { gate.resolve(authorized(18)); await ui.done; await tick(); }
 });
 
-test('actual popup renders progress before pending adopted-history response and never borrows legacy resume', async () => {
+test('actual popup shows local resume while adopted history loads and then applies its projection', async () => {
   const gate = deferred();
   const ui = popup({ account: authorized(18), projection: gate.promise });
   try {
     await tick();
     assert.ok(ui.calls.some(call => call.type === 'popup-watch-history'));
     localVisible(ui);
-    assert.equal(ui.get('resume').hidden, true);
+    assert.equal(ui.get('resume').hidden, false);
     assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'),
       'calendar reads must not become a legacy resume fallback');
   } finally { gate.resolve(history(true)); await ui.done; await tick(); }

@@ -7,8 +7,8 @@ require('../lib/activity.js');
 
 async function render({ match, records, playing = false, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
-  const start = source.indexOf('  async function renderResume(force) {');
-  const end = source.indexOf('  renderResume(false);', start);
+  const start = source.indexOf('  async function renderResume(force, localOnly = false) {');
+  const end = source.indexOf('  if (!syncAccountActive) renderResume(false);', start);
   assert.ok(start >= 0 && end > start, 'execute the actual production renderer');
   const elements = {
     'resume-label': { hidden: true },
@@ -23,6 +23,7 @@ async function render({ match, records, playing = false, tabState = { navigation
     syncAccountActive,
     currentUserId,
     watchProjection,
+    watchHistoryOffline: false,
     recognition: { title: 'Naruto' },
     stored: { 'watch-history': { records } },
     dateLocale: 'en-US',
@@ -48,7 +49,7 @@ const history = (animeId, position = 600) => ({ animeId, position, episode: 3, l
 test('popup rejected bulk cache cannot return through offline fallback and authorized recovery is clean', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function loadResumeBulk(force) {');
-  const end = source.indexOf('\n  async function renderResume(force) {', start);
+  const end = source.indexOf('\n  async function renderResume(force, localOnly = false) {', start);
   for (const status of [401, 409]) for (const outcome of ['503', 'throw', 'success']) {
     const cache = { userId: 18, byAnime: { 1: { episode: 3, position_sec: 600 } }, fetchedAt: 1,
       authRejectedUserId: 18, authRejectedStatus: status };
@@ -71,7 +72,7 @@ test('popup rejected bulk cache cannot return through offline fallback and autho
 test('a bulk port rejection after revocation cannot return a previously accepted account snapshot', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function loadResumeBulk(force) {');
-  const end = source.indexOf('\n  async function renderResume(force) {', start);
+  const end = source.indexOf('\n  async function renderResume(force, localOnly = false) {', start);
   let reject;
   const held = new Promise((_, fail) => { reject = fail; });
   const context = vm.createContext({ syncAccountActive: true, currentUserId: 18,
@@ -93,7 +94,7 @@ test('a bulk port rejection after revocation cannot return a previously accepted
 test('popup never bypasses worker authorization even when persisted bulk cache is fresh', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function loadResumeBulk(force) {');
-  const end = source.indexOf('\n  async function renderResume(force) {', start);
+  const end = source.indexOf('\n  async function renderResume(force, localOnly = false) {', start);
   let calls = 0;
   const context = vm.createContext({ syncAccountActive: true, currentUserId: 18,
     localWriteRevision: 'revision', accountActivityEpoch: 0, accountActivityCache: null,

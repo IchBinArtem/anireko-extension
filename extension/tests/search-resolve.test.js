@@ -2676,7 +2676,7 @@ test('popup acknowledged progress refresh stays scoped to the current account an
       assert.equal(other?.ok, true, 'unrelated scope keeps its own history read available');
       assert.equal(other.payload.snapshot.requested_anime_id, animeId);
     }
-    assert.deepEqual(scopes, [[18, 202], [18, 101], [18, 202], [19, 101]]);
+    assert.deepEqual(scopes, [[18, 202], [18, 101], [19, 101]]);
     activeUser = 18;
     vm.runInContext('invalidateWatchController()', context);
     const sameTitleProjection = await context.loadWatchController(
@@ -3667,10 +3667,27 @@ test('tab close cannot adopt another tab ID stored under its key', async () => {
   assert.equal(authorizations, 0);
 });
 
+test('popup session cache survives worker memory loss and refreshes after ten minutes', async () => {
+  let requests = 0;
+  const { context } = loadServiceWorker({ fetchImpl: async () => {
+    requests++;
+    return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 18, name: 'Viewer' } }) };
+  } });
+  const read = () => context.handlePopupRequest({ type: 'popup-session-info' });
+  assert.equal((await read()).payload.user.id, 18);
+  vm.runInContext('sessionInfoCache = null; sessionInfoExpiresAt = 0;', context);
+  assert.equal((await read()).payload.user.id, 18);
+  assert.equal(requests, 1);
+  vm.runInContext('sessionInfoExpiresAt -= 10 * 60_000;', context);
+  await read();
+  assert.equal(requests, 2);
+});
+
 test('session response binds the newly shown account to a fresh popup capability', async () => {
   const { context } = loadServiceWorker({ fetchImpl: async () => ({ ok: true, status: 200,
     json: async () => ({ success: true, user: { id: 19 } }) }) });
   context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 18 } } });
+  vm.runInContext('sessionInfoExpiresAt = 0', context);
   const runtime = await context.handlePopupRequest({ type: 'popup-runtime-info' });
   const session = await context.handlePopupRequest({ type: 'popup-session-info',
     expectedRevision: runtime.payload.localWriteRevision });
@@ -3686,6 +3703,7 @@ test('guest session refresh keeps local clear available in the actual popup acco
   const { context, storage } = loadServiceWorker({ fetchImpl: async () => ({ ok: false, status: 401,
     json: async () => ({ success: false, error: 'unauthorized' }) }) });
   context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 18 } } });
+  vm.runInContext('sessionInfoExpiresAt = 0', context);
   const runtime = await context.handlePopupRequest({ type: 'popup-runtime-info' });
   await storage.local.set({ sentinel: 'must-clear' });
   const elements = new Map();

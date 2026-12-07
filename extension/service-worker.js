@@ -200,6 +200,8 @@ chrome.storage.session.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.ca
 // the live cookie session, and the server compares expected_user_id again to
 // close the race between this check and the write.
 const SESSION_INFO_TTL_MS = 60_000;
+const POPUP_SESSION_TTL_MS = 10 * 60_000;
+const POPUP_SESSION_KEY = 'popup-session-info-v1';
 let sessionInfoCache = null;
 let sessionInfoExpiresAt = 0;
 let sessionInfoInFlight = null;
@@ -231,22 +233,43 @@ function noteSessionIdentity(result) {
   return result;
 }
 
-async function currentSessionInfo(force = false, writeBinding = captureLocalWrite()) {
+async function currentSessionInfo(force = false, writeBinding = captureLocalWrite(), ttl = SESSION_INFO_TTL_MS) {
   requireLocalWrite(writeBinding);
-  if (!force && sessionInfoCache && Date.now() < sessionInfoExpiresAt) return sessionInfoCache;
+  if (!force && ttl === POPUP_SESSION_TTL_MS && !sessionInfoCache && !sessionInfoInFlight) {
+    const saved = (await chrome.storage.session.get(POPUP_SESSION_KEY))[POPUP_SESSION_KEY];
+    requireLocalWrite(writeBinding);
+    const age = Date.now() - saved?.fetchedAt;
+    if (!sessionInfoCache && !sessionInfoInFlight && Number.isFinite(saved?.fetchedAt) && age >= 0 && age < ttl
+      && Number.isSafeInteger(saved.user?.id) && saved.user.id > 0) {
+      sessionInfoCache = { ok: true, status: 200, payload: { success: true, user: saved.user } };
+      sessionInfoExpiresAt = saved.fetchedAt + SESSION_INFO_TTL_MS;
+    }
+  }
+  const cacheTtl = sessionInfoCache?.ok ? ttl : SESSION_INFO_TTL_MS;
+  if (!force && sessionInfoCache && Date.now() < sessionInfoExpiresAt - SESSION_INFO_TTL_MS + cacheTtl) return sessionInfoCache;
   if (sessionInfoInFlight) return sessionInfoInFlight;
   const pending = apiClient.request('session-info')
-    .then((result) => { requireLocalWrite(writeBinding); return noteSessionIdentity(result); })
-    .catch((error) => {
+    .catch(() => ({ ok: false, status: 503, payload: null }))
+    .then(async (result) => {
       requireLocalWrite(writeBinding);
-      return noteSessionIdentity({ ok: false, status: 503, payload: null });
+      noteSessionIdentity(result);
+      const binding = captureLocalWrite();
+      const user = result.payload?.user;
+      const id = Number(user?.id);
+      if (sessionIdentityKey(result) === `user:${id}`) {
+        await setSession(binding, { [POPUP_SESSION_KEY]: { fetchedAt: sessionInfoExpiresAt - SESSION_INFO_TTL_MS,
+          user: { id, name: typeof user.name === 'string' ? user.name.slice(0, 200) : '' } } }).catch(() => {});
+      } else {
+        await removeSession(binding, POPUP_SESSION_KEY).catch(() => {});
+      }
+      return result;
     })
     .finally(() => { if (sessionInfoInFlight === pending) sessionInfoInFlight = null; });
   sessionInfoInFlight = pending;
   return pending;
 }
 
-async function activeSyncAccount(writeBinding = captureLocalWrite(), forceSession = true) {
+async function activeSyncAccount(writeBinding = captureLocalWrite(), forceSession = true, ttl = SESSION_INFO_TTL_MS) {
   if (!await privacyConsentAccepted()) return null;
   const stored = await chrome.storage.local.get(['auto-mark', SYNC_ACCOUNT_KEY]);
   const bound = stored[SYNC_ACCOUNT_KEY];
@@ -255,7 +278,7 @@ async function activeSyncAccount(writeBinding = captureLocalWrite(), forceSessio
     return null;
   }
   try {
-    const { ok, payload } = await currentSessionInfo(forceSession, writeBinding);
+    const { ok, payload } = await currentSessionInfo(forceSession, writeBinding, ttl);
     requireLocalWrite(writeBinding);
     const currentUserId = Number(payload?.user?.id);
     if (!ok || !payload?.success || currentUserId !== expectedUserId) return null;
@@ -1299,6 +1322,7 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
           // Copy to prevent an async consumer or popup from changing admission.
           entry.snapshot = JSON.parse(JSON.stringify(response.payload));
           watchSnapshotRefreshRevisions.set(entry.snapshot, { generation: entry.generation, revision: entry.refreshRevision });
+          await savePopupHistory(writeBinding, userId, entry.animeId, entry.snapshot);
         }
       } catch { /* unavailable remains unknown, not an implicit legacy fallback */ }
       finally { entry.pending = null; }
@@ -1308,6 +1332,14 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
   if (!isCurrent() || watchHistoryReads.get(event.liveState) !== entry
     || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return null;
   return entry.snapshot;
+}
+
+const POPUP_HISTORY_TTL_MS = 24 * 60 * 60_000;
+const popupHistoryKey = (userId, animeId) => `popup-history:${userId}:${animeId}`;
+
+async function savePopupHistory(binding, userId, animeId, snapshot) {
+  const key = popupHistoryKey(userId, animeId);
+  await setLocal(binding, { [key]: { fetchedAt: Date.now(), snapshot } });
 }
 
 function watchRefreshCurrent(revision, userId, animeId, effectiveAnimeId) {
@@ -1459,6 +1491,18 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
       }
       requireLocalWrite(binding);
       const response = await apiClient.request(action, request);
+      if (action !== 'history-read' && (response.ok || response.status === 409
+        || response.status === 0 || response.status >= 500)) {
+        const original = action === 'history-settle' ? request.request : request;
+        if (original?.anime_id && original.expected_user_id) {
+          await removeLocal(binding, [popupHistoryKey(original.expected_user_id, original.anime_id),
+            popupHistoryKey(original.expected_user_id, original.expected_effective_anime_id || original.anime_id)]).catch(() => {});
+        }
+      }
+      if (action === 'history-read' && !request.page && response.ok
+        && validWatchHistorySnapshot(response.payload, request.expected_user_id, request.anime_id)) {
+        await savePopupHistory(binding, request.expected_user_id, request.anime_id, response.payload).catch(() => {});
+      }
       const commandId = action === 'history-settle' ? request.request?.command_id : request.command_id;
       if (commandId && Number.isFinite(response?.retryAfterMs) && response.retryAfterMs > 0) {
         await rememberWatchRetryAfter(binding, commandId, response.retryAfterMs);
@@ -1699,6 +1743,7 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
       throw new Error('history_capability_changed');
     }
     if (automaticEvent && !progressEventCurrent(automaticEvent, binding)) throw new Error('media_binding_changed');
+    let updatedSnapshot = null;
     if (capability.command === 'initialize') {
       const response = await apiClient.request('history-initialize', { expected_user_id: capability.userId });
       if (!response.ok) return response;
@@ -1715,6 +1760,9 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
         await rememberWatchRetryAfter(binding, intent.request.command_id, refreshed.response.retryAfterMs);
       }
       if (!refreshed.refreshed) return { ok: false, status: 409, payload: { pending: true, acknowledged: true } };
+      if (validWatchHistorySnapshot(refreshed.snapshot, capability.userId, commandEvent.match.animeId)) {
+        updatedSnapshot = refreshed.snapshot;
+      }
     }
     // Accepted mutations retire every pre-command read, including other tabs and
     // GETs started while the command held its reservation.
@@ -1725,7 +1773,7 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
       watchManualStopKey(capability.userId, capability.request.expected_effective_anime_id)]);
       watchPlayObservations.delete(capability.event.liveState);
     }
-    const projection = await loadWatchController(commandEvent, binding, capability.userId);
+    const projection = await loadWatchController(commandEvent, binding, capability.userId, updatedSnapshot);
     return { ok: true, status: 200, payload: projection };
   } finally {
     watchCycleJournals.delete(journal);
@@ -2034,6 +2082,9 @@ async function retryWatchCommand(binding, expectedCommandId) {
         expected_user_id: account.userId });
       requireLocalWrite(binding);
       const snapshot = fresh?.payload;
+      if (fresh?.ok && validWatchHistorySnapshot(snapshot, account.userId, pending.request.anime_id)) {
+        await savePopupHistory(binding, account.userId, pending.request.anime_id, snapshot).catch(() => {});
+      }
       const sameScope = fresh?.ok === true && fresh.status === 200 && snapshot?.user_id === account.userId
         && snapshot.requested_anime_id === pending.request.anime_id
         && snapshot.effective_anime_id === pending.request.expected_effective_anime_id
@@ -2735,7 +2786,7 @@ async function bulkAccountCurrent(userId, binding, validateSession = false) {
   const consent = stored[PRIVACY_CONSENT_KEY];
   if (consent?.version !== PRIVACY_CONSENT_VERSION || !Number.isFinite(consent.acceptedAt)
     || stored['auto-mark'] !== true || Number(stored[SYNC_ACCOUNT_KEY]?.id) !== userId) return false;
-  if (validateSession) await currentSessionInfo(false, binding);
+  if (validateSession) await currentSessionInfo(false, binding, POPUP_SESSION_TTL_MS);
   requireLocalWrite(binding);
   return sessionIdentityKey(sessionInfoCache) === `user:${userId}`;
 }
@@ -4258,7 +4309,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           localWriteRevision },
       };
     case 'popup-session-info': {
-      const session = await currentSessionInfo(true, writeBinding);
+      const session = await currentSessionInfo(false, writeBinding, POPUP_SESSION_TTL_MS);
       // The read itself may observe an account transition. Pair exactly this
       // rendered account with a fresh capability, never rebind an old command.
       if (sessionInfoCache !== session) throw new Error('write_binding_changed');
@@ -4272,9 +4323,19 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return bindPopupAnime(message, writeBinding);
     case 'popup-unbind-anime':
       return unbindPopupAnime(message, writeBinding);
-    case 'popup-sync-current':
-      return message.confirmLegacyHistory === true
-        ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding);
+    case 'popup-sync-current': {
+      const state = stateByTab[String(message.tabId)];
+      const userId = Number(message.expectedUserId);
+      const animeId = state?.match?.animeId;
+      const key = Number.isSafeInteger(userId) && Number.isSafeInteger(animeId)
+        ? popupHistoryKey(userId, animeId) : null;
+      const before = key ? (await chrome.storage.local.get(key))[key]?.fetchedAt : null;
+      const result = await (message.confirmLegacyHistory === true
+        ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding));
+      const after = key ? (await chrome.storage.local.get(key))[key]?.fetchedAt : null;
+      requireLocalWrite(writeBinding);
+      return { ...result, payload: { ...result.payload, historyRefreshed: after != null && after !== before } };
+    }
     case 'popup-watch-history': {
       if (message.expectedRevision !== localWriteRevision || !Number.isInteger(message.tabId)) {
         return { ok: false, status: 409, payload: { error: 'write_binding_changed' } };
@@ -4285,7 +4346,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         return { ok: false, status: 409, payload: { error: 'current_document_required' } };
       }
       const event = captureProgressEvent(state);
-      const syncAccount = await activeSyncAccount(writeBinding);
+      const syncAccount = await activeSyncAccount(writeBinding, false, POPUP_SESSION_TTL_MS);
       if (!syncAccount || !watchDocumentCurrent(event, writeBinding)) {
         return { ok: false, status: 409, payload: { error: 'sync_account_mismatch' } };
       }
@@ -4308,7 +4369,20 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
         return { ok: false, status: refreshed.status, payload: { pending: true, retryAfterMs: refreshed.retryAfterMs } };
       }
-      const snapshot = refreshed?.generation === watchControllerGeneration ? refreshed.snapshot : null;
+      const key = popupHistoryKey(userId, animeId);
+      const savedView = (await chrome.storage.local.get(key))[key];
+      let snapshot = refreshed?.generation === watchControllerGeneration ? refreshed.snapshot : null;
+      if (!snapshot && savedView?.snapshot?.readiness === 'ready'
+        && validWatchHistorySnapshot(savedView.snapshot, userId, animeId)) {
+        snapshot = savedView.snapshot;
+      }
+      if (message.refresh === true || !snapshot) {
+        snapshot = await readWatchHistory(event, writeBinding, userId, true, true) || snapshot;
+      } else if (!Number.isFinite(savedView?.fetchedAt) || savedView.fetchedAt > Date.now()
+        || Date.now() - savedView.fetchedAt >= POPUP_HISTORY_TTL_MS) {
+        readWatchHistory(event, writeBinding, userId, true, true).catch(() => {});
+      }
+      if (!snapshot) return { ok: false, status: 503, payload: { error: 'history_unavailable' } };
       const projection = await loadWatchController(event, writeBinding, userId, snapshot);
       const storedPending = await chrome.storage.local.get(journalKey);
       if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
@@ -4415,6 +4489,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           if (keys.length) await chrome.storage.session.remove(keys);
         }
         if (clearResume) await chrome.storage.local.remove('resume-sync-at');
+        await chrome.storage.session.remove(POPUP_SESSION_KEY);
         sessionInfoCache = null;
         sessionInfoExpiresAt = 0;
         sessionInfoInFlight = null;
@@ -4712,6 +4787,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 if (AniRekoRuntimeConfig.testMode === true) {
   globalThis.AniRekoTestHooks = Object.freeze({
+    expirePopupSession() {
+      sessionInfoExpiresAt = 0;
+      return chrome.storage.session.remove(POPUP_SESSION_KEY);
+    },
     async resetLocalStorage() {
       await exclusiveLocalControl(async () => {
         const consent = await chrome.storage.local.get('privacy-consent');
@@ -4720,6 +4799,7 @@ if (AniRekoRuntimeConfig.testMode === true) {
       });
     },
     resetVolatileCaches() {
+      chrome.storage.session.remove(POPUP_SESSION_KEY).catch(() => {});
       historyCache = null;
       historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;

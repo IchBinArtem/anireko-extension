@@ -3,8 +3,13 @@
 All production requests are built by `lib/api-client.js` from the immutable `https://anireko.com` base and an action allowlist. Content scripts and the popup have no direct `fetch` egress. User-writable storage cannot redirect the API.
 
 Popup renders the validated current document's local title/player/progress and
-browser activity before waiting for account/history reads. Account checks remain
-fresh; personalized taste requires the matching freshly checked user/anime tuple.
+browser activity before waiting for account/history reads. Popup reads reuse a
+successful session check for up to ten minutes, including across worker suspension.
+Only the account ID and display name are saved in browser session storage. Mutations still require their own
+fresh authorization. The account/title history snapshot is kept in local storage
+for popup rendering. Missing snapshots load asynchronously, and snapshots at
+least 24 hours old refresh in the background. The journal's authoritative history
+read after a write also updates the saved popup snapshot.
 Account, history and resume render in order. When a navigation interrupts the
 refresh after an acknowledged progress POST, the popup can finish the
 account-bound history GET described below. Unknown adopted history still suppresses resume.

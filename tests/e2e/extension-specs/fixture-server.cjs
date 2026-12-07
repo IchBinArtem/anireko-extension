@@ -24,7 +24,7 @@ let failProgressPosts = false;
 let holdTasteResponses = false;
 const pendingTasteResponses = [];
 const popupReadGates = Object.fromEntries(['session', 'history'].map(kind =>
-  [kind, { held: false, status: 200, pending: [] }]));
+  [kind, { held: false, status: 200, pending: [], reads: 0 }]));
 function finishPopupRead(kind, response, finish) {
   const gate = popupReadGates[kind];
   if (gate.held) {
@@ -502,6 +502,7 @@ const server = http.createServer((request, response) => {
   if (request.url.startsWith('/api/extension/history.php')) {
     const query = new URL(request.url, 'http://localhost').searchParams;
     if (request.method === 'GET') {
+      popupReadGates.history.reads++;
       finishPopupRead('history', response, () => {
       if (!sessionUser || Number(query.get('expected_user_id')) !== sessionUser.id) {
         response.writeHead(409, { 'content-type': 'application/json' }); response.end('{}'); return;
@@ -921,7 +922,8 @@ const server = http.createServer((request, response) => {
     if (query.get('hold') === '1') gate.held = true;
     if (query.get('hold') === '0') releasePopupReads(kind);
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ held: gate.held, pending: gate.pending.length, status: gate.status }));
+    response.end(JSON.stringify({ held: gate.held, pending: gate.pending.length, status: gate.status,
+      reads: kind === 'session' ? sessionInfoRequests : gate.reads }));
     return;
   }
   if (request.url.startsWith('/__test/session')) {
@@ -949,6 +951,7 @@ const server = http.createServer((request, response) => {
   }
   if (request.url.startsWith('/__test/reset')) {
     for (const kind of Object.keys(popupReadGates)) {
+      popupReadGates[kind].reads = 0;
       popupReadGates[kind].status = 503;
       releasePopupReads(kind);
       popupReadGates[kind].status = 200;

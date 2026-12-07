@@ -1028,6 +1028,7 @@
   playerFieldsReady = true;
   renderPlayerFields(latestDisplayState);
 
+  await renderResume(false, true);
   await renderAccount();
   void refreshAccountActivity();
   const taste = state.taste;
@@ -1080,11 +1081,12 @@
   const SYNC_COOLDOWN_MS = 60 * 1000;
   // Unknown/adopted history must never borrow a previous cycle's legacy resume.
   let watchProjection = null;
+  let watchHistoryOffline = false;
   const watchCard = document.getElementById('watch-cycle-card');
   const watchFeedback = document.getElementById('watch-feedback');
   const watchActions = document.getElementById('watch-actions');
   let watchCycleRenderVersion = 0;
-  async function renderWatchCycle() {
+  async function renderWatchCycle(refresh = false) {
     if (!matchConfirmed || !syncAccountActive) return;
     const renderVersion = ++watchCycleRenderVersion;
     const renderEpoch = accountActivityEpoch;
@@ -1093,7 +1095,7 @@
       && localWriteRevision === renderRevision;
     const canPublish = () => renderVersion === watchCycleRenderVersion && isCurrentContext();
     watchProjection = null;
-    await renderResume(false);
+    await renderResume(false, true);
     if (!canPublish()) return;
     watchCard.hidden = false;
     for (const node of watchActions.querySelectorAll('details')) {
@@ -1103,8 +1105,9 @@
     }
     watchActions.replaceChildren();
     try {
-      const response = await requestBackground('popup-watch-history', { tabId: tab?.id });
+      const response = await requestBackground('popup-watch-history', { tabId: tab?.id, refresh });
       if (!canPublish()) return;
+      watchHistoryOffline = response?.status === 503 || response?.status === 0;
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
       watchProjection = response.payload;
       const snapshot = watchProjection.snapshot;
@@ -1245,15 +1248,21 @@
       document.getElementById('resume').textContent = '';
       set('watch-completion', t('watchHistoryUnavailable'));
       set('watch-current', t('watchNoLegacyFallback'));
+      if (watchHistoryOffline) await renderResume(false);
     }
   }
   chrome.storage.onChanged.addListener((changes, area) => {
+    const snapshotChange = changes[`popup-history:${currentUserId}:${match?.animeId}`];
+    if (area === 'local' && snapshotChange?.oldValue && snapshotChange.newValue?.snapshot?.readiness === 'ready'
+      && Date.now() - snapshotChange.oldValue.fetchedAt >= 24 * 60 * 60_000 && syncAccountActive) {
+      renderWatchCycle().then(() => renderResume(false)).catch(() => {});
+    }
     if (area === 'local' && changes['watch-command-pending-v1']?.oldValue
       && changes['watch-command-pending-v1'].newValue === undefined && syncAccountActive) {
       renderWatchCycle().then(() => renderResume(false)).catch(() => {});
     }
   });
-  await renderWatchCycle();
+  renderWatchCycle().then(() => renderResume(false)).catch(() => {});
 
   async function loadResumeBulk(force) {
     const empty = () => ({ userId: null, byAnime: {}, fetchedAt: 0 });
@@ -1290,7 +1299,7 @@
     return empty();
   }
 
-  async function renderResume(force) {
+  async function renderResume(force, localOnly = false) {
     document.getElementById('resume-label').hidden = true;
     document.getElementById('resume').hidden = true;
     document.getElementById('resume').textContent = '';
@@ -1326,7 +1335,8 @@
       resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
       lastLaunch = atOpen.lastLaunch;
     }
-    const cycleOwned = !playing && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false;
+    const cycleOwned = !localOnly && !playing && syncAccountActive && !watchHistoryOffline
+      && watchProjection?.snapshot?.history_adopted !== false;
     if (cycleOwned) {
       const snapshot = watchProjection?.snapshot;
       if (confirmedAnimeId === null || snapshot?.history_adopted !== true
@@ -1387,7 +1397,7 @@
       }
       if (current.position_sec <= 0) resume = null;
     }
-    if (!playing && !cycleOwned && confirmedAnimeId !== null) {
+    if (!localOnly && !playing && !cycleOwned && !watchHistoryOffline && confirmedAnimeId !== null) {
       const bulk = await loadResumeBulk(force);
       const progress = bulk.byAnime?.[confirmedAnimeId];
       if (progress?.position_sec > 0) {
@@ -1426,7 +1436,8 @@
       }
     }
     // A Start/adoption read can finish while the older bulk read awaits.
-    if (!playing && !cycleOwned && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false) return;
+    if (!localOnly && !playing && !cycleOwned && syncAccountActive && !watchHistoryOffline
+      && watchProjection?.snapshot?.history_adopted !== false) return;
     if (!resume) return;
     const parts = [];
     if (resume.episode != null) parts.push(t('episodeLabel', String(resume.episode)));
@@ -1455,7 +1466,7 @@
       resumeElement.append(detail);
     }
   }
-  renderResume(false);
+  if (!syncAccountActive) renderResume(false);
 
   // Кнопка ручного синка: force bulk-GET, кулдаун 60с переживает переоткрытие
   // попапа (timestamp в storage) — защита от закликивания.
@@ -1483,11 +1494,13 @@
       await renderResume(false);
       const resumeSessionReload = () => setTimeout(() => { pauseSessionStateReload = false; }, 500);
       let refreshLegacyBulk = false;
+      let historyRefreshed = false;
       try {
         let currentResponse = await requestBackground('popup-sync-current', {
           tabId: tab?.id,
           expectedUserId: currentUserId,
         });
+        historyRefreshed = currentResponse?.payload?.historyRefreshed === true;
         if (!currentResponse?.ok) {
           syncButton.textContent = currentResponse?.payload?.error === 'anime_match_required'
             ? t('chooseAnimeBeforeSync')
@@ -1512,6 +1525,7 @@
             expectedUserId: currentUserId,
             confirmLegacyHistory: true,
           });
+          historyRefreshed ||= currentResponse?.payload?.historyRefreshed === true;
           if (!currentResponse?.ok) {
             syncButton.textContent = t('syncFailed');
             setTimeout(() => {
@@ -1552,7 +1566,7 @@
       } finally {
         try {
           // Every terminal command result needs a fresh fenced projection, including no-op/cancel/error.
-          await renderWatchCycle();
+          await renderWatchCycle(!historyRefreshed);
           if (refreshLegacyBulk && watchProjection?.snapshot?.history_adopted === false) await loadResumeBulk(true);
           await renderResume(false);
         } catch { /* Read failures keep resume cleared without changing the command outcome. */ }
