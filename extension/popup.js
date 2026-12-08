@@ -1299,12 +1299,21 @@
     ]);
     if (request !== saveWarningRequest || saveRetryBusy) return;
     if (result?.rejected === true) {
-      document.getElementById('watch-save-label').textContent = result.foreignPending
+      const label = document.getElementById('watch-save-label');
+      const hint = document.getElementById('watch-save-hint');
+      const blockingTitle = result.blockingAnimeId && (result.blockingTitle || `#${result.blockingAnimeId}`);
+      label.textContent = result.foreignPending
         ? t('watchQueueAccountBlocked')
-        : result.blockingAnimeId
-          ? t('watchQueueTitleBlocked', result.blockingTitle || `#${result.blockingAnimeId}`)
+        : blockingTitle
+          ? t('watchQueueTitleBlocked', blockingTitle)
           : Number.isSafeInteger(result.episode) && result.episode > 0
             ? t('watchEpisodeNotSaved', String(result.episode)) : t('watchNotSaved');
+      if (blockingTitle && !result.foreignPending) label.title = blockingTitle;
+      else label.removeAttribute('title');
+      hint.textContent = result.foreignPending ? t('watchQueueAccountHint')
+        : blockingTitle ? t('watchQueueTitleHint') : '';
+      hint.hidden = !hint.textContent;
+      saveRetry.textContent = t(result.foreignPending ? 'watchQueueAccountRetry' : 'watchSaveRetry');
     }
     saveWarning.hidden = result?.rejected !== true;
     showSaveRetryState(storedRetry[saveRetryKey]);
@@ -1336,7 +1345,7 @@
       const reason = status === 401 || response?.payload?.error === 'sync_account_mismatch' ? 'watchSaveSignIn'
         : status === 403 ? 'watchSaveForbidden'
           : response?.payload?.error === 'account_changed' ? 'watchSaveAccountChanged'
-            : response?.payload?.error === 'conflict' ? 'watchSaveConflict'
+            : response?.payload?.error === 'conflict' ? 'watchSaveConflictRetry'
               : status === 0 || status >= 500 ? 'watchSaveUnavailable' : 'syncFailed';
       retryState = { until: Date.now() + SYNC_COOLDOWN_MS, reason };
       await chrome.storage.session.set({ [saveRetryKey]: retryState }).catch(() => {});

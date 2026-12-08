@@ -985,7 +985,7 @@ test('a lost ACK across account transfer settles only after an explicit popup re
     await setRecoveryTime((await recovery()).nextAt);
     expect((await receipts()).settlementPosts).toEqual([]);
     popup = await openPopup(tabId);
-    await expect(popup.locator('#watch-save-label')).toHaveText('Синхронизация ждёт проверки записи прежнего аккаунта');
+    await expect(popup.locator('#watch-save-label')).toHaveText('Осталась несохранённая запись прошлого аккаунта');
     expect((await receipts()).settlementPosts).toEqual([]);
     await popup.locator('#watch-save-retry').click();
     await expect.poll(async () => (await receipts()).settlementPosts.length).toBe(1);
@@ -3234,8 +3234,8 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
     await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'movie-rejected.png') });
 
     for (const [queue, label] of [
-      ['title', `Синхронизация ждёт записи тайтла «${longTitle}»`],
-      ['account', 'Синхронизация ждёт проверки записи прежнего аккаунта'],
+      ['title', `Сначала нужно сохранить «${longTitle}»`],
+      ['account', 'Осталась несохранённая запись прошлого аккаунта'],
       ['conflict', 'Серия 4 не сохранена на сайте'],
     ]) {
       const params = new URLSearchParams({ tabId: String(tabId), queue, rejected: 'yes',
@@ -3243,11 +3243,20 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
       await popup.goto(`chrome-extension://${extensionId}/popup.html?${params}`);
       await expect(popup.locator('#watch-save-label')).toHaveText(label);
       const retry = popup.locator('#watch-save-retry');
-      await expect(retry).toHaveText('Синхронизировать');
+      await expect(retry).toHaveText(queue === 'account' ? 'Проверить' : 'Синхронизировать');
       await expect(retry).toBeEnabled();
+      if (queue === 'title') {
+        const headline = popup.locator('#watch-save-label');
+        await expect(headline).toHaveAttribute('title', longTitle);
+        await expect(headline).toHaveCSS('-webkit-line-clamp', '2');
+        await expect(popup.locator('#watch-save-hint')).toHaveText('Новые просмотры отправятся после него');
+      }
+      if (queue === 'account') {
+        await expect(popup.locator('#watch-save-hint')).toHaveText('Нажмите, чтобы проверить её и продолжить');
+      }
       if (queue === 'conflict') {
         await retry.click();
-        await expect(popup.locator('#watch-save-error')).toHaveText('История на сайте изменилась');
+        await expect(popup.locator('#watch-save-error')).toHaveText('История на сайте изменилась — повторите через минуту');
         await expect(retry).toBeDisabled();
       }
       expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);

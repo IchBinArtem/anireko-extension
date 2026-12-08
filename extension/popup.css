@@ -260,6 +260,13 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 .viewing-row-muted .viewing-position { color: var(--text-2); font-weight: 600; }
 .viewing-row-muted .viewing-icon { color: var(--text-3); background: var(--surface-3); }
 #watch-save-warning .viewing-label { color: var(--warn); font-weight: 600; }
+#watch-save-label[title] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 #watch-save-retry {
   grid-column: 2; justify-self: start; max-width: 100%; padding: 3px 8px;
   border: 1px solid var(--line); border-radius: 6px; background: var(--surface-3);
