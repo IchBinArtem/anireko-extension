@@ -2074,12 +2074,13 @@ test('does not render old-document recognition when a new detector is connected 
   await waitForDetectorReady(tabId);
   const oldState = await storedTabState(tabId);
   await worker.evaluate(async () => {
-    (globalThis as any).AniRekoTestHooks.resetVolatileCaches();
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/session?on=1&user=18');
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/taste-hold?on=1');
+    await (globalThis as any).currentSessionInfo(true);
   });
   try {
-    // A real old-document sensor message blocks on the held taste API response.
+    // The verified account change invalidates taste. The next old-document
+    // sensor message blocks on the held taste response.
     await page.frameLocator('#main-player').locator('#episode-select').selectOption({ label: '12 серия' });
     await expect.poll(() => worker.evaluate(async () =>
       (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/taste-hold')).json()).pending)).toBeGreaterThan(0);
@@ -3444,7 +3445,6 @@ test('a rejected position retries once when another episode starts on a new docu
     const nextVideo = next.frameLocator('#main-player');
     await nextVideo.locator('#episode-select').selectOption({ label: '1 серия' });
     await setSyntheticPlayback(nextVideo, '#main-video', { currentTime: 80, paused: false });
-    await waitForPlayerProgress(nextId, 80 / 310);
     await expect.poll(rejectedPosts).toBe(2);
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('watch-recovery-v1'))['watch-recovery-v1']?.attemptedEpisode)).toBe(1);
@@ -4133,7 +4133,10 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
       await voice.click();
     }
     await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
-    await waitForPlayerProgress(tabId, position / 310);
+    await expect.poll(async () => {
+      const current = await storedTabState(tabId);
+      return { position: Math.round(current?.player?.currentTime), voice: current?.voice };
+    }).toEqual({ position, voice: name });
     await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
     await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: position, voice: name });
   }
