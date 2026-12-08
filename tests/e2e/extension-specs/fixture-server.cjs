@@ -23,7 +23,7 @@ let resetGeneration = 0;
 let failProgressPosts = false;
 let holdTasteResponses = false;
 const pendingTasteResponses = [];
-const popupReadGates = Object.fromEntries(['session', 'history'].map(kind =>
+const popupReadGates = Object.fromEntries(['session', 'history', 'taste'].map(kind =>
   [kind, { held: false, status: 200, pending: [], reads: 0 }]));
 function finishPopupRead(kind, response, finish) {
   const gate = popupReadGates[kind];
@@ -770,6 +770,7 @@ const server = http.createServer((request, response) => {
     return;
   }
   if (/^\/api\/anime\/\d+\/match/u.test(request.url)) {
+    popupReadGates.taste.reads++;
     if (holdTasteResponses) {
       pendingTasteResponses.push(() => {
         if (response.destroyed) return;

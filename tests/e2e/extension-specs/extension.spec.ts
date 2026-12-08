@@ -253,7 +253,7 @@ test.beforeEach(async () => {
   });
 });
 
-async function popupReadGate(kind: 'session' | 'history', query = '') {
+async function popupReadGate(kind: 'session' | 'history' | 'taste', query = '') {
   const gate = await worker.evaluate(async ({ kind, query }) => {
     const response = await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase
       + '/__test/popup-read-gate?kind=' + kind + query);
@@ -305,6 +305,35 @@ async function localPopupPage(accountName = 'TestUser', cycleScenario = '') {
   });
   return { page, tabId };
 }
+
+test('a paused anime does not poll session or taste over ten idle minutes', async () => {
+  const { page, tabId } = await localPopupPage();
+  try {
+    await expect.poll(async () => (await storedTabState(tabId))?.taste?.status).toBeTruthy();
+    const before = [(await popupReadGate('session')).reads, (await popupReadGate('taste')).reads];
+    await worker.evaluate(() => {
+      const savedNow = Date.now;
+      const state = { offset: 0, restore() { Date.now = savedNow; } };
+      (globalThis as any).idleTasteTest = state;
+      Date.now = () => savedNow() + state.offset;
+    });
+    const snapshot = await storedTabState(tabId);
+    await worker.evaluate(async ({ id, state }) => {
+      const { updateTabState, captureLocalWrite } = globalThis as any;
+      for (let minute = 1; minute <= 10; minute++) {
+        (globalThis as any).idleTasteTest.offset = minute * 60_001;
+        await updateTabState({ type: 'frame-visibility', frames: state.frames || [] },
+          { tab: { id }, documentId: state.topDocumentId, frameId: 0 },
+          { topFrame: true, documentId: state.topDocumentId,
+            documentToken: state.navigationToken, documentUrl: state.pageUrl }, captureLocalWrite());
+      }
+    }, { id: tabId, state: snapshot });
+    expect([(await popupReadGate('session')).reads, (await popupReadGate('taste')).reads]).toEqual(before);
+  } finally {
+    await worker.evaluate(() => (globalThis as any).idleTasteTest?.restore());
+    await page.close();
+  }
+});
 
 test('opening a popup again reuses the saved history and session', async () => {
   const { page, tabId } = await localPopupPage('TestUser', '?resume=active');
@@ -370,6 +399,7 @@ for (const scenario of ['same-episode', 'waiting', 'not-started'] as const) {
     try {
       await page.goto(`${siteBase}/anime.html`);
       const tabId = await extensionTabId(`${siteBase}/anime.html`);
+      await waitForDetectorReady(tabId);
       await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
       await expect.poll(async () => Boolean((await storedTabState(tabId))?.player)).toBe(true);
       // The waiting card displays the player count. Both iframe detectors
@@ -898,7 +928,7 @@ test('native movie Complete80 then close/reopen starts one repeat without popup 
   }
 });
 
-test('cycle recovery silently settles a lost ACK across account transfer and popup reopen', async () => {
+test('a lost ACK across account transfer settles only after an explicit popup retry', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
@@ -958,8 +988,11 @@ test('cycle recovery silently settles a lost ACK across account transfer and pop
     await setRecoveryTime((await recovery()).nextAt);
     expect((await receipts()).settlementPosts).toEqual([]);
     popup = await openPopup(tabId);
+    await expect(popup.locator('#watch-save-label')).toHaveText('Синхронизация ждёт проверки записи прежнего аккаунта');
+    expect((await receipts()).settlementPosts).toEqual([]);
+    await popup.locator('#watch-save-retry').click();
     await expect.poll(async () => (await receipts()).settlementPosts.length).toBe(1);
-    await expectSilentRecovery(popup);
+    await expect(popup.locator('#watch-save-error')).toBeVisible();
     expect(await pending()).toEqual(original);
 
     await popup.close(); popup = await openPopup(tabId);
@@ -968,9 +1001,10 @@ test('cycle recovery silently settles a lost ACK across account transfer and pop
     expect((await receipts()).posts).toHaveLength(1);
 
     await popup.close(); popup = null;
-    await setRecoveryTime((await recovery()).nextAt);
-    expect((await receipts()).settlementPosts).toHaveLength(1);
-    popup = await openPopup(tabId);
+    const deadline = await worker.evaluate(async () =>
+      (await chrome.storage.session.get('watch-save-retry:19:4242'))['watch-save-retry:19:4242'].until);
+    popup = await openPopup(tabId, siteBase, new Date(deadline + 1));
+    await popup.locator('#watch-save-retry').click();
     await expect.poll(pending).toBeUndefined();
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
     await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
@@ -1734,6 +1768,48 @@ test('associates the relayed Kodik episode with the visible nested video', async
     await expect(popup.locator('#playback-row')).toBeVisible();
     await expect(popup.locator('#episode')).toHaveText('Серия 7');
   } finally { await popup?.close(); await page.close(); }
+});
+
+test('Kodik saves the previous position before a relayed episode switch', async () => {
+  await fetch(apiBase + '/__test/session?on=1&user=18');
+  await worker.evaluate(async () => {
+    await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
+  });
+  await fetch(apiBase + '/__test/cycle-history?resume=active&firstWatch=1&episode=7');
+  const page = await context.newPage();
+  try {
+    const url = `${siteBase}/kodik-anime.html`;
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    await waitForDetectorReady(tabId);
+    await expect.poll(async () => (await storedTabState(tabId))?.match?.animeId).toBe(4242);
+    const popup = await openPopup(tabId);
+    try {
+      await expect.poll(() => worker.evaluate(async () =>
+        (await chrome.storage.local.get('popup-history:18:4242'))['popup-history:18:4242']?.snapshot?.readiness)).toBe('ready');
+    }
+    finally { await popup.close(); }
+    const video = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+    await setSyntheticPlayback(video, '#nested-video', { currentTime: 70, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(7);
+    await setSyntheticPlayback(video, '#nested-video', { currentTime: 145, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.currentTime).toBeGreaterThanOrEqual(145);
+    await setSyntheticPlayback(video, '#nested-video', { currentTime: 210, paused: false });
+    await expect.poll(() => worker.evaluate(async id =>
+      (await chrome.storage.session.get(`tab-close-progress:${id}`))[`tab-close-progress:${id}`]?.request, tabId))
+      .toMatchObject({ episode: 7, position_sec: expect.any(Number) });
+    await expect.poll(() => worker.evaluate(async id =>
+      (await chrome.storage.session.get(`tab-close-progress:${id}`))[`tab-close-progress:${id}`]?.request?.position_sec, tabId))
+      .toBeGreaterThanOrEqual(210);
+    await video.locator('#nested-video').evaluate(() => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, 'http://127.0.0.2:4178');
+    });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(8);
+    const remote = await (await fetch(apiBase + '/__test/cycle-history')).json();
+    expect(remote.current.episode).toBe(7);
+    expect(remote.current.position_sec).toBeGreaterThanOrEqual(210);
+    expect(remote.current.position_sec).toBeLessThan(248);
+  } finally { await page.close(); }
 });
 
 test('connects playback through a visible two-level cross-origin iframe chain', async () => {
@@ -3344,6 +3420,38 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await expect(popup.locator('#watch-save-warning')).toBeHidden();
     await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-recovered.png') });
   } finally { await popup?.close(); await reopened?.close(); await page.close(); }
+});
+
+test('a rejected position retries once when another episode starts on a new document', async () => {
+  const { page, tabId } = await localPopupPage();
+  let next: Page | undefined;
+  const rejectedPosts = async () => (await (await fetch(apiBase + '/__test/cycle-history')).json()).rejectedPosts;
+  try {
+    await fetch(apiBase + '/__test/cycle-history?resume=active&firstWatch=1&reject=1');
+    const video = page.frameLocator('#main-player');
+    await setSyntheticPlayback(video, '#main-video', { currentTime: 80, paused: false });
+    await waitForPlayerProgress(tabId, 80 / 310);
+    await video.locator('#main-video').evaluate(element => (element as HTMLVideoElement).pause());
+    await expect.poll(rejectedPosts).toBe(1);
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('watch-recovery-v1'))['watch-recovery-v1']?.rejected)).toBe(403);
+    await page.close();
+    next = await context.newPage();
+    const url = `${siteBase}/earlier-episode.html`;
+    await next.goto(url);
+    const nextId = await extensionTabId(url);
+    await waitForDetectorReady(nextId);
+    const nextVideo = next.frameLocator('#main-player');
+    await nextVideo.locator('#episode-select').selectOption({ label: '1 серия' });
+    await setSyntheticPlayback(nextVideo, '#main-video', { currentTime: 80, paused: false });
+    await waitForPlayerProgress(nextId, 80 / 310);
+    await expect.poll(rejectedPosts).toBe(2);
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('watch-recovery-v1'))['watch-recovery-v1']?.attemptedEpisode)).toBe(1);
+    await nextVideo.locator('#main-video').evaluate(element => (element as HTMLVideoElement).pause());
+    await worker.evaluate(async id => { await eval('progressSyncQueues').get(eval('stateByTab')[String(id)]); }, nextId);
+    expect(await rejectedPosts()).toBe(2);
+  } finally { await next?.close(); await page.close(); }
 });
 
 test('writes ordered positions to one cycle and saves the attested live position on tab close', async () => {

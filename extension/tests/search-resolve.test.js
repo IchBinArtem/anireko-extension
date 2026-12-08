@@ -984,6 +984,36 @@ test('automatic recovery replays the original once after the persisted deadline,
   assert.equal((await second.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'], undefined);
 });
 
+test('a permanently invalid manual retry settles before releasing its journal slot', async () => {
+  const operations = [];
+  let context;
+  const worker = loadServiceWorker({ historyFetchImpl: async (_url, options) => {
+    if (options.method !== 'POST') {
+      operations.push('GET');
+      return { ok: true, status: 200, json: async () => completeControllerSnapshot() };
+    }
+    const { operation, ...request } = JSON.parse(options.body);
+    operations.push(operation);
+    if (operation === 'command') return { ok: false, status: 400, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ settlement_version: 1, outcome: 'not_applied',
+      current_user_id: 18, history_id: request.history_id, anime_id: request.anime_id,
+      command_id: request.command_id, original_operation: 'command', command_kind: request.command,
+      request_hash: await context.AniRekoWatchRequestHash.hash('history-command', request) }) };
+  } });
+  context = worker.context;
+  const { state } = prepareController(context, worker.chrome);
+  state.player = naturalPlayer(15, 15000);
+  await context.maybeSyncProgress(state, true, undefined, state, observedPlayer(context, state));
+  const key = 'watch-command-pending-v1';
+  const original = (await worker.storage.local.get(key))[key];
+  assert.ok(original);
+  operations.length = 0;
+  const result = await context.retryWatchCommand(context.captureLocalWrite(), original.request.command_id, true);
+  assert.equal(result.ok, true);
+  assert.deepEqual(operations, ['command', 'settle', 'GET']);
+  assert.equal((await worker.storage.local.get(key))[key], undefined);
+});
+
 test('automatic recovery retains pending and server backoff after a rate limit', async () => {
   const posts = [];
   const first = loadServiceWorker({ historyFetchImpl: async (_url, options) => {
@@ -2214,7 +2244,7 @@ test('actual SW explicit settlement hides transferred intent and persists proof 
   assert.deepEqual(settle, JSON.parse(JSON.stringify(original.request)));
 });
 
-test('automatic recovery of a transferred version 2 proof reads as its owner or resettles when the owner changes', async () => {
+test('automatic recovery of a transferred proof only runs as the owner of the proof', async () => {
   let userId = 18;
   const first = loadServiceWorker({ historyFetchImpl: async (_url, init) => {
     if (init.method === 'POST') {
@@ -2274,11 +2304,12 @@ test('automatic recovery of a transferred version 2 proof reads as its owner or 
     restarted.context.activeSyncAccount = async () => ({ userId: owner });
     restarted.context.recoverPendingWatch(restarted.context.captureLocalWrite());
     await vm.runInContext('watchRecoveryFlight', restarted.context);
-    assert.deepEqual(calls, [
-      ...(owner === 18 ? [{ operation: 'settle', request: structuredClone(pending.request), owner: '18' }] : []),
+    assert.deepEqual(calls, owner === 18 ? [] : [
       { operation: 'GET', animeId: '101', userId: String(owner), proofOwner: owner },
     ]);
-    assert.equal((await local.get('watch-command-pending-v1'))['watch-command-pending-v1'], undefined);
+    const remaining = (await local.get('watch-command-pending-v1'))['watch-command-pending-v1'];
+    if (owner === 18) assert.deepEqual(remaining, pending);
+    else assert.equal(remaining, undefined);
   }
 });
 
@@ -3629,15 +3660,25 @@ test('tab close cleans persisted state without uploading stale playback after a 
   assert.equal((await storage.session.get('tab:5'))['tab:5'], undefined);
 });
 
-for (const boundary of ['close', 'restart', 'pause then close', 'player close', 'pagehide then close']) test('attested progress is sent once at '+ boundary, async () => {
+for (const boundary of ['close', 'restart', 'pause then close', 'player close', 'pagehide then close', 'close during another mutation']) test('attested progress is sent once at '+ boundary, async () => {
   const posts = [];
+  let releaseResponse;
+  let signalRequest;
+  const heldResponse = new Promise(resolve => { releaseResponse = resolve; });
+  const requestStarted = new Promise(resolve => { signalRequest = resolve; });
   const snapshot = completeControllerSnapshot(true);
   snapshot.history_adopted = true;
   const workerOptions = {
     fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
     historyFetchImpl: async (_url, options) => {
       if (options.method === 'POST') {
-        posts.push(JSON.parse(options.body));
+        const request = JSON.parse(options.body);
+        if (request.operation === 'initialize') {
+          signalRequest();
+          await heldResponse;
+          return { ok: false, status: 429, json: async () => ({}) };
+        }
+        posts.push(request);
         return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
           anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
       }
@@ -3667,8 +3708,30 @@ for (const boundary of ['close', 'restart', 'pause then close', 'player close', 
   } else {
     context.invalidateWatchController();
   }
-  chrome.tabs.sendMessage = () => { throw Error('closed_document'); };
-  await context.finalizeRemovedTab(71);
+  if (boundary === 'close during another mutation') {
+    const other = { ...adoptionState(), tabId: 72, topDocumentId: 'native-document-b', navigationToken: 'nav-b' };
+    other.match = { ...other.match, animeId: 202 };
+    context.otherCloseTestTab = other;
+    vm.runInContext('stateByTab[72] = otherCloseTestTab', context);
+    chrome.tabs.sendMessage = async id => {
+      if (id !== 72) throw Error('closed_document');
+      return { ok: true, documentUrl: other.pageUrl, documentToken: other.navigationToken };
+    };
+    const binding = context.captureLocalWrite();
+    const otherSnapshot = { ...completeControllerSnapshot(), primary_history_id: null };
+    const projection = context.publishWatchCapabilities(context.captureProgressEvent(other), binding, 18, otherSnapshot);
+    const mutation = context.executeWatchCapability(projection.actions.find(action => action.command === 'initialize').capabilityId, binding);
+    await Promise.race([requestStarted, mutation.then(() => assert.fail('the other tab must reach its held POST'))]);
+    const closed = context.finalizeRemovedTab(71);
+    const completed = await Promise.race([closed.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]);
+    releaseResponse();
+    await mutation;
+    assert.equal(completed, false, 'tab close waits for the other tab’s reservation');
+    await closed;
+  } else {
+    chrome.tabs.sendMessage = () => { throw Error('closed_document'); };
+    await context.finalizeRemovedTab(71);
+  }
   assert.equal(posts.length, 1);
   assert.equal(posts[0].command, 'progress');
   assert.equal(posts[0].cycle_id, controllerCycleId);
@@ -3701,6 +3764,110 @@ test('popup session cache survives worker memory loss and refreshes after ten mi
   vm.runInContext('sessionInfoExpiresAt -= 10 * 60_000;', context);
   await read();
   assert.equal(requests, 2);
+});
+
+test('a guest popup session expires within six seconds and never fetches taste', async () => {
+  let requests = 0;
+  const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+    assert.match(String(url), /session-info\.php/);
+    requests++;
+    return { ok: true, status: 200, json: async () => requests === 1
+      ? { success: false } : { success: true, user: { id: 18 } } };
+  } });
+  const read = () => context.handlePopupRequest({ type: 'popup-session-info' });
+  assert.equal((await read()).payload.success, false);
+  assert.equal((await context.resolveTasteMatch(101, 'guest')).status, 'guest');
+  assert.equal(requests, 1);
+  vm.runInContext('sessionInfoExpiresAt -= 6_000', context);
+  assert.equal((await read()).payload.user.id, 18);
+  assert.equal(requests, 2);
+});
+
+test('popup exposes the blocking title and hides a previous account’s journal details', async () => {
+  const { context, chrome, storage } = loadServiceWorker();
+  const { state } = prepareController(context, chrome);
+  context.privacyConsentAccepted = async () => true;
+  await storage.local.set({
+    'auto-mark': true, 'sync-account': { id: 18 },
+    'watch-recovery-v1': { commandId: 'rejected-command', rejected: 403 },
+    'watch-command-pending-v1': { request: { command_id: 'rejected-command', expected_user_id: 18, anime_id: 202, episode: 7 } },
+  });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 } } });
+  const status = (userId) => context.handlePopupRequest({
+    type: 'popup-watch-save-status', tabId: 71, animeId: state.match.animeId, expectedUserId: userId,
+  });
+  const own = await status(18);
+  assert.equal(own.rejected, true);
+  assert.equal(own.blockingAnimeId, 202);
+  await storage.local.set({ 'sync-account': { id: 19 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 19 } } });
+  const foreign = await status(19);
+  assert.equal(foreign.foreignPending, true);
+  assert.equal(foreign.blockingAnimeId, undefined);
+  assert.equal(foreign.episode, null);
+});
+
+test('initialize rejection expires when the episode changes in the same document', () => {
+  const { context } = loadServiceWorker();
+  const binding = context.captureLocalWrite();
+  const event = { topDocumentId: 'doc', navigationToken: 'nav', match: { animeId: 101 }, player: { episode: 2 } };
+  const marker = { userId: 18, animeId: 101, documentId: 'doc', navigationToken: 'nav',
+    episode: 2, revision: binding.revision };
+  assert.equal(context.currentInitializeRejection(marker, event, binding, 18), true);
+  assert.equal(context.currentInitializeRejection(marker, { ...event, player: { episode: 3 } }, binding, 18), false);
+});
+
+test('initialize respects its account Retry-After and invalidates the session on 409', async () => {
+  let posts = 0;
+  const { context, chrome, storage } = loadServiceWorker({
+    historyFetchImpl: async (_url, options) => {
+      assert.equal(options.method, 'POST');
+      posts++;
+      return { ok: false, status: posts === 1 ? 429 : 409,
+        headers: { get: key => key === 'Retry-After' && posts === 1 ? '120' : null },
+        json: async () => ({}) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  const binding = context.captureLocalWrite();
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 } } });
+  vm.runInContext('sessionInfoExpiresAt = Date.now() + 60_000', context);
+  const snapshot = completeControllerSnapshot();
+  snapshot.primary_history_id = null;
+  const initialize = () => {
+    const projection = context.publishWatchCapabilities(context.captureProgressEvent(state), binding, 18, snapshot);
+    return context.executeWatchCapability(projection.actions.find(action => action.command === 'initialize').capabilityId, binding);
+  };
+  assert.equal((await initialize()).status, 429);
+  const blocked = await initialize();
+  assert.equal(blocked.status, 429);
+  assert.ok(blocked.retryAfterMs > 115_000);
+  assert.equal(posts, 1);
+  await storage.session.remove('watch-init-backoff:18');
+  assert.equal((await initialize()).status, 409);
+  assert.equal(vm.runInContext('sessionInfoExpiresAt', context), 0);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'], undefined);
+});
+
+test('manual sync renews its binding after a guest session resolves to the requested account', async () => {
+  let userId = 18;
+  const { context } = loadServiceWorker({ fetchImpl: async () => ({
+    ok: true, status: 200, json: async () => ({ success: true, user: { id: userId } }),
+  }) });
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  const before = context.captureLocalWrite().revision;
+  context.syncPopupPositions = async (_message, binding) => {
+    assert.notEqual(binding.revision, before);
+    assert.equal(context.localWriteCurrent(binding), true);
+    return { ok: true, status: 200, payload: { progressSynced: true } };
+  };
+  const message = { type: 'popup-sync-current', expectedUserId: 18, expectedRevision: before };
+  const result = await context.handlePopupRequest(message);
+  assert.equal(result.payload.progressSynced, true);
+  assert.notEqual(result.payload.localWriteRevision, before);
+  userId = 19;
+  const mismatch = await context.handlePopupRequest({ ...message, expectedRevision: result.payload.localWriteRevision });
+  assert.equal(mismatch.payload.error, 'account_changed');
 });
 
 test('session response binds the newly shown account to a fresh popup capability', async () => {
@@ -5357,10 +5524,12 @@ test('manual sync never reuses a same-title history record bound to another anim
   assert.equal(selected, null);
 });
 
-for (const [label, episode] of [['saved movie', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12], ['paused live episode', 5]]) {
+for (const [label, episode] of [['saved movie', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12],
+  ['paused live episode', 5], ['paused live episode on adopted history', 5]]) {
   test(`manual sync seeds the first cycle from a ${label} position`, async () => {
     const posts = [];
     let snapshot = completeControllerSnapshot();
+    if (label.endsWith('adopted history')) snapshot.history_adopted = true;
     const { context, chrome, storage } = loadServiceWorker({
       fetchImpl: async () => { throw Error('unexpected_legacy_endpoint'); },
       historyFetchImpl: async (_url, options) => {
@@ -5500,6 +5669,9 @@ test('manual sync for a stale tab catches the tabs.get rejection and performs no
 test('manual sync imports eligible local progress for the bound account without confirmation', async () => {
   const calls = [];
   const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async (url, options) => {
+    if (new URL(url).pathname === '/api/auth/session-info.php') {
+      return { ok: true, status: 200, json: async () => ({ success: true, user: { id: 18 } }) };
+    }
     assert.equal(new URL(url).pathname, '/api/extension/progress-import.php');
     const body = JSON.parse(options.body);
     calls.push(body);

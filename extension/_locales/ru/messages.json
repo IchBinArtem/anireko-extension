@@ -98,9 +98,15 @@
     "placeholders": { "number": { "content": "$1" } }
   },
   "watchSaveRetry": { "message": "Синхронизировать" },
+  "watchQueueAccountBlocked": { "message": "Синхронизация ждёт проверки записи прежнего аккаунта" },
+  "watchQueueTitleBlocked": {
+    "message": "Синхронизация ждёт записи тайтла «$TITLE$»",
+    "placeholders": { "title": { "content": "$1" } }
+  },
   "watchSaveSignIn": { "message": "Войдите на сайте под своим аккаунтом" },
   "watchSaveForbidden": { "message": "Сайт отклонил запись от этой версии расширения" },
   "watchSaveAccountChanged": { "message": "Аккаунт на сайте сменился" },
+  "watchSaveConflict": { "message": "История на сайте изменилась" },
   "watchSaveUnavailable": { "message": "Сайт недоступен, попробуем позже" },
   "syncDescription": { "message": "Синхронизация с AniReko: статус «смотрю» и прогресс серий (серия, позиция, озвучка)" },
   "privacyShort": { "message": "Конфиденциальность" },

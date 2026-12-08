@@ -245,7 +245,9 @@ async function currentSessionInfo(force = false, writeBinding = captureLocalWrit
       sessionInfoExpiresAt = saved.fetchedAt + SESSION_INFO_TTL_MS;
     }
   }
-  const cacheTtl = sessionInfoCache?.ok ? ttl : SESSION_INFO_TTL_MS;
+  const cacheTtl = sessionInfoCache?.ok
+    ? (sessionIdentityKey(sessionInfoCache) === 'guest' ? 5_000 : ttl)
+    : SESSION_INFO_TTL_MS;
   if (!force && sessionInfoCache && Date.now() < sessionInfoExpiresAt - SESSION_INFO_TTL_MS + cacheTtl) return sessionInfoCache;
   if (sessionInfoInFlight) return sessionInfoInFlight;
   const pending = apiClient.request('session-info')
@@ -388,12 +390,25 @@ function queueEpisodeSignal(state, signal) {
     .slice(-10);
 }
 
-function applyPendingEpisodeSignals(state) {
+async function flushBeforeEpisodeSignal(state, signal, binding) {
+  const player = playerEntryForEpisodeSignal(state, signal)?.[1];
+  if (player && player === state.player && player.episode !== signal.episode
+    && (signal.authoritative || player.episode == null)) {
+    await flushTabProgress(state.tabId, binding, false);
+  }
+  return localWriteCurrent(binding) && stateMatchesLatestReceipt(state.tabId, state);
+}
+
+async function applyPendingEpisodeSignals(state, binding) {
   const cutoff = Date.now() - 30_000;
-  state.pendingEpisodeSignals = (state.pendingEpisodeSignals || []).filter((signal) => {
-    if (Number(signal.observedAt) < cutoff) return false;
-    return !applyEpisodeSignal(state, signal);
-  });
+  const pending = [];
+  for (const signal of state.pendingEpisodeSignals || []) {
+    if (Number(signal.observedAt) < cutoff) continue;
+    if (!await flushBeforeEpisodeSignal(state, signal, binding)) return false;
+    if (!applyEpisodeSignal(state, signal)) pending.push(signal);
+  }
+  state.pendingEpisodeSignals = pending;
+  return true;
 }
 
 function activePlayerHint(state) {
@@ -930,6 +945,7 @@ async function resolveAnimeMatchUncached(title, wanted, forceRefresh = false, wr
 // Taste match% for the recognized anime (KAN-2697). Uses the shared cookie
 // session; guests get {status:'guest'} and no badge.
 function resolveTasteMatch(animeId, userKey, writeBinding = captureLocalWrite()) {
+  if (userKey === 'guest') return Promise.resolve({ status: 'guest', animeId, userKey, resolvedAt: Date.now() });
   requireLocalWrite(writeBinding);
   const cacheKey = `${userKey}:${animeId}`;
   const cached = tasteCache.get(cacheKey);
@@ -1520,7 +1536,11 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
       }
       const commandId = action === 'history-settle' ? request.request?.command_id : request.command_id;
       if (commandId && action !== 'history-read' && [400, 403].includes(response.status)) {
-        await setLocal(binding, { [WATCH_RECOVERY_KEY]: { commandId, rejected: response.status } });
+        const previous = (await chrome.storage.local.get(WATCH_RECOVERY_KEY))[WATCH_RECOVERY_KEY];
+        await setLocal(binding, { [WATCH_RECOVERY_KEY]: {
+          ...(previous?.commandId === commandId && { attemptedEpisode: previous.attemptedEpisode ?? null }),
+          commandId, rejected: response.status,
+        } });
         console.warn('AniReko history command rejected', response.status);
       } else if (commandId && Number.isFinite(response?.retryAfterMs) && response.retryAfterMs > 0) {
         await rememberWatchRetryAfter(binding, commandId, response.retryAfterMs);
@@ -1763,7 +1783,20 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
     if (automaticEvent && !progressEventCurrent(automaticEvent, binding)) throw new Error('media_binding_changed');
     let updatedSnapshot = null;
     if (capability.command === 'initialize') {
+      const backoffKey = `watch-init-backoff:${capability.userId}`;
+      const until = (await chrome.storage.session.get(backoffKey))[backoffKey] || 0;
+      if (!watchDocumentCurrent(commandEvent, binding)
+        || (automaticEvent && !progressEventCurrent(automaticEvent, binding))) throw new Error('history_capability_changed');
+      if (Date.now() < until) return { ok: false, status: 429, retryAfterMs: until - Date.now() };
       const response = await apiClient.request('history-initialize', { expected_user_id: capability.userId });
+      if (response.status === 429) {
+        await setSession(binding, { [backoffKey]: Date.now() + (response.retryAfterMs ?? 60_000) });
+      }
+      if (response.status === 409) {
+        sessionInfoExpiresAt = 0;
+        await removeSession(binding, POPUP_SESSION_KEY);
+        invalidateWatchController();
+      }
       if (response.status === 400 || response.status === 403) {
         await setSession(binding, { [`watch-init-rejected:${commandEvent.tabId}`]: {
           documentId: commandEvent.topDocumentId, navigationToken: commandEvent.navigationToken,
@@ -1773,7 +1806,7 @@ async function executeWatchCapability(id, binding, choiceCycleIds, automaticEven
         console.warn('AniReko history initialization rejected', response.status);
       }
       if (!response.ok) return response;
-      await removeSession(binding, `watch-init-rejected:${commandEvent.tabId}`);
+      await removeSession(binding, [backoffKey, `watch-init-rejected:${commandEvent.tabId}`]);
     } else {
       const lineage = intent.request.command === 'complete'
         ? await watchMediaLineage(commandEvent, binding, intent.request.episode, intent.request.duration_sec) : null;
@@ -2071,7 +2104,7 @@ async function preserveEndBehindPendingCommand(event, binding, target, inFlight)
   return preserveDeferredWatchEnd(event, binding, target, witness);
 }
 
-async function retryWatchCommand(binding, expectedCommandId, reportStatus = false) {
+async function retryWatchCommand(binding, expectedCommandId, reportStatus = false, sameOwnerOnly = false) {
   if (watchMutation) throw new Error('history_capability_changed');
   const replayProgress = {};
   const reservation = reserveWatchMutation(replayProgress);
@@ -2088,6 +2121,7 @@ async function retryWatchCommand(binding, expectedCommandId, reportStatus = fals
     }
     const account = await activeSyncAccount(binding);
     if (!account) throw new Error('journal_account_changed');
+    if (sameOwnerOnly && account.userId !== (pending.terminalOutcome?.current_user_id ?? pending.request.expected_user_id)) return;
     if (account.userId === pending.request.expected_user_id) {
       Object.assign(replayProgress, await readReplayProgressWitness(binding, pending));
     }
@@ -2102,6 +2136,10 @@ async function retryWatchCommand(binding, expectedCommandId, reportStatus = fals
       delivered = await journal.deliver(account.userId);
     }
     if (delivered.fenced) delivered = await journal.settle(account.userId);
+    if (reportStatus && !delivered.acknowledged && !delivered.settled && delivered.response?.status === 400
+      && account.userId === pending.request.expected_user_id) {
+      delivered = await journal.settle(account.userId);
+    }
     if (!delivered.acknowledged && !delivered.settled && delivered.response?.status === 409
       && account.userId === pending.request.expected_user_id) {
       requireLocalWrite(binding);
@@ -2155,7 +2193,8 @@ async function retryWatchCommand(binding, expectedCommandId, reportStatus = fals
     }
     if (!delivered.acknowledged && !delivered.settled) return { ok: false,
       status: reportStatus ? delivered.response?.status ?? 0 : 409,
-      payload: { pending: true, retryAfterMs: delivered.response?.retryAfterMs } };
+      payload: { pending: true, retryAfterMs: delivered.response?.retryAfterMs,
+        ...(reportStatus && delivered.response?.status === 409 && { error: 'conflict' }) } };
     if (delivered.acknowledged) {
       await confirmDeferredEndPredecessor(binding, pending.request, replayProgress);
     }
@@ -2201,8 +2240,10 @@ async function retryWatchCommand(binding, expectedCommandId, reportStatus = fals
     }
     if (refreshed.refreshed) invalidateWatchController();
     // This receipt is never a current-document projection. UI must explicitly reread.
-    return { ok: refreshed.refreshed, status: refreshed.refreshed ? 200 : 409,
+    return { ok: refreshed.refreshed, status: refreshed.refreshed ? 200 : reportStatus ? 503 : 409,
       payload: { acknowledged: true, pending: !refreshed.refreshed, originalAnimeId: pending.request.anime_id,
+        ...(refreshed.refreshed && { progressSynced: delivered.acknowledged || delivered.outcome === 'accepted' }),
+        ...(!refreshed.refreshed && reportStatus && { error: 'refresh_failed' }),
         retryAfterMs: refreshed.response?.retryAfterMs } };
   } finally {
     watchCycleJournals.delete(journal);
@@ -2314,21 +2355,21 @@ async function preserveDeferredWatchEnd(event, binding, target, predecessor) {
     document: { document_id: event.topDocumentId, navigation_token: event.navigationToken } });
 }
 
-async function deferProgressBehindPending(binding, journal, request, document, observationAt, current) {
+async function deferProgressBehindPending(binding, journal, request, document, observationAt, current, allowUnrelated = false) {
   const pending = await journal.pending();
+  if (!pending || !current()) return false;
   const prior = pending?.request;
-  if (!current() || prior?.command !== 'progress' || pending.binding.document_id !== document.document_id
-    || pending.binding.navigation_token !== document.navigation_token
-    || ['expected_user_id', 'expected_effective_anime_id', 'history_id', 'anime_id',
-      'cycle_id', 'expected_foreground_generation', 'expected_version'].some(key => prior[key] !== request[key])) {
-    return false;
-  }
+  const predecessor = prior?.command === 'progress' && pending.binding.document_id === document.document_id
+    && pending.binding.navigation_token === document.navigation_token
+    && ['expected_user_id', 'expected_effective_anime_id', 'history_id', 'anime_id',
+      'cycle_id', 'expected_foreground_generation', 'expected_version'].every(key => prior[key] === request[key]);
+  if (!predecessor && !allowUnrelated) return false;
   const id = `${request.expected_user_id}:${request.cycle_id}`;
   await updateDeferredWatchEnd(binding, id, {
-    request, document, observationAt, ordinaryProgress: true, predecessorCommandId: prior.command_id,
-    predecessorConfirmed: pending.acknowledged,
-    predecessorPosition: prior.position_sec, predecessorEpisode: prior.episode,
-    predecessorDuration: prior.duration_sec, predecessorVoice: prior.voice,
+    request, document, observationAt, ordinaryProgress: true,
+    ...(predecessor && { predecessorCommandId: prior.command_id, predecessorConfirmed: pending.acknowledged,
+      predecessorPosition: prior.position_sec, predecessorEpisode: prior.episode,
+      predecessorDuration: prior.duration_sec, predecessorVoice: prior.voice }),
   });
   return true;
 }
@@ -2552,13 +2593,15 @@ function recoverPendingWatch(binding, episodeChange = null) {
       const previous = stored[WATCH_RECOVERY_KEY];
       const now = Date.now();
       if (previous?.commandId === commandId && previous.rejected) {
+        const episode = episodeChange?.player?.episode;
         if (episodeChange && watchDocumentCurrent(episodeChange, binding)
           && pending.request.anime_id === episodeChange.match.animeId
-          && pending.binding.document_id === episodeChange.topDocumentId
-          && pending.binding.navigation_token === episodeChange.navigationToken
+          && Number.isSafeInteger(episode) && episode !== pending.request.episode
+          && episode !== previous.attemptedEpisode
           && (await activeSyncAccount(binding))?.userId === pending.request.expected_user_id
           && watchDocumentCurrent(episodeChange, binding)) {
-          await retryWatchCommand(binding, commandId);
+          await setLocal(binding, { [WATCH_RECOVERY_KEY]: { ...previous, attemptedEpisode: episode } });
+          await retryWatchCommand(binding, commandId, false, true);
         }
         return;
       }
@@ -2567,9 +2610,11 @@ function recoverPendingWatch(binding, episodeChange = null) {
         return;
       }
       if (now < previous.nextAt) { watchRecoveryCheckAt = Math.min(previous.nextAt, now + 60_000); return; }
+      if ((await activeSyncAccount(binding))?.userId
+        !== (pending.terminalOutcome?.current_user_id ?? pending.request.expected_user_id)) return;
       const { nextAt, delay } = await recordWatchRecoveryAttempt(binding, commandId, previous, now);
       watchRecoveryCheckAt = Math.min(nextAt, now + 60_000);
-      const outcome = await retryWatchCommand(binding, commandId);
+      const outcome = await retryWatchCommand(binding, commandId, false, true);
       const retryAfter = outcome?.payload?.retryAfterMs;
       if (Number.isFinite(retryAfter) && retryAfter > delay && localWriteCurrent(binding)) {
         await rememberWatchRetryAfter(binding, commandId, retryAfter);
@@ -2582,6 +2627,7 @@ function recoverPendingWatch(binding, episodeChange = null) {
     } finally { watchCycleJournals.delete(journal); }
   })().catch(() => {}).finally(() => { watchRecoveryFlight = null; });
 }
+const lastRecoveryEpisodeByState = new WeakMap();
 
 async function settleWatchCommand(binding, capabilityId) {
   const capability = watchSettlementCapability;
@@ -3022,16 +3068,16 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
   if (!confirmedAnimeMatch(match)) return;
   if (!player?.playbackStarted || !Number.isFinite(player.currentTime)
     || !Number.isFinite(player.duration) || player.duration < 300) return;
-  const recovery = await chrome.storage.local.get([WATCH_RECOVERY_KEY, AniRekoWatchCommandJournal.key]);
+  const recovery = await chrome.storage.local.get([WATCH_RECOVERY_KEY, AniRekoWatchCommandJournal.key, SYNC_ACCOUNT_KEY]);
   const rejected = recovery[WATCH_RECOVERY_KEY];
+  const pendingRequest = recovery[AniRekoWatchCommandJournal.key]?.request;
   if (rejected?.rejected
-    && rejected.commandId === recovery[AniRekoWatchCommandJournal.key]?.request?.command_id) return;
+    && rejected.commandId === pendingRequest?.command_id
+    && pendingRequest.expected_user_id === Number(recovery[SYNC_ACCOUNT_KEY]?.id)
+    && pendingRequest.anime_id === match.animeId) return;
   const initKey = `watch-init-rejected:${event.tabId}`;
   const initRejection = (await chrome.storage.session.get(initKey))[initKey];
-  if (initRejection?.documentId === event.topDocumentId
-    && initRejection?.navigationToken === event.navigationToken
-    && initRejection?.revision === writeBinding.revision
-    && initRejection?.episode === (player.episode ?? null)) return;
+  if (currentInitializeRejection(initRejection, event, writeBinding, Number(recovery[SYNC_ACCOUNT_KEY]?.id))) return;
   if (!progressEventCurrent(event, writeBinding)) return;
   const now = Date.now();
   const sync = state.progressSync || {};
@@ -3123,6 +3169,11 @@ async function syncProgressOnce(state, urgent, writeBinding = captureLocalWrite(
     try { await loadWatchController(event, writeBinding, syncAccount.userId, historySnapshot); } catch { /* closed */ }
   }
 }
+function currentInitializeRejection(rejection, event, binding, userId) {
+  return rejection?.userId === userId && rejection.animeId === event.match.animeId
+    && rejection.revision === binding.revision && rejection.documentId === event.topDocumentId
+    && rejection.navigationToken === event.navigationToken && rejection.episode === (event.player?.episode ?? null);
+}
 function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), liveState = state, previousPlayer = null) {
   let event = captureProgressEvent(state, liveState);
   if (urgent && event.player?.watched && !previousPlayer?.watched) {
@@ -3206,8 +3257,10 @@ function maybeSyncProgress(state, urgent, writeBinding = captureLocalWrite(), li
       if (cycleCapture) watchCycleJournals.delete(cycleCapture.journal);
       if (progressSyncQueues.get(state) === queued) progressSyncQueues.delete(state);
       if (event.player?.playbackStarted && localWriteCurrent(writeBinding)) {
-        const episodeChange = previousPlayer?.episode != null && event.player.episode != null
-          && previousPlayer.episode !== event.player.episode && progressEventCurrent(event, writeBinding);
+        const episode = event.player.episode;
+        const episodeChange = episode != null && episode !== lastRecoveryEpisodeByState.get(liveState)
+          && !watchRecoveryFlight && !watchMutation && progressEventCurrent(event, writeBinding);
+        if (episodeChange) lastRecoveryEpisodeByState.set(liveState, episode);
         recoverPendingWatch(writeBinding, episodeChange ? event : null);
       }
     });
@@ -3528,7 +3581,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
   try {
     const snapshot = await readWatchHistory(event, writeBinding, account.userId, true, true);
     if (!snapshot) return failed;
-    if (snapshot.history_adopted) {
+    if (snapshot.history_adopted && snapshot.foreground.cycle_id !== null) {
       if (!liveUsable) return noWrite;
       await loadWatchController(event, writeBinding, account.userId, snapshot);
       if (!progressEventCurrent(event, writeBinding)) return noWrite;
@@ -3873,7 +3926,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   // episode (playlist/player attributes) while the <video> lives in a
   // cross-origin frame that reports episode=null — join the two here.
   if (message.type === 'episode-observed') {
-    queueEpisodeSignal(current, {
+    const signal = {
       episode: message.episode,
       authoritative: Boolean(message.authoritative),
       sourceKind: message.sourceKind,
@@ -3881,7 +3934,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       documentId: messageContext.documentId,
       topFrame: messageContext.topFrame,
       observedAt: message.observedAt,
-    });
+    };
+    if (!await flushBeforeEpisodeSignal(current, signal, writeBinding)) return;
+    queueEpisodeSignal(current, signal);
   }
   if (message.type === 'frame-visibility') {
     current.frameReports ||= {};
@@ -3902,13 +3957,17 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       player.frameVisible = resolvedFrame?.visible ?? null;
       if (player.episodeAuthoritative !== true
         && (player.episode == null || player.episodeSignalKind === 'iframe-chain')) {
+        if (player === current.player && player.episode !== (resolvedFrame?.episode ?? null)) {
+          await flushTabProgress(tabId, writeBinding, false);
+          if (!stateMatchesLatestReceipt(tabId, current)) return;
+        }
         player.episode = resolvedFrame?.episode ?? null;
         player.episodeSignalKind = Number.isInteger(resolvedFrame?.episode)
           ? 'iframe-chain'
           : null;
       }
     }
-    applyPendingEpisodeSignals(current);
+    if (!await applyPendingEpisodeSignals(current, writeBinding)) return;
   }
   let updatedPlayerKey = null;
   let previousPlayer = null;
@@ -3962,7 +4021,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       .sort(([, left], [, right]) => right.observedAt - left.observedAt)
       .slice(0, 20);
     current.players = Object.fromEntries(entries);
-    applyPendingEpisodeSignals(current);
+    if (!await applyPendingEpisodeSignals(current, writeBinding)) return;
   }
   // A transient error or a match cached before completion metadata existed
   // must not freeze the mapping for the whole tab lifetime.
@@ -3980,21 +4039,12 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.match = resolved;
     requireLocalWrite(writeBinding);
   }
-  // Taste match% for the badge/popup. Guest/error answers re-checked every
-  // 5 min (login can happen anytime); ok/no-data served from cache (15 min).
   if (current.match?.status === 'ok' && current.match.animeId) {
     const tasteMatch = current.match;
-    const now = Date.now();
-    const userKey = sessionIdentityKey(await currentSessionInfo(false, writeBinding));
-    requireLocalWrite(writeBinding);
-    if (current.match !== tasteMatch || !stateMatchesLatestReceipt(tabId, current)) return;
-    const taste = current.taste;
-    const stale = !taste
-      || taste.animeId !== current.match.animeId
-      || taste.userKey !== userKey
-      || (taste.status === 'ok' && now - taste.resolvedAt > TASTE_TTL_MS)
-      || (taste.status !== 'ok' && now - taste.resolvedAt > 5 * 60_000);
-    if (stale) {
+    if (message.type === 'recognition' || current.taste?.animeId !== tasteMatch.animeId) {
+      const userKey = sessionIdentityKey(await currentSessionInfo(false, writeBinding));
+      requireLocalWrite(writeBinding);
+      if (current.match !== tasteMatch || !stateMatchesLatestReceipt(tabId, current)) return;
       const freshTaste = await resolveTasteMatch(current.match.animeId, userKey, writeBinding);
       requireLocalWrite(writeBinding);
       if (current.match !== tasteMatch || !stateMatchesLatestReceipt(tabId, current)) return;
@@ -4400,23 +4450,30 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       const init = session[initKey];
       const commandRejected = (rejection?.rejected === 400 || rejection?.rejected === 403)
         && rejection.commandId === pending?.command_id
-        && pending.expected_user_id === userId && pending.anime_id === animeId;
-      const initializeRejected = init?.userId === userId && init.animeId === animeId
-        && init.revision === writeBinding.revision
-        && init.documentId === event.topDocumentId && init.navigationToken === event.navigationToken;
+        && pending.expected_user_id === userId;
+      const foreignPending = Boolean(pending && pending.expected_user_id !== userId);
+      const initializeRejected = currentInitializeRejection(init, event, writeBinding, userId);
       const episode = commandRejected ? pending.episode : initializeRejected ? init.episode : null;
-      return { rejected: Boolean(commandRejected || initializeRejected),
-        episode: Number.isSafeInteger(episode) && episode > 0 ? episode : null };
+      const blockingAnimeId = commandRejected && pending.anime_id !== animeId ? pending.anime_id : null;
+      const blockingTitle = blockingAnimeId && (Object.values(stateByTab)
+        .find(tab => tab.match?.animeId === blockingAnimeId)?.match?.title
+        || Object.values(historyCache?.records || {}).find(row => row?.animeId === blockingAnimeId)?.title);
+      return { rejected: Boolean(commandRejected || initializeRejected || foreignPending),
+        episode: !foreignPending && Number.isSafeInteger(episode) && episode > 0 ? episode : null,
+        ...(blockingAnimeId && { blockingAnimeId,
+          ...(typeof blockingTitle === 'string' && { blockingTitle: blockingTitle.slice(0, 120) }) }),
+        ...(foreignPending && { foreignPending: true }) };
     }
     case 'popup-sync-current': {
+      const identityBefore = sessionIdentityKey(sessionInfoCache);
       const session = await currentSessionInfo(true, writeBinding);
       const userId = Number(message.expectedUserId);
-      if (message.retryRejected === true) {
-        if (!session.ok) return { ok: false, status: session.status };
-        const signedInId = Number(session.payload?.user?.id);
-        if (!session.payload?.success || !(signedInId > 0)) return { ok: false, status: 401 };
-        if (signedInId !== userId) return { ok: false, status: 409 };
-      }
+      if (!session.ok) return { ok: false, status: session.status };
+      const signedInId = Number(session.payload?.user?.id);
+      if (!session.payload?.success || !(signedInId > 0)) return { ok: false, status: 401 };
+      if (signedInId !== userId) return { ok: false, status: 409, payload: { error: 'account_changed' } };
+      if (!localWriteCurrent(writeBinding) && identityBefore === 'guest'
+        && sessionIdentityKey(session) === `user:${userId}`) writeBinding = captureLocalWrite();
       requireLocalWrite(writeBinding);
       const state = stateByTab[String(message.tabId)];
       const animeId = state?.match?.animeId;
@@ -4426,16 +4483,24 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       const local = await chrome.storage.local.get([WATCH_RECOVERY_KEY, AniRekoWatchCommandJournal.key]);
       const rejected = local[WATCH_RECOVERY_KEY];
       const pending = local[AniRekoWatchCommandJournal.key]?.request;
-      const retry = rejected?.rejected && rejected.commandId === pending?.command_id
-        && pending.expected_user_id === userId && pending.anime_id === animeId
+      const retry = pending && (message.retryRejected === true
+        ? pending.expected_user_id !== userId || (rejected?.rejected && rejected.commandId === pending.command_id)
+        : rejected?.rejected && rejected.commandId === pending.command_id
+          && pending.expected_user_id === userId && pending.anime_id === animeId)
         && (await activeSyncAccount(writeBinding))?.userId === userId
+        && state && confirmedAnimeMatch(state.match)
         && await verifyWatchDocument(captureProgressEvent(state), writeBinding);
-      const result = retry ? await retryWatchCommand(writeBinding, pending.command_id, message.retryRejected === true)
+      const result = retry ? await retryWatchCommand(writeBinding, pending.command_id, true)
         : await (message.confirmLegacyHistory === true || message.retryRejected === true
           ? syncPopupCurrent(message, writeBinding) : syncPopupPositions(message, writeBinding));
       const after = key ? (await chrome.storage.local.get(key))[key]?.fetchedAt : null;
       requireLocalWrite(writeBinding);
-      return { ...result, payload: { ...result.payload, historyRefreshed: after != null && after !== before } };
+      if (retry && result.ok) {
+        watchRecoveryCheckAt = 0;
+        recoverPendingWatch(writeBinding);
+      }
+      return { ...result, payload: { ...result.payload, localWriteRevision: writeBinding.revision,
+        historyRefreshed: after != null && after !== before } };
     }
     case 'popup-watch-history': {
       if (message.expectedRevision !== localWriteRevision || !Number.isInteger(message.tabId)) {
@@ -4802,24 +4867,41 @@ async function flushTabProgress(tabId, writeBinding, removed) {
     const key = `${event.match.animeId}:${request.episode ?? 'full'}`;
     if (state.progressSync?.key === key && request.position_sec === state.progressSync.position
       && (state.progressSync.voice ?? null) === (request.voice ?? null)) return;
+    const deferAttestedPosition = () => updateDeferredWatchEnd(writeBinding,
+      `${request.expected_user_id}:${request.cycle_id}`, {
+        request, observationAt: event.player.observedAt, ordinaryProgress: true,
+        document: { document_id: event.topDocumentId, navigation_token: event.navigationToken },
+      });
+    const deferDuringMutation = async (mutation) => {
+      if (!stillCurrent() || !await deferAttestedPosition()) return;
+      mutation.done.then(() => {
+        if (!localWriteCurrent(writeBinding)) return;
+        watchRecoveryCheckAt = 0;
+        recoverPendingWatch(writeBinding);
+      }).catch(() => {});
+    };
+    while (watchMutation?.done && stillCurrent()) await watchMutation.done;
+    if (!stillCurrent()) return;
     const pendingJournal = createWatchJournal(writeBinding);
     try {
       if (await deferProgressBehindPending(writeBinding, pendingJournal, request, {
         document_id: event.topDocumentId, navigation_token: event.navigationToken,
-      }, event.player.observedAt, stillCurrent)) return;
+      }, event.player.observedAt, stillCurrent, true)) return;
     } finally {
       watchCycleJournals.delete(pendingJournal);
     }
     const account = await activeSyncAccount(writeBinding);
-    if (account?.userId !== request.expected_user_id || watchMutation || !stillCurrent()) return;
+    if (account?.userId !== request.expected_user_id || !stillCurrent()) return;
+    if (watchMutation) { await deferDuringMutation(watchMutation); return; }
     if (!live || live.generation !== watchControllerGeneration
       || !watchRequestRefreshCurrent(live.refreshRevision, request)) {
       const snapshot = await readWatchHistory(event, writeBinding, account.userId, false, true);
+      if (watchMutation) { await deferDuringMutation(watchMutation); return; }
       const origin = snapshot?.origins?.find(row => row.history_id === request.history_id
         && row.anime_id === request.anime_id && row.state?.current?.cycle_id === request.cycle_id);
       if (snapshot?.readiness !== 'ready' || snapshot.foreground.cycle_id !== request.cycle_id
         || snapshot.foreground.generation !== request.expected_foreground_generation
-        || origin?.state.version !== request.expected_version || watchMutation || !stillCurrent()) return;
+        || origin?.state.version !== request.expected_version || !stillCurrent()) return;
       const current = origin.state.current;
       if (!live && current.episode === request.episode && current.position_sec === request.position_sec
         && (current.voice ?? null) === (request.voice ?? null)) return;
@@ -4827,7 +4909,12 @@ async function flushTabProgress(tabId, writeBinding, removed) {
     const reservation = reserveWatchMutation();
     const journal = createWatchJournal(writeBinding);
     try {
-      if (await journal.pending() || !stillCurrent()) return;
+      const pending = await journal.pending();
+      if (!stillCurrent()) return;
+      if (pending) {
+        await deferAttestedPosition();
+        return;
+      }
       // The document attested this exact observation before Chrome closed it.
       const intent = journal.capture('history-command', request, {
         document_id: event.topDocumentId, navigation_token: event.navigationToken,

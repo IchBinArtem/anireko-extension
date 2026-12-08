@@ -98,9 +98,15 @@
     "placeholders": { "number": { "content": "$1" } }
   },
   "watchSaveRetry": { "message": "Sync" },
+  "watchQueueAccountBlocked": { "message": "Sync is waiting for a save from the previous account to be checked" },
+  "watchQueueTitleBlocked": {
+    "message": "Sync is waiting for a save for “$TITLE$”",
+    "placeholders": { "title": { "content": "$1" } }
+  },
   "watchSaveSignIn": { "message": "Sign in on the website with your own account" },
   "watchSaveForbidden": { "message": "The website rejected the save from this version of the extension" },
   "watchSaveAccountChanged": { "message": "The account on the website has changed" },
+  "watchSaveConflict": { "message": "The viewing history on the website changed" },
   "watchSaveUnavailable": { "message": "The website is unavailable. Try again later" },
   "syncDescription": { "message": "Sync with AniReko: watching status and episode progress (episode, position, voice track)" },
   "privacyShort": { "message": "Privacy" },

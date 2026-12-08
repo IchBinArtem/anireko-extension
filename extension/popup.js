@@ -1299,8 +1299,12 @@
     ]);
     if (request !== saveWarningRequest || saveRetryBusy) return;
     if (result?.rejected === true) {
-      document.getElementById('watch-save-label').textContent = Number.isSafeInteger(result.episode) && result.episode > 0
-        ? t('watchEpisodeNotSaved', String(result.episode)) : t('watchNotSaved');
+      document.getElementById('watch-save-label').textContent = result.foreignPending
+        ? t('watchQueueAccountBlocked')
+        : result.blockingAnimeId
+          ? t('watchQueueTitleBlocked', result.blockingTitle || `#${result.blockingAnimeId}`)
+          : Number.isSafeInteger(result.episode) && result.episode > 0
+            ? t('watchEpisodeNotSaved', String(result.episode)) : t('watchNotSaved');
     }
     saveWarning.hidden = result?.rejected !== true;
     showSaveRetryState(storedRetry[saveRetryKey]);
@@ -1319,6 +1323,7 @@
       response = await requestBackground('popup-sync-current', {
         tabId: tab?.id, expectedUserId: currentUserId, retryRejected: true,
       });
+      if (response?.payload?.localWriteRevision) localWriteRevision = response.payload.localWriteRevision;
     } catch { /* Treat transport failure the same as an unavailable site. */ }
     const status = response?.payload?.writeStatus ?? response?.status ?? 0;
     const saved = response?.ok && !response.payload?.writeFailed
@@ -1330,8 +1335,9 @@
     } else {
       const reason = status === 401 || response?.payload?.error === 'sync_account_mismatch' ? 'watchSaveSignIn'
         : status === 403 ? 'watchSaveForbidden'
-          : status === 409 ? 'watchSaveAccountChanged'
-            : status === 0 || status >= 500 ? 'watchSaveUnavailable' : 'syncFailed';
+          : response?.payload?.error === 'account_changed' ? 'watchSaveAccountChanged'
+            : response?.payload?.error === 'conflict' ? 'watchSaveConflict'
+              : status === 0 || status >= 500 ? 'watchSaveUnavailable' : 'syncFailed';
       retryState = { until: Date.now() + SYNC_COOLDOWN_MS, reason };
       await chrome.storage.session.set({ [saveRetryKey]: retryState }).catch(() => {});
     }
@@ -1596,11 +1602,13 @@
           tabId: tab?.id,
           expectedUserId: currentUserId,
         });
+        if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
         historyRefreshed = currentResponse?.payload?.historyRefreshed === true;
         if (!currentResponse?.ok) {
           syncButton.textContent = currentResponse?.payload?.error === 'anime_match_required'
             ? t('chooseAnimeBeforeSync')
-            : t('syncFailed');
+            : currentResponse?.payload?.error === 'account_changed' ? t('watchSaveAccountChanged')
+              : currentResponse?.payload?.error === 'conflict' ? t('watchSaveConflict') : t('syncFailed');
           setTimeout(() => {
             syncButton.textContent = t('syncButton');
             syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
@@ -1621,6 +1629,7 @@
             expectedUserId: currentUserId,
             confirmLegacyHistory: true,
           });
+          if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
           historyRefreshed ||= currentResponse?.payload?.historyRefreshed === true;
           if (!currentResponse?.ok) {
             syncButton.textContent = t('syncFailed');
