@@ -3150,14 +3150,16 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
   const { page, tabId } = await localPopupPage();
   const popup = await context.newPage();
   await popup.setViewportSize({ width: 390, height: 700 });
+  const longTitle = 'Очень длинное название аниме о путешествии в далёкий мир и возвращении домой после приключений';
   try {
     const snapshot = await storedTabState(tabId);
-    await popup.addInitScript(({ tabId, snapshot }) => {
+    await popup.addInitScript(({ tabId, snapshot, longTitle }) => {
       const params = new URLSearchParams(location.search);
       const hasLive = params.get('live') === 'yes';
       const resume = params.get('resume');
       const launch = params.get('launch');
       const rejected = params.get('rejected') === 'yes';
+      const queue = params.get('queue');
       const animeId = snapshot.match.animeId;
       const now = Date.now();
       const player = hasLive ? { ...snapshot.player, episode: 4, voice: 'AniLibria',
@@ -3189,12 +3191,17 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       chrome.runtime.sendMessage = ((message: { type: string }) => {
         if (message.type === 'popup-watch-save-status') {
+          if (queue === 'title') return Promise.resolve({ rejected: true, blockingAnimeId: 9001, blockingTitle: longTitle });
+          if (queue === 'account') return Promise.resolve({ rejected: true, foreignPending: true });
           return Promise.resolve({ rejected, episode: params.has('movie') ? null : Number(params.get('unsavedEpisode')) });
+        }
+        if (queue === 'conflict' && message.type === 'popup-sync-current') {
+          return Promise.resolve({ ok: false, status: 409, payload: { error: 'conflict' } });
         }
         if (message.type === 'popup-watch-history') return Promise.resolve({ ok: false, status: 503 });
         return send(message);
       }) as typeof chrome.runtime.sendMessage;
-    }, { tabId, snapshot });
+    }, { tabId, snapshot, longTitle });
     const folder = path.join(path.dirname(testInfo.outputDir), 'viewing-matrix');
     fs.mkdirSync(folder, { recursive: true });
     for (const live of ['no', 'yes']) for (const resume of ['none', 'same', 'other']) {
@@ -3225,6 +3232,34 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
     await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&rejected=yes&movie=1&resume=none&launch=none`);
     await expect(popup.locator('#watch-save-label')).toHaveText('Просмотр не сохранён на сайте');
     await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'movie-rejected.png') });
+
+    for (const [queue, label] of [
+      ['title', `Синхронизация ждёт записи тайтла «${longTitle}»`],
+      ['account', 'Синхронизация ждёт проверки записи прежнего аккаунта'],
+      ['conflict', 'Серия 4 не сохранена на сайте'],
+    ]) {
+      const params = new URLSearchParams({ tabId: String(tabId), queue, rejected: 'yes',
+        resume: 'same', launch: 'none', unsavedEpisode: '4' });
+      await popup.goto(`chrome-extension://${extensionId}/popup.html?${params}`);
+      await expect(popup.locator('#watch-save-label')).toHaveText(label);
+      const retry = popup.locator('#watch-save-retry');
+      await expect(retry).toHaveText('Синхронизировать');
+      await expect(retry).toBeEnabled();
+      if (queue === 'conflict') {
+        await retry.click();
+        await expect(popup.locator('#watch-save-error')).toHaveText('История на сайте изменилась');
+        await expect(retry).toBeDisabled();
+      }
+      expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+      const layout = await popup.locator('#watch-save-warning').evaluate(row => {
+        const label = row.querySelector('#watch-save-label')!;
+        const button = row.querySelector('button')!;
+        return { fits: label.scrollWidth === label.clientWidth && button.scrollWidth === button.clientWidth,
+          separate: label.getBoundingClientRect().bottom <= button.getBoundingClientRect().top };
+      });
+      expect(layout).toEqual({ fits: true, separate: true });
+      await popup.locator('#anime-fields').screenshot({ path: path.join(folder, `save-queue-${queue}.png`) });
+    }
   } finally { await popup.close(); await page.close(); }
 });
 
