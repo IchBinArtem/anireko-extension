@@ -3791,6 +3791,7 @@ test('popup exposes the blocking title and hides a previous account’s journal 
     'auto-mark': true, 'sync-account': { id: 18 },
     'watch-recovery-v1': { commandId: 'rejected-command', rejected: 403 },
     'watch-command-pending-v1': { request: { command_id: 'rejected-command', expected_user_id: 18, anime_id: 202, episode: 7 } },
+    'watch-history': { records: { prior: { animeId: 202, title: 'Previous title' } } },
   });
   await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 } } });
   const status = (userId) => context.handlePopupRequest({
@@ -3799,6 +3800,7 @@ test('popup exposes the blocking title and hides a previous account’s journal 
   const own = await status(18);
   assert.equal(own.rejected, true);
   assert.equal(own.blockingAnimeId, 202);
+  assert.equal(own.blockingTitle, 'Previous title');
   await storage.local.set({ 'sync-account': { id: 19 } });
   await storage.session.set({ 'popup-session-info-v1': { user: { id: 19 } } });
   const foreign = await status(19);

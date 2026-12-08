@@ -291,10 +291,7 @@ async function localPopupPage(accountName = 'TestUser', cycleScenario = '') {
   });
   // Drain this pause before enabling sync so a fixture cannot populate the
   // history cache before the test has installed its HTTP response gate.
-  await worker.evaluate(async id => {
-    await eval('tabQueues')[String(id)];
-    await eval('progressSyncQueues').get(eval('stateByTab')[String(id)]);
-  }, tabId);
+  await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
     const now = new Date();
@@ -580,7 +577,7 @@ for (const kind of ['session', 'history'] as const) {
           // A cold popup has no rendered account, but must start from the
           // fixture's identity rather than an unfinished guest catalog check.
           await expect.poll(() => worker.evaluate(async () =>
-            (await eval('currentSessionInfo')(true)).payload?.user?.id)).toBe(18);
+            (await (globalThis as any).currentSessionInfo(true)).payload?.user?.id)).toBe(18);
         } else await popupReadGate(kind, '&hold=1');
         popup = await context.newPage();
         await popup.addInitScript((holdSession) => {
@@ -3354,11 +3351,7 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await setSyntheticPlayback(frame, '#main-video', { currentTime: 160, paused: false });
     await waitForPlayerProgress(tabId, 160 / 310);
     await frame.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
-    await worker.evaluate(() => eval(`(async () => {
-      watchRecoveryCheckAt = 0;
-      recoverPendingWatch(captureLocalWrite());
-      await watchRecoveryFlight;
-    })()`));
+    await worker.evaluate(() => (globalThis as any).AniRekoTestHooks.recoverPendingWatchNow());
     await page.close();
     reopened = await context.newPage();
     await reopened.goto(url);
@@ -3413,7 +3406,9 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await expect(popup.locator('#watch-save-error')).toBeVisible();
     await expect(popup.locator('#watch-save-retry')).toBeDisabled();
     await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-reopened.png') });
-    await expect(popup.locator('#watch-save-retry')).toBeEnabled({ timeout: 8_000 });
+    await popup.close();
+    popup = await openPopup(repeatId, siteBase, new Date(until + 1));
+    await expect(popup.locator('#watch-save-retry')).toBeEnabled();
     await popup.locator('#watch-save-retry').click();
     await expect.poll(async () => (await (await fetch(apiBase + '/__test/cycle-history')).json()).posts.length).toBe(1);
     await expect.poll(() => worker.evaluate(async () =>
@@ -3449,7 +3444,7 @@ test('a rejected position retries once when another episode starts on a new docu
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('watch-recovery-v1'))['watch-recovery-v1']?.attemptedEpisode)).toBe(1);
     await nextVideo.locator('#main-video').evaluate(element => (element as HTMLVideoElement).pause());
-    await worker.evaluate(async id => { await eval('progressSyncQueues').get(eval('stateByTab')[String(id)]); }, nextId);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), nextId);
     expect(await rejectedPosts()).toBe(2);
   } finally { await next?.close(); await page.close(); }
 });
@@ -3545,7 +3540,7 @@ test('pauses sync when the site cookie switches to another account until explici
   const before = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/progress')).json()).length);
   await worker.evaluate(async () => {
-    await eval('maybeSyncProgress')({
+    await (globalThis as any).AniRekoTestHooks.syncProgress({
       match: { status: 'ok', exact: true, animeId: 4242 },
       player: { playbackStarted: true, currentTime: 123, duration: 310, episode: 4 },
       recognition: { voice: 'AniTime Voice' },

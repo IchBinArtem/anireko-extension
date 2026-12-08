@@ -4455,9 +4455,16 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       const initializeRejected = currentInitializeRejection(init, event, writeBinding, userId);
       const episode = commandRejected ? pending.episode : initializeRejected ? init.episode : null;
       const blockingAnimeId = commandRejected && pending.anime_id !== animeId ? pending.anime_id : null;
-      const blockingTitle = blockingAnimeId && (Object.values(stateByTab)
-        .find(tab => tab.match?.animeId === blockingAnimeId)?.match?.title
-        || Object.values(historyCache?.records || {}).find(row => row?.animeId === blockingAnimeId)?.title);
+      let blockingTitle = null;
+      if (blockingAnimeId) {
+        blockingTitle = Object.values(stateByTab).find(tab => tab.match?.animeId === blockingAnimeId)?.match?.title;
+        if (!blockingTitle) {
+          const records = historyCache?.records
+            ?? (await chrome.storage.local.get('watch-history'))['watch-history']?.records;
+          if (!watchDocumentCurrent(event, writeBinding)) return null;
+          blockingTitle = Object.values(records || {}).find(row => row?.animeId === blockingAnimeId)?.title;
+        }
+      }
       return { rejected: Boolean(commandRejected || initializeRejected || foreignPending),
         episode: !foreignPending && Number.isSafeInteger(episode) && episode > 0 ? episode : null,
         ...(blockingAnimeId && { blockingAnimeId,
@@ -4979,6 +4986,15 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 if (AniRekoRuntimeConfig.testMode === true) {
   globalThis.AniRekoTestHooks = Object.freeze({
+    async waitForTabWork(tabId) {
+      await tabQueues[String(tabId)];
+      await progressSyncQueues.get(stateByTab[String(tabId)]);
+    },
+    async recoverPendingWatchNow() {
+      watchRecoveryCheckAt = 0;
+      recoverPendingWatch(captureLocalWrite());
+      await watchRecoveryFlight;
+    },
     expirePopupSession() {
       sessionInfoExpiresAt = 0;
       return chrome.storage.session.remove(POPUP_SESSION_KEY);
