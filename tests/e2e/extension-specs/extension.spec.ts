@@ -249,6 +249,9 @@ test.beforeEach(async () => {
     // Drain writes from the preceding test before resetting the fake server.
     await hooks.resetLocalStorage();
     hooks.resetVolatileCaches();
+    const retryKeys = Object.keys(await chrome.storage.session.get(null))
+      .filter(key => key.startsWith('watch-save-retry:'));
+    if (retryKeys.length) await chrome.storage.session.remove(retryKeys);
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/reset');
   });
 });
