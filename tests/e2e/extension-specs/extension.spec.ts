@@ -273,7 +273,7 @@ async function popupReadGate(kind: 'session' | 'history' | 'taste', query = '') 
   return gate;
 }
 
-async function localPopupPage(accountName = 'TestUser', cycleScenario = '') {
+async function localPopupPage(accountName = 'TestUser', cycleScenario = '', primePlayback = true) {
   await worker.evaluate(async ({ name, scenario }) => {
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
     await fetch(base + '/__test/session?on=1&user=18&name=' + encodeURIComponent(name));
@@ -284,14 +284,15 @@ async function localPopupPage(accountName = 'TestUser', cycleScenario = '') {
   const tabId = await extensionTabId(`${siteBase}/*`);
   await waitForDetectorReady(tabId);
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
-  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: false });
-  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: true });
-  await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
-    playbackStarted: true, playing: false,
-  });
-  // Drain this pause before enabling sync so a fixture cannot populate the
-  // history cache before the test has installed its HTTP response gate.
-  await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+  if (primePlayback) {
+    await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: false });
+    await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: true });
+    await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
+      playbackStarted: true, playing: false,
+    });
+    // Drain this pause before enabling sync so it cannot populate the history cache.
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+  }
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
     const now = new Date();
@@ -379,6 +380,65 @@ test('popup renders local resume and calendar when account and history are unava
     await expect(popup.locator('#week-chart .activity-cell')).toHaveCount(84);
   } finally { await popup?.close(); await page.close(); }
 });
+
+for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as const) {
+  test(`popup replaces a stale episode with completed site history (${scenario})`, async ({}, testInfo) => {
+    const { page, tabId } = await localPopupPage('TestUser', '?empty=1&legacyResume=1', false);
+    let popup: Page | undefined;
+    try {
+      await worker.evaluate(async () => {
+        await chrome.storage.local.set({ 'legacy-progress-sync-v1': { animeIds: [4242] } });
+        await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: {
+          'local::7': { animeId: 4242, episode: 7, position: 1423, duration: 1500,
+            voice: 'AnimeVost', watchedSeconds: 700, lastWatchedAt: Date.parse('2026-11-08T12:00:00Z') },
+        } });
+      });
+      popup = await openPopup(tabId);
+      await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
+      await expect.poll(async () => (await popupReadGate('history')).reads).toBe(1);
+      await popup.close();
+      const serverResume = scenario === 'active' ? 'active&updatedAt=2026-11-29T12:00:00Z' : 'completed';
+      await fetch(apiBase + '/__test/cycle-history?adopt=1&episode=10&resume=' + serverResume);
+      if (scenario === 'expired') {
+        await worker.evaluate(async () => {
+          const key = 'popup-history:18:4242';
+          const saved = (await chrome.storage.local.get(key))[key];
+          await chrome.storage.local.set({ [key]: { ...saved, fetchedAt: Date.now() - 25 * 60 * 60_000 } });
+        });
+      }
+      popup = await openPopup(tabId);
+      await popup.setViewportSize({ width: 390, height: 800 });
+      const offline = scenario === '503' || scenario === 'disconnect';
+      if (scenario !== 'expired') {
+        await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
+        expect((await popupReadGate('history')).reads).toBe(1);
+        if (offline) await popupReadGate('history', scenario === '503' ? '&status=503' : '&status=0');
+        await openSettings(popup);
+        await popup.locator('#resume-sync').click();
+        await expect(popup.locator('#resume-sync')).toBeDisabled();
+      }
+      if (offline) {
+        await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
+        await expect(popup.locator('#resume')).toContainText('Из этого браузера');
+      } else {
+        await expect(popup.locator('#resume')).toContainText(scenario === 'active' ? 'Серия 10 · 22:51' : 'Серия 10 · 25:00');
+      }
+      expect((await popupReadGate('history')).reads).toBe(2);
+      expect((await (await fetch(apiBase + '/__test/cycle-history')).json()).posts).toHaveLength(0);
+      await popup.locator('#anime-fields').screenshot({
+        path: testInfo.outputPath('viewing-matrix', `stale-resume-${scenario}.png`),
+      });
+      if (scenario === 'manual') {
+        await popup.close();
+        popup = await openPopup(tabId);
+        await openSettings(popup);
+        await expect(popup.locator('#resume-sync')).toBeDisabled();
+        await expect(popup.locator('#resume')).toContainText('Серия 10 · 25:00');
+        expect((await popupReadGate('history')).reads).toBe(2);
+      }
+    } finally { await popup?.close(); await page.close(); }
+  });
+}
 
 for (const scenario of ['same-episode', 'waiting', 'not-started'] as const) {
   test(`popup viewing rows at 390 px (${scenario})`, async () => {

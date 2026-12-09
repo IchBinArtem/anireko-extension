@@ -165,6 +165,29 @@ test('resume uses the newer local or server observation for the confirmed title'
   }
 });
 
+test('completed server resume is scoped to the recognized anime and its history', async () => {
+  const projection = cycleResumeProjection('paused');
+  const { snapshot } = projection;
+  snapshot.origins[0].state.current = null;
+  const row = snapshot.cycles[0];
+  row.cycle.status = 'completed';
+  row.cycle.episode = 10;
+  row.cycle.position_sec = 1500;
+  row.cycle.ended_at = row.cycle.updated_at;
+  snapshot.cycles.push({ ...row, history_id: '44444444-4444-4444-8444-444444444444',
+    cycle: { ...row.cycle, episode: 11, updated_at: '2026-10-06T12:00:00Z', ended_at: '2026-10-06T12:00:00Z' } });
+  const resume = await renderCycleResume(projection, {
+    records: { 'local::7': { ...history(101), episode: 7, lastWatchedAt: Date.parse('2026-10-01') } },
+  });
+  assert.match(resume.textContent, /^episodeLabel:10 · 25:00/);
+  const live = await renderCycleResume(projection, {
+    playing: true,
+    tabState: { navigationToken: 'nav-1', resumeAtOpen: { navigationToken: 'nav-1', animeId: 101,
+      episode: 7, position: 1423, at: Date.parse('2026-10-01') } },
+  });
+  assert.match(live.textContent, /^episodeLabel:10 · 25:00/);
+});
+
 test('a short earlier episode is displayed as the last launch below the established resume point', async () => {
   const resume = await render({
     match: { status: 'ok', animeId: 101 },

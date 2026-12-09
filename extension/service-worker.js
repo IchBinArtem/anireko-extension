@@ -3580,7 +3580,7 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
     || (liveUsable && !progressEventCurrent(event, writeBinding))) return noWrite;
   try {
     const snapshot = await readWatchHistory(event, writeBinding, account.userId, true, true);
-    if (!snapshot) return failed;
+    if (!snapshot) return { ...failed, historyReadFailed: true };
     if (snapshot.history_adopted && snapshot.foreground.cycle_id !== null) {
       if (!liveUsable) return noWrite;
       await loadWatchController(event, writeBinding, account.userId, snapshot);
@@ -3590,6 +3590,8 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
       return state.syncWriteFailed ? failed : noWrite;
     }
 
+    const completed = !liveUsable && AniRekoActivity.completedResume(snapshot, event.match.animeId);
+    if (completed && player.observedAt <= completed.at) return noWrite;
     const position = Math.round(player.currentTime);
     if (position < 1 || snapshot.foreground.cycle_id !== null) return noWrite;
     let projection = await loadWatchController(event, writeBinding, account.userId, snapshot);
@@ -4314,6 +4316,7 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), che
       progressSynced: Number(state.progressSync?.at || 0) > progressAt,
       statusSynced: false,
       writeFailed: syncOutcome.writeFailed,
+      historyReadFailed: syncOutcome.historyReadFailed === true,
       ...(syncOutcome.writeStatus !== undefined && { writeStatus: syncOutcome.writeStatus }),
       confirmationRequired: syncOutcome.confirmationRequired === true,
       animeTitle: syncOutcome.animeTitle || null,
@@ -4544,15 +4547,16 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       }
       const key = popupHistoryKey(userId, animeId);
       const savedView = (await chrome.storage.local.get(key))[key];
-      let snapshot = refreshed?.generation === watchControllerGeneration ? refreshed.snapshot : null;
+      const receiptSnapshot = refreshed?.generation === watchControllerGeneration ? refreshed.snapshot : null;
+      let snapshot = receiptSnapshot;
       if (!snapshot && savedView?.snapshot?.readiness === 'ready'
         && validWatchHistorySnapshot(savedView.snapshot, userId, animeId)) {
         snapshot = savedView.snapshot;
       }
-      if (message.refresh === true || !snapshot) {
-        snapshot = await readWatchHistory(event, writeBinding, userId, true, true) || snapshot;
-      } else if (!Number.isFinite(savedView?.fetchedAt) || savedView.fetchedAt > Date.now()
-        || Date.now() - savedView.fetchedAt >= POPUP_HISTORY_TTL_MS) {
+      if ((message.refresh === true && !receiptSnapshot) || !snapshot) {
+        snapshot = await readWatchHistory(event, writeBinding, userId, true, true);
+      } else if (!receiptSnapshot && (!Number.isFinite(savedView?.fetchedAt) || savedView.fetchedAt > Date.now()
+        || Date.now() - savedView.fetchedAt >= POPUP_HISTORY_TTL_MS)) {
         readWatchHistory(event, writeBinding, userId, true, true).catch(() => {});
       }
       if (!snapshot) return { ok: false, status: 503, payload: { error: 'history_unavailable' } };
@@ -4648,7 +4652,10 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           if ((await activeSyncAccount(writeBinding))?.userId !== message.expectedUserId) {
             return { ok: false, status: 409, payload: { error: 'sync_account_mismatch' } };
           }
-          await setLocal(writeBinding, { 'resume-sync-at': Date.now() });
+          if (!Number.isSafeInteger(message.animeId) || message.animeId < 1) {
+            return { ok: false, status: 400, payload: { error: 'anime_match_required' } };
+          }
+          await setLocal(writeBinding, { [`popup-sync-at:${message.expectedUserId}:${message.animeId}`]: Date.now() });
           return { ok: true, status: 200, payload: { localWriteRevision } };
         default:
           return { ok: false, status: 400, payload: { error: 'request_not_allowed' } };

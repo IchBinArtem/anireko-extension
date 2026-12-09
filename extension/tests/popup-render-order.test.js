@@ -71,6 +71,9 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply() : syncReply;
         if (message.type === 'popup-progress-all') return typeof bulkReply === 'function' ? bulkReply() : bulkReply;
+        if (message.type === 'popup-update-preferences' && message.operation === 'mark-resume-sync') {
+          return { ok: true, payload: { localWriteRevision: 'initial' } };
+        }
         if (message.type === 'popup-update-preferences' && preferenceReply) return preferenceReply(message);
         throw new Error('unexpected request ' + message.type);
       } },
@@ -380,7 +383,7 @@ test('full popup restores current resume after every no-write Sync terminal path
     assert.equal(ui.get('resume').children.at(-1).textContent, 'Dream Cast');
     assert.equal(ui.calls.filter(call => call.type === 'popup-watch-history').length, 2);
     assert.equal(ui.calls.filter(call => call.type === 'popup-sync-current').length, 1);
-    assert.ok(!ui.calls.some(call => /command|retry|update-preferences/.test(call.type)));
+    assert.ok(!ui.calls.some(call => /command|retry/.test(call.type)));
   }
 });
 
@@ -400,7 +403,12 @@ test('no-write Sync does not restore a stale cycle when its fresh read becomes p
     assert.equal(ui.get('resume').hidden, false);
     await ui.get('resume-sync').events.click();
     assert.equal(reads, 2, mode);
-    assert.equal(ui.get('resume').hidden, true, mode);
-    assert.equal(ui.get('resume').textContent, '', mode);
+    if (mode === 'offline') {
+      assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+      assert.match(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
+    } else {
+      assert.equal(ui.get('resume').hidden, true, mode);
+      assert.equal(ui.get('resume').textContent, '', mode);
+    }
   }
 });

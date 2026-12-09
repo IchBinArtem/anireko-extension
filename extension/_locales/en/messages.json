@@ -29,6 +29,7 @@
   "watchOtherTitle": {"message":"Another title in this group is active"},
   "watchReconciliation": {"message":"Multiple histories need an explicit selection; automatic selection is disabled"},
   "watchHistoryUnavailable": {"message":"Watch history is unavailable"},
+  "resumeLocalOnly": { "message": "From this browser · website history unavailable" },
   "watchNoLegacyFallback": {"message":"Previous progress is not substituted into a new watch"},
   "watchCommandUnresolved": {"message":"Saving is not confirmed yet."},
   "watchPendingDetails": {"message":"Details"},

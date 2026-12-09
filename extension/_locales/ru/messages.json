@@ -29,6 +29,7 @@
   "watchOtherTitle": {"message":"Активен другой тайтл этой группы"},
   "watchReconciliation": {"message":"Несколько историй требуют явного выбора; автоматический выбор отключён"},
   "watchHistoryUnavailable": {"message":"История просмотра недоступна"},
+  "resumeLocalOnly": { "message": "Из этого браузера · история сайта недоступна" },
   "watchNoLegacyFallback": {"message":"Старый прогресс не подставляется в новый просмотр"},
   "watchCommandUnresolved": {"message":"Сохранение не подтверждено."},
   "watchPendingDetails": {"message":"Подробнее"},

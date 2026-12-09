@@ -1107,7 +1107,7 @@
   const watchFeedback = document.getElementById('watch-feedback');
   const watchActions = document.getElementById('watch-actions');
   let watchCycleRenderVersion = 0;
-  async function renderWatchCycle(refresh = false) {
+  async function renderWatchCycle(refresh = false, historyReadFailed = false) {
     if (!matchConfirmed || !syncAccountActive) return;
     const renderVersion = ++watchCycleRenderVersion;
     const renderEpoch = accountActivityEpoch;
@@ -1126,7 +1126,8 @@
     }
     watchActions.replaceChildren();
     try {
-      const response = await requestBackground('popup-watch-history', { tabId: tab?.id, refresh });
+      const response = historyReadFailed ? { status: 503 }
+        : await requestBackground('popup-watch-history', { tabId: tab?.id, refresh }).catch(() => ({ status: 0 }));
       if (!canPublish()) return;
       watchHistoryOffline = response?.status === 503 || response?.status === 0;
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
@@ -1353,9 +1354,8 @@
     saveRetryBusy = false;
     saveRetry.removeAttribute('aria-busy');
     showSaveRetryState(retryState);
-    if (saved) {
-      await renderWatchCycle(false).then(() => renderResume(false)).catch(() => {});
-    }
+    await renderWatchCycle(!response?.payload?.historyRefreshed, response?.payload?.historyReadFailed === true)
+      .then(() => renderResume(false)).catch(() => {});
     pauseSessionStateReload = false;
   });
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -1440,6 +1440,11 @@
         resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
         lastLaunch = atOpen.lastLaunch;
       }
+      if (!localOnly && syncAccountActive && !watchHistoryOffline && !watchProjection?.pending
+        && watchProjection?.snapshot?.user_id === currentUserId) {
+        const completed = AniRekoActivity.completedResume(watchProjection.snapshot, confirmedAnimeId);
+        if (completed && completed.at > (resume?.at || 0)) resume = completed;
+      }
     }
     const cycleOwned = !localOnly && !playing && syncAccountActive && !watchHistoryOffline
       && watchProjection?.snapshot?.history_adopted !== false;
@@ -1482,26 +1487,32 @@
       } else if (foreground === null) {
         const page = snapshot.page;
         if (page?.has_more !== false || page.next !== null || !Number.isSafeInteger(page.origins_total)
-          || page.origins_total !== origins.size || open.length !== 1
-          || open[0].anime_id !== confirmedAnimeId || open[0].state.current.status !== 'paused') return;
-        selected = open[0];
+          || page.origins_total !== origins.size) return;
+        if (open.length === 0) resume = AniRekoActivity.completedResume(snapshot, confirmedAnimeId);
+        else if (open.length === 1 && open[0].anime_id === confirmedAnimeId
+          && open[0].state.current.status === 'paused') selected = open[0];
+        else return;
       } else return;
-      const current = selected.state.current;
-      resume = { episode: current.episode, position: current.position_sec, voice: current.voice,
-        at: NaN, cycle: true };
-      // Historical pagination can omit this row. Its update time is not watch time.
-      const rows = (Array.isArray(snapshot.cycles) ? snapshot.cycles : []).filter(row =>
-        row?.history_id === selected.history_id && row.cycle?.anime_id === selected.anime_id
-        && row.cycle.cycle_id === current.cycle_id && row.cycle.status === current.status
-        && ['episode', 'position_sec', 'duration_sec', 'voice'].every(field => row.cycle[field] === current[field]));
-      const updatedAt = rows.length === 1 ? rows[0].cycle.updated_at : null;
-      if (typeof updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(updatedAt)) {
-        const timestamp = Date.parse(updatedAt);
-        if (Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === updatedAt) {
-          resume.at = timestamp;
+      if (selected) {
+        const current = selected.state.current;
+        resume = { episode: current.episode, position: current.position_sec, voice: current.voice,
+          at: NaN, cycle: true };
+        // Historical pagination can omit this row. Its update time is not watch time.
+        const rows = (Array.isArray(snapshot.cycles) ? snapshot.cycles : []).filter(row =>
+          row?.history_id === selected.history_id && row.cycle?.anime_id === selected.anime_id
+          && row.cycle.cycle_id === current.cycle_id && row.cycle.status === current.status
+          && ['episode', 'position_sec', 'duration_sec', 'voice'].every(field => row.cycle[field] === current[field]));
+        const updatedAt = rows.length === 1 ? rows[0].cycle.updated_at : null;
+        if (typeof updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(updatedAt)) {
+          const timestamp = Date.parse(updatedAt);
+          if (Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === updatedAt) {
+            resume.at = timestamp;
+          }
         }
+        if (current.position_sec <= 0) resume = null;
+      } else if (!resume) {
+        return;
       }
-      if (current.position_sec <= 0) resume = null;
     }
     if (!localOnly && !playing && !cycleOwned && !watchHistoryOffline && confirmedAnimeId !== null) {
       const bulk = await loadResumeBulk(force);
@@ -1564,6 +1575,7 @@
     if (resume.voice) metadata.push(resume.voice);
     const when = fmtWhen(resume.at);
     if (when) metadata.push(resume.cycle ? t('resumeCycleUpdated', when) : when);
+    if (!localOnly && watchHistoryOffline) metadata.push(t('resumeLocalOnly'));
     document.getElementById('resume-label').hidden = false;
     const resumeElement = document.getElementById('resume');
     resumeElement.hidden = false;
@@ -1579,13 +1591,12 @@
   }
   if (!syncAccountActive) renderResume(false);
 
-  // Кнопка ручного синка: force bulk-GET, кулдаун 60с переживает переоткрытие
-  // попапа (timestamp в storage) — защита от закликивания.
   (async function bindSyncButton() {
     const syncButton = document.getElementById('resume-sync');
     syncButton.dataset.accountAllowed = syncAccountActive ? '1' : '0';
-    if (!syncAccountActive) syncButton.disabled = true;
-    const lastAt = (await chrome.storage.local.get('resume-sync-at'))['resume-sync-at'] || 0;
+    const cooldownKey = `popup-sync-at:${currentUserId}:${match?.animeId}`;
+    const cooldown = await chrome.storage.local.get([cooldownKey, 'resume-sync-at']);
+    const lastAt = cooldown[cooldownKey] ?? cooldown['resume-sync-at'] ?? 0;
     const remaining = SYNC_COOLDOWN_MS - (Date.now() - lastAt);
     syncButton.disabled = !syncAccountActive || remaining > 0;
     if (remaining > 0) {
@@ -1601,27 +1612,30 @@
       pauseSessionStateReload = true;
       syncButton.disabled = true;
       syncButton.textContent = t('syncUpdating');
+      const startedAt = Date.now();
       watchProjection = null;
       await renderResume(false);
       const resumeSessionReload = () => setTimeout(() => { pauseSessionStateReload = false; }, 500);
       let refreshLegacyBulk = false;
       let historyRefreshed = false;
+      let historyReadFailed = false;
+      let refreshOnly = false;
       try {
+        if (matchConfirmed) {
+          await updatePreferences('mark-resume-sync', { expectedUserId: currentUserId, animeId: Number(match.animeId) });
+        }
         let currentResponse = await requestBackground('popup-sync-current', {
           tabId: tab?.id,
           expectedUserId: currentUserId,
         });
         if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
         historyRefreshed = currentResponse?.payload?.historyRefreshed === true;
+        historyReadFailed = currentResponse?.payload?.historyReadFailed === true;
         if (!currentResponse?.ok) {
           syncButton.textContent = currentResponse?.payload?.error === 'anime_match_required'
             ? t('chooseAnimeBeforeSync')
             : currentResponse?.payload?.error === 'account_changed' ? t('watchSaveAccountChanged')
               : currentResponse?.payload?.error === 'conflict' ? t('watchSaveConflict') : t('syncFailed');
-          setTimeout(() => {
-            syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-          }, 2500);
           return;
         }
         if (currentResponse.payload?.confirmationRequired === true) {
@@ -1630,7 +1644,6 @@
           ]));
           if (!accepted) {
             syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
             return;
           }
           currentResponse = await requestBackground('popup-sync-current', {
@@ -1640,12 +1653,9 @@
           });
           if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
           historyRefreshed ||= currentResponse?.payload?.historyRefreshed === true;
+          historyReadFailed ||= currentResponse?.payload?.historyReadFailed === true;
           if (!currentResponse?.ok) {
             syncButton.textContent = t('syncFailed');
-            setTimeout(() => {
-              syncButton.textContent = t('syncButton');
-              syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-            }, 2500);
             return;
           }
         }
@@ -1653,43 +1663,32 @@
           || currentResponse.payload?.statusSynced === true;
         if (currentResponse.payload?.writeFailed === true) {
           syncButton.textContent = t('syncFailed');
-          setTimeout(() => {
-            syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-          }, 2500);
           return;
         }
         if (!wroteData) {
+          refreshOnly = true;
           syncButton.textContent = t('syncNothingToSend');
-          setTimeout(() => {
-            syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-          }, 2500);
           return;
         }
-        await updatePreferences('mark-resume-sync', { expectedUserId: currentUserId });
         refreshLegacyBulk = true;
         syncButton.textContent = t('syncUpdated');
       } catch {
         syncButton.textContent = t('syncFailed');
-        setTimeout(() => {
-          syncButton.textContent = t('syncButton');
-          syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-        }, 2500);
         return;
       } finally {
         try {
           // Every terminal command result needs a fresh fenced projection, including no-op/cancel/error.
-          await renderWatchCycle(!historyRefreshed);
+          await renderWatchCycle(!historyRefreshed, historyReadFailed);
           if (refreshLegacyBulk && watchProjection?.snapshot?.history_adopted === false) await loadResumeBulk(true);
           await renderResume(false);
+          if (refreshOnly) syncButton.textContent = t(watchProjection ? 'syncUpdated' : 'syncFailed');
         } catch { /* Read failures keep resume cleared without changing the command outcome. */ }
         resumeSessionReload();
+        setTimeout(() => { syncButton.textContent = t('syncButton'); }, 2500);
+        setTimeout(() => {
+          syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
+        }, Math.max(0, startedAt + SYNC_COOLDOWN_MS - Date.now()));
       }
-      setTimeout(() => {
-        syncButton.textContent = t('syncButton');
-        syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-      }, SYNC_COOLDOWN_MS);
     });
   })();
 })();
