@@ -2861,9 +2861,10 @@ test('shows episode and voice from an unstarted proprietary iframe shell', async
   const syncButton = popup.locator('#resume-sync');
   await expect(syncButton).toBeEnabled();
   await openSettings(popup);
+  await expect.poll(async () => (await popupReadGate('history')).reads).toBe(1);
   await syncButton.click();
-  await expect(syncButton).toHaveText('Нет новых данных для отправки');
-  await expect(syncButton).toBeEnabled({ timeout: 5_000 });
+  await expect.poll(async () => (await popupReadGate('history')).reads).toBe(2);
+  await expect(syncButton).toBeDisabled();
   await popup.close();
   await page.close();
 });
