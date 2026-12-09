@@ -1382,7 +1382,7 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     await waitForDetectorReady(tabId);
     await expect.poll(async () => (await storedTabState(tabId))?.match?.animeId).toBe(4242);
     popup = await openPopup(tabId);
-    const localTime = await popup.locator('#today-time').innerText();
+    await expect(popup.locator('#today-time')).toHaveText('Нет записи');
     await expect(popup.locator('.activity-account-entry')).toHaveCount(0);
     await popup.close(); popup = null;
     await worker.evaluate(async () => {
@@ -1401,7 +1401,7 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
     await expect(popup.locator('.activity-account-entry')).toContainText('Account Voice');
     await expect(popup.locator('.activity-account-entry')).toContainText('Сохранённая позиция: 21:00 из 24:00');
     await expect(popup.locator('#resume')).toBeHidden();
-    await expect(popup.locator('#today-time')).toHaveText(localTime);
+    await expect(popup.locator('#today-time')).toHaveText('Нет записи');
     expect(await reads()).toBe(1);
     await popup.close(); popup = await openPopup(tabId);
     await expect(popup.locator('.activity-account-entry')).toHaveCount(1);
