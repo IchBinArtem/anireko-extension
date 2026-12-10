@@ -1129,15 +1129,16 @@
       }
     }
     watchActions.replaceChildren();
+    let cachedResumeProgress = null;
     try {
       const response = historyReadFailed ? { status: 503 }
         : await requestBackground('popup-watch-history', { tabId: tab?.id, refresh }).catch(() => ({ status: 0 }));
       if (!canPublish()) return;
       watchHistoryOffline = response?.status === 503 || response?.status === 0;
+      if (watchHistoryOffline) cachedResumeProgress = response?.payload?.cachedResumeProgress;
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
       watchProjection = response.payload;
       const snapshot = watchProjection.snapshot;
-      if (snapshot.history_adopted !== false) clearResume();
       const origins = [...(snapshot.origins || []), ...(snapshot.selected_origin ? [snapshot.selected_origin] : [])];
       const currentOrigin = origins.find((origin) => origin.state?.current?.cycle_id === snapshot.foreground?.cycle_id);
       const count = snapshot.totals?.completed;
@@ -1267,7 +1268,7 @@
       }
     } catch {
       if (!canPublish()) return;
-      watchProjection = null;
+      watchProjection = cachedResumeProgress ? { cachedResumeProgress } : null;
       clearResume();
       watchCard.hidden = true;
       set('watch-completion', '');
@@ -1365,12 +1366,14 @@
     };
     let resume = null;
     let lastLaunch = null;
+    let cycleReason = null;
     // While the video plays, preserve where the user stopped before this visit.
     const playing = player?.playing === true;
     const atOpen = state.resumeAtOpen;
     if (playing) {
       if (atOpen?.navigationToken === state.navigationToken && confirmedAnimeId !== null
-        && atOpen.animeId === confirmedAnimeId && atOpen.position > 0) {
+        && atOpen.animeId === confirmedAnimeId && atOpen.position > 0
+        && (atOpen.userId == null || (syncAccountActive && atOpen.userId === currentUserId))) {
         resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
         lastLaunch = atOpen.lastLaunch;
       }
@@ -1380,117 +1383,20 @@
         if (completed && completed.at > (resume?.at || 0)) resume = completed;
       }
     }
-    const cycleOwned = !localOnly && !playing && syncAccountActive && !watchHistoryOffline
-      && watchProjection?.snapshot?.history_adopted !== false;
-    if (cycleOwned) {
-      const snapshot = watchProjection?.snapshot;
-      if (confirmedAnimeId === null || snapshot?.history_adopted !== true
-        || snapshot.readiness !== 'ready' || watchProjection.pending
-        || snapshot.user_id !== currentUserId || snapshot.requested_anime_id !== confirmedAnimeId
-        || !Number.isSafeInteger(currentUserId) || currentUserId < 1
-        || !Array.isArray(snapshot.origins)) return;
-      const uuid = (value) => typeof value === 'string'
-        && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-      const origins = new Map();
-      for (const origin of [...snapshot.origins, ...(snapshot.selected_origin ? [snapshot.selected_origin] : [])]) {
-        if (!uuid(origin?.history_id) || !Number.isSafeInteger(origin.anime_id) || origin.anime_id < 1
-          || origin.state?.anime_id !== origin.anime_id || !Number.isSafeInteger(origin.state.version)
-          || origin.state.version < 0) return;
-        const current = origin.state.current;
-        if (current !== null && (!current || !uuid(current.cycle_id)
-          || !['active', 'paused'].includes(current.status)
-          || !['watching', 'rewatching'].includes(current.kind)
-          || !Number.isSafeInteger(current.position_sec) || current.position_sec < 0 || current.position_sec > 259200
-          || (current.episode !== null && (!Number.isSafeInteger(current.episode) || current.episode < 1 || current.episode > 5000))
-          || (current.voice !== null && (typeof current.voice !== 'string' || Array.from(current.voice).length > 100)))) return;
-        const key = origin.history_id + ':' + origin.anime_id;
-        const signature = JSON.stringify([origin.state.version, current && [
-          current.cycle_id, current.status, current.kind, current.tracked_start_ordinal,
-          current.episode, current.position_sec, current.duration_sec, current.voice]]);
-        if (origins.has(key) && origins.get(key).signature !== signature) return;
-        origins.set(key, { origin, signature });
+    if (!playing) {
+      const projection = !localOnly && syncAccountActive && !watchHistoryOffline ? watchProjection : null;
+      let progress = !localOnly && syncAccountActive ? watchProjection?.cachedResumeProgress : null;
+      if (confirmedAnimeId !== null && projection?.snapshot?.history_adopted === false) {
+        const bulk = await loadResumeBulk(force);
+        // A Start/adoption read can finish while the older bulk read awaits.
+        if (projection !== watchProjection) return renderResume(false);
+        progress = bulk.byAnime?.[confirmedAnimeId];
       }
-      const open = [...origins.values()].map(({ origin }) => origin).filter(origin => origin.state.current);
-      const foreground = snapshot.foreground?.cycle_id;
-      let selected = null;
-      if (uuid(foreground)) {
-        const matches = open.filter(origin => origin.anime_id === confirmedAnimeId
-          && origin.state.current.status === 'active' && origin.state.current.cycle_id === foreground);
-        if (matches.length !== 1) return;
-        selected = matches[0];
-      } else if (foreground === null) {
-        const page = snapshot.page;
-        if (page?.has_more !== false || page.next !== null || !Number.isSafeInteger(page.origins_total)
-          || page.origins_total !== origins.size) return;
-        if (open.length === 0) resume = AniRekoActivity.completedResume(snapshot, confirmedAnimeId);
-        else if (open.length === 1 && open[0].anime_id === confirmedAnimeId
-          && open[0].state.current.status === 'paused') selected = open[0];
-        else return;
-      } else return;
-      if (selected) {
-        const current = selected.state.current;
-        resume = { episode: current.episode, position: current.position_sec, voice: current.voice,
-          at: NaN, cycle: true };
-        // Historical pagination can omit this row. Its update time is not watch time.
-        const rows = (Array.isArray(snapshot.cycles) ? snapshot.cycles : []).filter(row =>
-          row?.history_id === selected.history_id && row.cycle?.anime_id === selected.anime_id
-          && row.cycle.cycle_id === current.cycle_id && row.cycle.status === current.status
-          && ['episode', 'position_sec', 'duration_sec', 'voice'].every(field => row.cycle[field] === current[field]));
-        const updatedAt = rows.length === 1 ? rows[0].cycle.updated_at : null;
-        if (typeof updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(updatedAt)) {
-          const timestamp = Date.parse(updatedAt);
-          if (Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === updatedAt) {
-            resume.at = timestamp;
-          }
-        }
-        if (current.position_sec <= 0) resume = null;
-      } else if (!resume) {
-        return;
-      }
+      ({ point: resume, lastLaunch, cycleReason } = AniRekoActivity.resolveResume({
+        projection, userId: currentUserId, animeId: confirmedAnimeId, progress,
+        records: AniRekoActivity.resumeRecords(stored['watch-history'], confirmedAnimeId, recognition.title),
+      }));
     }
-    if (!localOnly && !playing && !cycleOwned && !watchHistoryOffline && confirmedAnimeId !== null) {
-      const bulk = await loadResumeBulk(force);
-      const progress = bulk.byAnime?.[confirmedAnimeId];
-      if (progress?.position_sec > 0) {
-        resume = {
-          episode: progress.episode,
-          position: progress.position_sec,
-          voice: progress.voice || null,
-          at: Date.parse(progress.watched_at),
-        };
-      }
-    }
-    if ((playing && !lastLaunch) || (!playing && (!resume || !cycleOwned || Number.isFinite(resume.at)))) {
-      const titleKey = String(recognition.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
-      const records = Object.entries(stored['watch-history']?.records || {})
-        .filter(([recordKey, record]) => confirmedAnimeId !== null
-          ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string')
-            && Number(record.animeId) === confirmedAnimeId
-          : recordKey.startsWith(`${titleKey}::`))
-        .map(([, record]) => record);
-      lastLaunch = records.map(record => record?.lastLaunch).filter(Boolean)
-        .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)[0];
-      if (!playing) {
-        const points = records.map(record => AniRekoActivity.resumePoint(record))
-          .filter((record) => Number.isFinite(record?.position) && record.position > 0);
-        const last = points.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
-        const sameObservation = resume && last?.episode === resume.episode
-          && Math.round(last.position) === resume.position && (last.voice || null) === resume.voice
-          && Math.floor(last.lastWatchedAt / 1000) * 1000 === resume.at;
-        if (last && (!resume || (Number.isFinite(last.lastWatchedAt)
-          && last.lastWatchedAt > (Number.isFinite(resume.at) ? resume.at : 0) && !sameObservation))) {
-          resume = {
-            episode: last.episode,
-            position: last.position,
-            voice: last.voice || null,
-            at: last.lastWatchedAt,
-          };
-        }
-      }
-    }
-    // A Start/adoption read can finish while the older bulk read awaits.
-    if (!localOnly && !playing && !cycleOwned && syncAccountActive && !watchHistoryOffline
-      && watchProjection?.snapshot?.history_adopted !== false) return;
     const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;
     if (Number.isFinite(launchAt) && (!resume || launchAt > resume.at)) {
       const episode = lastLaunch.episode == null ? null : t('episodeLabel', String(lastLaunch.episode));
@@ -1509,7 +1415,10 @@
     if (resume.voice) metadata.push(resume.voice);
     const when = fmtWhen(resume.at);
     if (when) metadata.push(resume.cycle ? t('resumeCycleUpdated', when) : when);
-    if (!localOnly && watchHistoryOffline) metadata.push(t('resumeLocalOnly'));
+    if (!localOnly && resume.source === 'browser' && syncAccountActive
+      && (watchHistoryOffline || (cycleReason && watchProjection?.snapshot?.history_adopted !== false))) {
+      metadata.push(t('resumeLocalOnly'));
+    }
     document.getElementById('resume-label').hidden = false;
     const resumeElement = document.getElementById('resume');
     resumeElement.hidden = false;
