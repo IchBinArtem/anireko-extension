@@ -136,6 +136,10 @@ const pages = {
     <iframe src="http://localhost:${fixturePort}/player.html" width="640" height="360"></iframe>
     </body></html>`],
   '/health': ['text/plain', 'ok'],
+  '/resume-missing-anime.html': ['text/html; charset=utf-8', `<!doctype html>
+    <title>Волшебник ледяного клинка правит миром 2 — аниме</title>
+    <main><h1>Волшебник ледяного клинка правит миром 2</h1></main>
+    <iframe src="http://localhost:4178/empty-player.html" width="800" height="450"></iframe>`],
   '/anime.html': ['text/html; charset=utf-8', `<!doctype html>
     <html lang="ru"><head>
       <meta charset="utf-8">
@@ -693,6 +697,8 @@ const server = http.createServer((request, response) => {
             episodes: 16,
             release_status: 'FINISHED',
           }]
+        : /волшебник ледяного клинка/iu.test(query)
+        ? [{ id: 4242, title: 'Волшебник ледяного клинка правит миром 2', type: 'TV', episodes: 12, exact_alias_match: true }]
         : /расхититель/iu.test(query)
       ? [{
         id: 4242,

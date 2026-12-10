@@ -672,43 +672,48 @@ async function removeManualMatchBinding(wanted, writeBinding = captureLocalWrite
   return mutation;
 }
 
+function watchProjectionPending(stored, userId, snapshot) {
+  const request = stored[AniRekoWatchCommandJournal.key]?.request;
+  const lane = userId + ':' + snapshot?.effective_anime_id;
+  return Boolean(watchLane(request) === lane
+    || (stored[AniRekoWatchCommandJournal.key] && request?.expected_user_id !== userId)
+    || stored[WATCH_PARKED_KEY]?.[lane]);
+}
+
 // «Где остановился» right on the page: one small hint per page load, so the
 // user does not have to open the popup. Built only from local data (browser
-// history and the account's already cached bulk progress) — no extra request.
+// history and the account's cached cycle and bulk progress) — no extra request.
 const RESUME_HINT_PREF_KEY = 'resume-hint';
 async function maybeSendResumeHint(tabId, state, writeBinding) {
   const token = state?.navigationToken;
   if (!token || state.resumeHintToken === token || !confirmedAnimeMatch(state.match)) return;
   state.resumeHintToken = token;
+  const documentId = state.topDocumentId;
   const animeId = Number(state.match.animeId);
+  const journalKey = AniRekoWatchCommandJournal.key;
   const stored = await chrome.storage.local.get(['watch-history', RESUME_BULK_KEY, 'auto-mark',
-    SYNC_ACCOUNT_KEY, RESUME_HINT_PREF_KEY, PRIVACY_CONSENT_KEY]);
+    SYNC_ACCOUNT_KEY, RESUME_HINT_PREF_KEY, PRIVACY_CONSENT_KEY, journalKey, WATCH_PARKED_KEY]);
   requireLocalWrite(writeBinding);
   const consent = stored[PRIVACY_CONSENT_KEY];
   if (consent?.version !== PRIVACY_CONSENT_VERSION || !Number.isFinite(consent.acceptedAt)) return;
-  const candidates = [];
-  let latestLaunch = null;
-  for (const record of Object.values(stored['watch-history']?.records || {})) {
-    if (Number(record?.animeId) !== animeId) continue;
-    const launch = record.lastLaunch;
-    if (launch?.lastWatchedAt > (latestLaunch?.lastWatchedAt || 0)) latestLaunch = launch;
-    const point = AniRekoActivity.resumePoint(record);
-    if (!(Number(point?.position) > 0)) continue;
-    candidates.push({ episode: point.episode ?? null, position: Number(point.position),
-      duration: Number(point.duration) || null, voice: point.voice || null,
-      at: Number(point.lastWatchedAt) || 0, completed: point.completed === true });
+  const accountId = stored['auto-mark'] === true ? stored[SYNC_ACCOUNT_KEY]?.id : null;
+  let projection = null;
+  if (Number.isSafeInteger(accountId) && accountId > 0) {
+    const key = popupHistoryKey(accountId, animeId);
+    const snapshot = (await chrome.storage.local.get(key))[key]?.snapshot;
+    requireLocalWrite(writeBinding);
+    projection = { snapshot, pending: watchProjectionPending(stored, accountId, snapshot) };
   }
-  const bulk = stored[RESUME_BULK_KEY];
-  const accountId = Number(stored[SYNC_ACCOUNT_KEY]?.id);
-  if (stored['auto-mark'] === true && bulk && Number(bulk.userId) === accountId) {
-    const row = AniRekoActivity.normalizeProgressMap(bulk.byAnime, Date.now())?.[animeId];
-    if (row && row.position_sec > 0) {
-      candidates.push({ episode: row.episode, position: row.position_sec, duration: row.duration_sec,
-        voice: row.voice, at: Date.parse(row.watched_at) || 0, completed: false });
-    }
-  }
-  const best = candidates.sort((a, b) => b.at - a.at)[0];
-  if (!best || stateByTab[String(tabId)] !== state || state.navigationToken !== token) return;
+  const { point: best, lastLaunch: latestLaunch } = AniRekoActivity.resolveResume({
+    projection, userId: accountId, animeId,
+    records: AniRekoActivity.resumeRecords(stored['watch-history'], animeId),
+    progress: AniRekoActivity.cachedResumeProgress(stored[RESUME_BULK_KEY], accountId, animeId),
+  });
+  const current = stateByTab[String(tabId)];
+  if (!best || current?.navigationToken !== token || current.topDocumentId !== documentId
+    || !confirmedAnimeMatch(current.match) || Number(current.match.animeId) !== animeId
+    || current.resumeAtOpen?.navigationToken === token) return;
+  current.resumeHintToken = token;
   const watched = best.completed || (best.duration > 0 && best.position / best.duration >= 0.8);
   const lastLaunch = latestLaunch && latestLaunch.lastWatchedAt > best.at
     && (latestLaunch.episode !== best.episode || Math.round(latestLaunch.position) !== Math.round(best.position))
@@ -717,15 +722,16 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     : null;
   // Where the user stopped before this page opened. The popup keeps showing it
   // while the video plays; live progress would only repeat the player card.
-  state.resumeAtOpen = { navigationToken: token, animeId, episode: best.episode,
+  current.resumeAtOpen = { navigationToken: token, animeId, episode: best.episode,
     position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
-    at: best.at > 0 ? best.at : null, watched, lastLaunch };
-  await setSession(writeBinding, { [`tab:${tabId}`]: state });
+    at: best.at > 0 ? best.at : null, watched, lastLaunch,
+    userId: best.source === 'browser' ? null : accountId };
+  await setSession(writeBinding, { [`tab:${tabId}`]: current });
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || state.player?.playing) return;
+  if (stored[RESUME_HINT_PREF_KEY] === false || stateByTab[String(tabId)]?.player?.playing) return;
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
-      title: String(state.match.title || '').slice(0, 180), episode: best.episode,
+      title: String(current.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
       watched, at: best.at > 0 ? best.at : null,
       lastLaunch: lastLaunch && { episode: lastLaunch.episode, position: lastLaunch.position, at: lastLaunch.at },
@@ -4664,9 +4670,15 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         || Date.now() - savedView.fetchedAt >= POPUP_HISTORY_TTL_MS)) {
         readWatchHistory(event, writeBinding, userId, true, true).catch(() => {});
       }
-      if (!snapshot) return { ok: false, status: 503, payload: { error: 'history_unavailable' } };
+      if (!snapshot) {
+        const cache = (await chrome.storage.local.get(RESUME_BULK_KEY))[RESUME_BULK_KEY];
+        const sameAccount = await bulkAccountCurrent(userId, writeBinding);
+        if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
+        return { ok: false, status: 503, payload: { error: 'history_unavailable',
+          cachedResumeProgress: sameAccount ? AniRekoActivity.cachedResumeProgress(cache, userId, animeId) : null } };
+      }
       const projection = await loadWatchController(event, writeBinding, userId, snapshot);
-      const storedPending = await chrome.storage.local.get([journalKey, WATCH_PARKED_KEY]);
+      const storedPending = await chrome.storage.local.get([journalKey, WATCH_PARKED_KEY, RESUME_BULK_KEY]);
       const applicable = storedPending[journalKey];
       const sameLane = watchLane(applicable?.request) === String(syncAccount.userId) + ':' + snapshot.effective_anime_id;
       if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
@@ -4691,8 +4703,8 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
       recoverPendingWatch(writeBinding);
       return { ok: true, status: 200, payload: { ...projection,
-        pending: Boolean(sameLane || (applicable && applicable.request.expected_user_id !== syncAccount.userId)
-          || storedPending[WATCH_PARKED_KEY]?.[String(syncAccount.userId) + ':' + snapshot.effective_anime_id]), pendingIntent, settlementCapabilityId } };
+        pending: watchProjectionPending(storedPending, userId, snapshot), pendingIntent, settlementCapabilityId,
+        cachedResumeProgress: AniRekoActivity.cachedResumeProgress(storedPending[RESUME_BULK_KEY], userId, animeId) } };
     }
     case 'popup-watch-command':
       if (message.expectedRevision !== localWriteRevision || typeof message.capabilityId !== 'string') {

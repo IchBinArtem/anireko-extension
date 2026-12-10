@@ -333,6 +333,64 @@ test('a paused anime does not poll session or taste over ten idle minutes', asyn
   }
 });
 
+for (const source of ['browser', 'account'] as const) {
+  test(`resume missing: ${source} point on AnimeVost without an episode or player`, async () => {
+    const title = 'Волшебник ледяного клинка правит миром 2';
+    await fetch(apiBase + '/__test/session?on=1&user=18&name=TestUser');
+    await fetch(apiBase + '/__test/cycle-history?adopt=1');
+    const response = await fetch(apiBase + '/api/extension/history.php?expected_user_id=18&anime_id=4242');
+    expect(response.ok).toBe(true);
+    const snapshot = await response.json();
+    if (source === 'account') {
+      const origin = { history_id: snapshot.primary_history_id, anime_id: 4242, state: snapshot.start_state };
+      snapshot.origins = [origin];
+      snapshot.page = { ...snapshot.page, has_more: true, origins_total: 2,
+        next: { after_origin: { history_id: origin.history_id, anime_id: origin.anime_id } } };
+    }
+    await worker.evaluate(async ({ snapshot, title, source }) => {
+      await chrome.storage.local.set({
+        'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
+        'popup-history:18:4242': { fetchedAt: Date.now(), snapshot },
+        'resume-bulk': { userId: 18, fetchedAt: Date.now(), byAnime: source === 'account' ? {
+          '4242': { episode: 9, position_sec: 217, duration_sec: 1440, voice: 'AnimeVost', watched_at: '2026-12-04T12:00:00Z' },
+        } : {} },
+      });
+      await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: source === 'browser' ? {
+        [title + '::9']: { animeId: 4242, episode: 9, position: 217, duration: 1440,
+          voice: 'AnimeVost', watchedSeconds: 120, lastWatchedAt: Date.parse('2026-12-04T12:00:00Z') },
+      } : {} });
+    }, { snapshot, title, source });
+    const page = await context.newPage();
+    let popup: Page | undefined;
+    try {
+      await page.goto(siteBase + '/resume-missing-anime.html', { waitUntil: 'domcontentloaded' });
+      const tabId = await extensionTabId(siteBase + '/resume-missing-anime.html');
+      await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
+      await expect(page.locator('[data-anireko-resume-hint]')).toBeAttached();
+      await expect.poll(async () => (await storedTabState(tabId))?.resumeAtOpen).toMatchObject({
+        animeId: 4242, episode: 9, position: 217, voice: 'AnimeVost', at: Date.parse('2026-12-04T12:00:00Z'),
+      });
+      await expect.poll(async () => (await storedTabState(tabId))?.taste?.status).toBeTruthy();
+      const requestCounts = async () => Promise.all([
+        ...(['history', 'session', 'taste'] as const).map(async kind => (await popupReadGate(kind)).reads),
+        fetch(apiBase + '/__test/progress-read-count').then(response => response.json()),
+      ]);
+      const before = await requestCounts();
+      popup = await openPopup(tabId, siteBase, new Date('2026-12-11T12:00:00Z'));
+      await expect(popup.locator('#episode')).toHaveText('Серия не определена');
+      await expect(popup.getByText('Плеер пока не найден', { exact: true })).toBeVisible();
+      const resume = popup.locator('#resume');
+      await expect(resume).toHaveText(/Серия 9 · 3:37.*AnimeVost.*04\.12\.2026/);
+      if (source === 'browser') await expect(resume).toContainText('Из этого браузера');
+      else await expect(resume).not.toContainText('Из этого браузера');
+      await expect(popup.locator('#resume-row')).toBeVisible();
+      expect(await requestCounts()).toEqual(before);
+      await popup.setViewportSize({ width: 390, height: 800 });
+      await popup.screenshot({ path: path.resolve(__dirname, `../test-results/viewing-matrix/resume-missing-${source}.png`) });
+    } finally { await popup?.close(); await page.close(); }
+  });
+}
+
 test('opening a popup again reuses the saved history and session', async () => {
   const { page, tabId } = await localPopupPage('TestUser', '?resume=active');
   let popup: Page | undefined;
@@ -383,7 +441,9 @@ test('popup renders local resume and calendar when account and history are unava
 
 for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as const) {
   test(`popup replaces a stale episode with completed site history (${scenario})`, async ({}, testInfo) => {
-    const { page, tabId } = await localPopupPage('TestUser', '?empty=1&legacyResume=1', false);
+    const offline = scenario === '503' || scenario === 'disconnect';
+    // The local-only label requires a browser observation without matching cached account progress.
+    const { page, tabId } = await localPopupPage('TestUser', offline ? '?empty=1' : '?empty=1&legacyResume=1', false);
     let popup: Page | undefined;
     try {
       await worker.evaluate(async () => {
@@ -408,7 +468,6 @@ for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as c
       }
       popup = await openPopup(tabId);
       await popup.setViewportSize({ width: 390, height: 800 });
-      const offline = scenario === '503' || scenario === 'disconnect';
       if (scenario !== 'expired') {
         await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
         expect((await popupReadGate('history')).reads).toBe(1);

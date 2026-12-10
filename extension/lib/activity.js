@@ -148,5 +148,114 @@
     return latest;
   }
 
-  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays, resumePoint, completedResume });
+  function cycleResume(projection, userId, animeId) {
+    const unavailable = reason => ({ point: null, reason });
+    const snapshot = projection?.snapshot;
+    if (snapshot?.history_adopted !== true) return unavailable('history-not-adopted');
+    if (!Number.isSafeInteger(animeId) || animeId < 1 || !Number.isSafeInteger(userId) || userId < 1
+      || snapshot.user_id !== userId || snapshot.requested_anime_id !== animeId) return unavailable('identity-mismatch');
+    if (projection.pending) return unavailable('pending');
+    if (snapshot.readiness !== 'ready') return unavailable('not-ready');
+    if (!Array.isArray(snapshot.origins)) return unavailable('invalid-origins');
+    let resume = null;
+    const uuid = (value) => typeof value === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+    const origins = new Map();
+    for (const origin of [...snapshot.origins, ...(snapshot.selected_origin ? [snapshot.selected_origin] : [])]) {
+      if (!uuid(origin?.history_id) || !Number.isSafeInteger(origin.anime_id) || origin.anime_id < 1
+        || origin.state?.anime_id !== origin.anime_id || !Number.isSafeInteger(origin.state.version)
+        || origin.state.version < 0) return unavailable('invalid-origin');
+      const current = origin.state.current;
+      if (current !== null && (!current || !uuid(current.cycle_id)
+        || !['active', 'paused'].includes(current.status)
+        || !['watching', 'rewatching'].includes(current.kind)
+        || !Number.isSafeInteger(current.position_sec) || current.position_sec < 0 || current.position_sec > 259200
+        || (current.episode !== null && (!Number.isSafeInteger(current.episode) || current.episode < 1 || current.episode > 5000))
+        || (current.voice !== null && (typeof current.voice !== 'string' || Array.from(current.voice).length > 100)))) return unavailable('invalid-current');
+      const key = origin.history_id + ':' + origin.anime_id;
+      const signature = JSON.stringify([origin.state.version, current && [
+        current.cycle_id, current.status, current.kind, current.tracked_start_ordinal,
+        current.episode, current.position_sec, current.duration_sec, current.voice]]);
+      if (origins.has(key) && origins.get(key).signature !== signature) return unavailable('conflicting-origin');
+      origins.set(key, { origin, signature });
+    }
+    const open = [...origins.values()].map(({ origin }) => origin).filter(origin => origin.state.current);
+    const foreground = snapshot.foreground?.cycle_id;
+    let selected = null;
+    if (uuid(foreground)) {
+      const matches = open.filter(origin => origin.anime_id === animeId
+        && origin.state.current.status === 'active' && origin.state.current.cycle_id === foreground);
+      if (matches.length !== 1) return unavailable('foreground-mismatch');
+      selected = matches[0];
+    } else if (foreground === null) {
+      const page = snapshot.page;
+      if (page?.has_more !== false || page.next !== null || !Number.isSafeInteger(page.origins_total)
+        || page.origins_total !== origins.size) return unavailable('incomplete-origins');
+      if (open.length === 0) resume = completedResume(snapshot, animeId);
+      else if (open.length === 1 && open[0].anime_id === animeId
+        && open[0].state.current.status === 'paused') selected = open[0];
+      else return unavailable('ambiguous-open-cycle');
+    } else return unavailable('invalid-foreground');
+    if (selected) {
+      const current = selected.state.current;
+      resume = { episode: current.episode, position: current.position_sec, duration: current.duration_sec, voice: current.voice,
+        at: NaN, cycle: true };
+      // Historical pagination can omit this row. Its update time is not watch time.
+      const rows = (Array.isArray(snapshot.cycles) ? snapshot.cycles : []).filter(row =>
+        row?.history_id === selected.history_id && row.cycle?.anime_id === selected.anime_id
+        && row.cycle.cycle_id === current.cycle_id && row.cycle.status === current.status
+        && ['episode', 'position_sec', 'duration_sec', 'voice'].every(field => row.cycle[field] === current[field]));
+      const updatedAt = rows.length === 1 ? rows[0].cycle.updated_at : null;
+      if (typeof updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(updatedAt)) {
+        const timestamp = Date.parse(updatedAt);
+        if (Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === updatedAt) {
+          resume.at = timestamp;
+        }
+      }
+      if (current.position_sec <= 0) resume = null;
+    }
+    return resume ? { point: resume, reason: null }
+      : unavailable(selected ? 'zero-position' : 'no-completed-point');
+  }
+
+  function resumeRecords(history, animeId, title) {
+    const titleKey = String(title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
+    return Object.entries(history?.records || {}).filter(([key, record]) => animeId !== null
+      ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string') && Number(record.animeId) === animeId
+      : key.startsWith(`${titleKey}::`)).map(([, record]) => record);
+  }
+
+  function cachedResumeProgress(bulk, userId, animeId) {
+    if (!Number.isSafeInteger(userId) || userId < 1 || bulk?.userId !== userId
+      || bulk.authRejectedUserId === userId) return null;
+    return normalizeProgressMap(bulk.byAnime)?.[animeId] ?? null;
+  }
+
+  function resolveResume({ projection, userId, animeId, records, progress }) {
+    const cycle = cycleResume(projection, userId, animeId);
+    let point = cycle.point;
+    if (!point && progress?.position_sec > 0) {
+      point = { episode: progress.episode, position: progress.position_sec, duration: progress.duration_sec,
+        voice: progress.voice || null, at: Date.parse(progress.watched_at), source: 'account' };
+    }
+    if (!point || Number.isFinite(point.at) || !point.cycle) {
+      for (const record of records) {
+        const local = resumePoint(record);
+        if (!Number.isFinite(local?.position) || local.position <= 0) continue;
+        const at = Number(local.lastWatchedAt) || 0;
+        const sameObservation = point && local.episode === point.episode
+          && Math.round(local.position) === point.position && (local.voice || null) === point.voice
+          && Math.floor(at / 1000) * 1000 === point.at;
+        if (!point || (!sameObservation && at > (Number.isFinite(point.at) ? point.at : 0))) {
+          point = { episode: local.episode ?? null, position: local.position, duration: local.duration,
+            voice: local.voice || null, at, completed: local.completed === true, source: 'browser' };
+        }
+      }
+    }
+    const lastLaunch = records.map(record => record?.lastLaunch).filter(Boolean)
+      .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)[0];
+    return { point, lastLaunch, cycleReason: cycle.reason };
+  }
+
+  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays, resumePoint, completedResume, resumeRecords, cachedResumeProgress, resolveResume });
 })(typeof globalThis !== 'undefined' ? globalThis : window);

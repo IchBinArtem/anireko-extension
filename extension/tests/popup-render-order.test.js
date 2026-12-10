@@ -281,8 +281,8 @@ test('actual popup shows local resume while adopted history loads and then appli
     assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'),
       'calendar reads must not become a legacy resume fallback');
   } finally { gate.resolve(history(true)); await ui.done; await tick(); }
-  assert.equal(ui.get('resume').hidden, true);
-  assert.equal(ui.get('resume').textContent, '');
+  assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+  assert.match(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
 });
 
 test('fresh changed account, guest and offline keep local details', async () => {
@@ -342,12 +342,12 @@ test('progress arriving while account is pending is not overwritten by the older
   assert.equal(ui.get('progress').attributes['aria-valuenow'], '25.0');
 });
 
-test('unknown or malformed adopted history keeps legacy resume hidden on opening', async () => {
+test('unknown or malformed adopted history keeps browser resume on opening', async () => {
   for (const adopted of [undefined, 'false']) {
     const ui = popup({ account: authorized(18), projection: history(adopted) });
     await ui.done; await tick();
-    assert.equal(ui.get('resume').hidden, true);
-    assert.equal(ui.get('resume').textContent, '');
+    assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+    assert.match(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
     assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'),
       'unknown cycle history still cannot request legacy resume');
   }
@@ -403,12 +403,18 @@ test('no-write Sync does not restore a stale cycle when its fresh read becomes p
     assert.equal(ui.get('resume').hidden, false);
     await ui.get('resume-sync').events.click();
     assert.equal(reads, 2, mode);
-    if (mode === 'offline') {
-      assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
-      assert.match(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
-    } else {
-      assert.equal(ui.get('resume').hidden, true, mode);
-      assert.equal(ui.get('resume').textContent, '', mode);
-    }
+    assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00', mode);
+    assert.match(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/, mode);
   }
+});
+
+test('unavailable cycle history can display authorized cached account progress', async () => {
+  const ui = popup({ account: authorized(18), projection: { ok: false, status: 503, payload: {
+    cachedResumeProgress: { episode: 9, position_sec: 217, voice: 'AnimeVost', watched_at: new Date(Date.now() + 60_000).toISOString() },
+  } } });
+  await ui.done; await tick();
+  assert.equal(ui.get('resume').textContent, 'episodeLabel:9 · 3:37');
+  assert.match(ui.get('resume').children.at(-1).textContent, /AnimeVost/);
+  assert.doesNotMatch(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
+  assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'));
 });

@@ -47,7 +47,7 @@ async function render({ match, records, playing = false, livePlayer = { playing 
   if (transition) {
     context.watchProjection = transition;
     await context.run(false);
-    assert.equal(elements['resume-label'].hidden, true);
+    assert.equal(elements['resume-label'].hidden, false);
   }
   return { ...elements.resume, rowHidden: elements['resume-row'].hidden,
     lastLaunchHidden: elements['last-launch-row'].hidden, lastLaunchPosition: elements['last-launch-position'].textContent,
@@ -268,7 +268,7 @@ test('off-page active foreground can use its selected origin without requiring a
   assert.equal(resume.textContent, 'episodeLabel:1 · 22:51 Dream Cast');
 });
 
-test('unknown, foreign, pending and reconciliation snapshots clear cycle resume', async () => {
+test('invalid cycle projections use the same-title browser point and playback still hides it', async () => {
   for (const mode of ['account', 'anime', 'related', 'pending', 'reconciliation', 'unknown', 'playing']) {
     const projection = cycleResumeProjection('active');
     if (mode === 'account') projection.snapshot.user_id = 953;
@@ -281,12 +281,12 @@ test('unknown, foreign, pending and reconciliation snapshots clear cycle resume'
     if (mode === 'reconciliation') projection.snapshot.readiness = 'reconciliation_required';
     if (mode === 'unknown') delete projection.snapshot.history_adopted;
     const resume = await renderCycleResume(projection, { playing: mode === 'playing' });
-    assert.equal(resume.hidden, true, mode);
-    assert.equal(resume.textContent, '', mode);
+    assert.equal(resume.hidden, mode === 'playing', mode);
+    if (mode !== 'playing') assert.match(resume.textContent, /^episodeLabel:3 · 10:00.*resumeLocalOnly/, mode);
   }
 });
 
-test('paused resume requires complete consistent origins and one unambiguous open cycle', async () => {
+test('ambiguous paused snapshots fall back without selecting one of the cycles', async () => {
   for (const mode of ['more', 'missingPage', 'total', 'missingTotal', 'next', 'multiple', 'conflictingDuplicate']) {
     const projection = cycleResumeProjection();
     if (mode === 'more') projection.snapshot.page.has_more = true;
@@ -305,8 +305,8 @@ test('paused resume requires complete consistent origins and one unambiguous ope
       ...projection.snapshot.origins[0], state: { ...projection.snapshot.origins[0].state,
         current: { ...projection.snapshot.origins[0].state.current, position_sec: 80 } } };
     const resume = await renderCycleResume(projection);
-    assert.equal(resume.hidden, true, mode);
-    assert.equal(resume.textContent, '', mode);
+    assert.equal(resume.hidden, mode === 'playing', mode);
+    if (mode !== 'playing') assert.match(resume.textContent, /^episodeLabel:3 · 10:00.*resumeLocalOnly/, mode);
   }
   const duplicate = cycleResumeProjection();
   duplicate.snapshot.selected_origin = JSON.parse(JSON.stringify(duplicate.snapshot.origins[0]));
@@ -326,8 +326,7 @@ test('cycle resume rejects malformed and terminal current projections', async ()
     const projection = cycleResumeProjection();
     projection.snapshot.origins[0].state.current[field] = value;
     const resume = await renderCycleResume(projection);
-    assert.equal(resume.hidden, true, field + ':' + value);
-    assert.equal(resume.textContent, '');
+    assert.match(resume.textContent, /^episodeLabel:3 · 10:00.*resumeLocalOnly/, field + ':' + value);
   }
 });
 
@@ -433,12 +432,11 @@ test('failed explicit action remains visible after a fresh nonpending projection
   assert.equal(elements.get('watch-cycle-card').hidden, false, 'failure stays visible when successor has only automatic Start');
 });
 
-test('same popup clears previously visible legacy resume after adoption or unknown history', async () => {
+test('same popup keeps browser fallback after adoption or unknown history', async () => {
   for (const transition of [{ snapshot: { history_adopted: true } }, { snapshot: {} }]) {
     const result = await render({ match: { status: 'ok', animeId: 1 }, records: { 'naruto::3': history(1) },
       syncAccountActive: true, watchProjection: { snapshot: { history_adopted: false } }, transition });
-    assert.equal(result.hidden, true);
-    assert.equal(result.textContent, '');
+    assert.match(result.textContent, /^episodeLabel:3 · 10:00.*resumeLocalOnly/);
   }
 });
 
@@ -446,8 +444,7 @@ test('late legacy bulk response cannot restore resume after adoption', async () 
   const result = await render({ match: { status: 'ok', animeId: 1 }, records: { 'naruto::3': history(1) },
     syncAccountActive: true, bulk: { 1: { episode: 12, position_sec: 1000 } },
     watchProjection: { snapshot: { history_adopted: false } }, duringLoad: { snapshot: { history_adopted: true } } });
-  assert.equal(result.hidden, true);
-  assert.equal(result.textContent, '');
+  assert.match(result.textContent, /^episodeLabel:3 · 10:00.*resumeLocalOnly/);
 });
 
 test('actual cycle renderer retains completion and shows only component tracked completions, not invented lifetime', async () => {
@@ -581,13 +578,13 @@ test('actual cycle renderer retains completion and shows only component tracked 
   assert.equal(elements.get('watch-cycle-card').hidden, false, 'pending safety warning is never removed as empty space');
 });
 
-test('adopted or unknown account history never substitutes legacy resume into a cycle', async () => {
+test('adopted or unknown history falls back to browser without a legacy network read', async () => {
   for (const watchProjection of [null, { snapshot: { history_adopted: true } },
     { snapshot: {} }, { snapshot: { history_adopted: 'false' } }]) {
     const result = await render({ match: { status: 'ok', animeId: 1 },
       records: { 'naruto::3': history(1) }, bulk: { 1: { position_sec: 600 } },
       syncAccountActive: true, watchProjection });
-    assert.equal(result.hidden, true);
+    assert.match(result.textContent, /^episodeLabel:3 · 10:00.*resumeLocalOnly/);
   }
   const result = await render({ match: { status: 'ok', animeId: 1 },
     records: { 'naruto::3': history(1) }, syncAccountActive: true,
@@ -640,7 +637,8 @@ test('boolean local identity is not coerced into a real catalog ID', async () =>
 test('server same-ID progress keeps priority over local and active playback hides resume', async () => {
   const match = { status: 'ok', animeId: 1 };
   const records = { 'naruto::3': history(1) };
-  const result = await render({ match, records, bulk: { 1: { episode: 4, position_sec: 120, watched_at: '2026-01-01T00:00:00Z' } } });
+  const result = await render({ match, records, syncAccountActive: true,
+    watchProjection: { snapshot: { history_adopted: false } }, bulk: { 1: { episode: 4, position_sec: 120, watched_at: '2026-01-01T00:00:00Z' } } });
   assert.ok(result.textContent.includes('2:00'));
   // Playing without a snapshot from page open: nothing to show, live progress is in the player card.
   assert.equal((await render({ match, records, playing: true })).hidden, true);
@@ -654,5 +652,31 @@ test('server same-ID progress keeps priority over local and active playback hide
   for (const stale of [{ ...atOpen, navigationToken: 'nav-0' }, { ...atOpen, animeId: 2 }]) {
     const hidden = await render({ match, records, playing: true, tabState: { navigationToken: 'nav-1', resumeAtOpen: stale } });
     assert.equal(hidden.hidden, true);
+  }
+});
+
+test('adopted closed and incomplete snapshots explain why episode 9 comes from fallback', () => {
+  const local = { ...history(101, 217), episode: 9, voice: 'AnimeVost', lastWatchedAt: Date.parse('2026-12-04T12:00:00Z') };
+  const progress = { episode: 9, position_sec: 217, voice: 'AnimeVost', watched_at: '2026-12-04T12:00:00Z' };
+  const closed = projection => { projection.snapshot.origins[0].state.current = null; projection.snapshot.cycles = []; };
+  for (const [reason, change] of [
+    ['no-completed-point', closed],
+    ['incomplete-origins', projection => { closed(projection); projection.snapshot.page.has_more = true; }],
+    ['incomplete-origins', projection => { closed(projection); projection.snapshot.page.origins_total = 2; }],
+    ['foreground-mismatch', projection => { projection.snapshot.foreground.cycle_id = projection.snapshot.origins[0].state.current.cycle_id; }],
+    ['pending', projection => { projection.pending = true; }],
+    ['not-ready', projection => { projection.snapshot.readiness = 'reconciliation_required'; }],
+    ['invalid-origin', projection => { projection.snapshot.origins[0].state.version = -1; }],
+  ]) {
+    const projection = cycleResumeProjection();
+    change(projection);
+    for (const source of ['browser', 'account']) {
+      const result = AniRekoActivity.resolveResume({ projection, userId: 18, animeId: 101,
+        records: source === 'browser' ? [local] : [], progress: source === 'account' ? progress : null });
+      assert.equal(result.cycleReason, reason);
+      assert.equal(result.point.source, source);
+      assert.equal(result.point.episode, 9);
+      assert.equal(result.point.position, 217);
+    }
   }
 });
