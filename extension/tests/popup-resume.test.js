@@ -334,7 +334,7 @@ test('cycle resume rejects malformed and terminal current projections', async ()
 test('actual repair renderer requires a human choice in every group and preserves text-only labels', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  const saveWarning', start);
+  const end = source.indexOf('\n  let syncMarkRenderVersion', start);
   assert.ok(start >= 0 && end > start);
   const nodes = [];
   const element = tag => {
@@ -397,7 +397,7 @@ test('actual repair renderer requires a human choice in every group and preserve
 test('failed explicit action remains visible after a fresh nonpending projection', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  const saveWarning', start);
+  const end = source.indexOf('\n  let syncMarkRenderVersion', start);
   const element = tag => ({ tagName: String(tag).toUpperCase(), children: [], events: {}, textContent: '',
     append(child) { this.children.push(child); }, replaceChildren(...children) { this.children = children; },
     addEventListener(type, callback) { this.events[type] = callback; },
@@ -453,7 +453,7 @@ test('late legacy bulk response cannot restore resume after adoption', async () 
 test('actual cycle renderer retains completion and shows only component tracked completions, not invented lifetime', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  const saveWarning', start);
+  const end = source.indexOf('\n  let syncMarkRenderVersion', start);
   assert.ok(start >= 0 && end > start);
   const elements = new Map();
   const element = tag => ({ tagName: String(tag).toUpperCase(), hidden: true, textContent: '', children: [],
@@ -536,7 +536,7 @@ test('actual cycle renderer retains completion and shows only component tracked 
   assert.equal(elements.get('watch-feedback').textContent, '', 'pending recovery stays out of the user interface');
   snapshot.readiness = 'reconciliation_required';
   await context.run();
-  assert.equal(elements.get('watch-current').textContent, 'watchReconciliation', 'real reconciliation is not hidden');
+  assert.equal(elements.get('watch-current').textContent, '', 'do not announce reconciliation without an available choice');
   snapshot.readiness = 'ready';
   snapshot.origins = [savedOrigins[0]];
   await context.run();

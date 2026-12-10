@@ -694,16 +694,13 @@ for (const mode of ['writing', 'replaying', 'failing', 'failing with a TV finale
   release();
   await Promise.all([pendingA, pendingB]);
   await context.finalizeRemovedTab(72, binding);
-  if (failing) {
-    assert.equal(posts.length, 1);
-    assert.equal((await context.retryWatchCommand(binding, posts[0].command_id)).ok, true);
-    vm.runInContext('watchRecoveryCheckAt = 0', context);
-    context.recoverPendingWatch(binding);
-    await vm.runInContext('watchRecoveryFlight', context);
-  }
   assert.deepEqual(posts.map(request => [request.anime_id, request.command, request.position_sec]),
-    [[101, 'progress', 200], ...(failing ? [[101, 'progress', 200]] : []), [102, 'complete', 600]]);
-  assert.equal(posts.at(-1).cycle_id, movieCycle);
+    [[101, 'progress', 200], [102, 'complete', 600]], 'unrelated title completes before the retry');
+  assert.equal(posts[1].cycle_id, movieCycle);
+  if (failing) {
+    assert.equal((await context.retryWatchCommand(binding, posts[0].command_id)).ok, true);
+    assert.deepEqual(posts[2], posts[0], 'the parked title retains its exact original request');
+  }
   const terminal = (await context.readWatchTerminals(binding))['18:102'];
   assert.equal(terminal.ended, true);
   assert.match(terminal.lineage, /^[a-f0-9]{64}$/u);
@@ -2465,9 +2462,8 @@ test('actual controller restart retries original persisted bytes, never starts o
   initial.state.match = { ...initial.state.match, animeId: 202 };
   first.context.currentPendingState = initial.state;
   const descriptorRead = await initial.send({ type: 'popup-watch-history', tabId: 71, expectedRevision: revision });
-  assert.equal(descriptorRead.payload.pendingIntent?.animeId, 101, 'original target visible before retry on another title');
-  assert.equal(descriptorRead.payload.pendingIntent?.action, 'start');
-  assert.equal(descriptorRead.payload.pendingIntent?.commandId, JSON.parse(posts[0]).command_id);
+  assert.equal(descriptorRead.payload.pending, false, 'independent title does not inherit the queue state');
+  assert.equal(descriptorRead.payload.pendingIntent, null);
   const foreign = JSON.parse(JSON.stringify(persisted['watch-command-pending-v1']));
   foreign.request.expected_user_id = 17;
   await first.storage.local.set({ 'watch-command-pending-v1': foreign });
@@ -2715,7 +2711,7 @@ test('popup acknowledged progress refresh stays scoped to the current account an
   vm.runInContext('stateByTab[73] = testSameTitle;', context);
   await admitAcknowledgedControllerProgress(context);
   scopes.length = 0;
-  assert.equal((await read(72)).payload.pending, true);
+  assert.equal((await read(72)).payload.pending, false);
   assert.deepEqual(scopes, [[18, 202]], 'another title cannot trigger recovery of the original');
   holdOriginal = true;
   const initial = read(71);
@@ -3783,13 +3779,13 @@ test('a guest popup session expires within six seconds and never fetches taste',
   assert.equal(requests, 2);
 });
 
-test('popup exposes the blocking title and hides a previous account’s journal details', async () => {
+test('popup exposes only a neutral mark for a persistently rejected save on its account', async () => {
   const { context, chrome, storage } = loadServiceWorker();
   const { state } = prepareController(context, chrome);
   context.privacyConsentAccepted = async () => true;
   await storage.local.set({
     'auto-mark': true, 'sync-account': { id: 18 },
-    'watch-recovery-v1': { commandId: 'rejected-command', rejected: 403 },
+    'watch-recovery-v1': { commandId: 'rejected-command', rejected: 403, manualRejected: true },
     'watch-command-pending-v1': { request: { command_id: 'rejected-command', expected_user_id: 18, anime_id: 202, episode: 7 } },
     'watch-history': { records: { prior: { animeId: 202, title: 'Previous title' } } },
   });
@@ -3798,15 +3794,42 @@ test('popup exposes the blocking title and hides a previous account’s journal 
     type: 'popup-watch-save-status', tabId: 71, animeId: state.match.animeId, expectedUserId: userId,
   });
   const own = await status(18);
-  assert.equal(own.rejected, true);
-  assert.equal(own.blockingAnimeId, 202);
-  assert.equal(own.blockingTitle, 'Previous title');
+  assert.deepEqual(JSON.parse(JSON.stringify(own)), { unsaved: true });
   await storage.local.set({ 'sync-account': { id: 19 } });
   await storage.session.set({ 'popup-session-info-v1': { user: { id: 19 } } });
   const foreign = await status(19);
-  assert.equal(foreign.foreignPending, true);
-  assert.equal(foreign.blockingAnimeId, undefined);
-  assert.equal(foreign.episode, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(foreign)), { unsaved: false });
+});
+
+test('a stuck watch command is parked without losing its immutable intent or backoff', async () => {
+  const { context, storage } = loadServiceWorker();
+  const binding = context.captureLocalWrite();
+  const key = 'watch-command-pending-v1';
+  const recoveryKey = 'watch-recovery-v1';
+  const parkedKey = 'watch-parked-v1';
+  const request = (animeId, effectiveId, commandId, userId = 18) => ({
+    anime_id: animeId, expected_effective_anime_id: effectiveId, command_id: commandId, expected_user_id: userId,
+  });
+  const a = { action: 'history-command', request: request(101, 100, 'a'), acknowledged: false };
+  const b = { action: 'history-command', request: request(202, 200, 'b'), acknowledged: true };
+  const pacing = { commandId: 'a', attempt: 2, nextAt: 123456 };
+  await storage.local.set({ [key]: a, [recoveryKey]: pacing });
+
+  await context.selectWatchLane(binding, request(102, 100, 'alias'));
+  await context.selectWatchLane(binding, request(303, 300, 'foreign', 19));
+  assert.deepEqual((await storage.local.get(key))[key], a, 'aliases and account transitions preserve order');
+  await context.selectWatchLane(binding, b.request);
+  const displaced = await storage.local.get([key, parkedKey]);
+  assert.equal(displaced[key], null, 'unrelated title can admit a new write');
+  assert.deepEqual(JSON.parse(JSON.stringify(displaced[parkedKey]['18:100'])), { record: a, recovery: pacing });
+
+  await storage.local.set({ [key]: b });
+  await context.selectWatchLane(binding, a.request);
+  const restored = await storage.local.get([key, recoveryKey, parkedKey]);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored[key])), a);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored[recoveryKey])), pacing);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored[parkedKey]['18:200'].record)), b, 'acknowledgement survives switching lanes');
+  assert.equal(restored[parkedKey]['18:100'], undefined);
 });
 
 test('initialize rejection expires when the episode changes in the same document', () => {
