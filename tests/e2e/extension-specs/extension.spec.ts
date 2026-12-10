@@ -441,7 +441,9 @@ test('popup renders local resume and calendar when account and history are unava
 
 for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as const) {
   test(`popup replaces a stale episode with completed site history (${scenario})`, async ({}, testInfo) => {
-    const { page, tabId } = await localPopupPage('TestUser', '?empty=1&legacyResume=1', false);
+    const offline = scenario === '503' || scenario === 'disconnect';
+    // The local-only label requires a browser observation without matching cached account progress.
+    const { page, tabId } = await localPopupPage('TestUser', offline ? '?empty=1' : '?empty=1&legacyResume=1', false);
     let popup: Page | undefined;
     try {
       await worker.evaluate(async () => {
@@ -466,7 +468,6 @@ for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as c
       }
       popup = await openPopup(tabId);
       await popup.setViewportSize({ width: 390, height: 800 });
-      const offline = scenario === '503' || scenario === 'disconnect';
       if (scenario !== 'expired') {
         await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
         expect((await popupReadGate('history')).reads).toBe(1);
