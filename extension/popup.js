@@ -397,12 +397,14 @@
       syncStatus.className = `sync-status${kind ? ` ${kind}` : ''}`;
       document.getElementById('sync-status-text').textContent = t(key);
       syncStatusAction.hidden = kind !== 'off';
+      syncStatusAction.textContent = t(key === 'watchSaveAccountChanged' ? 'syncStatusSwitchAccount' : 'syncStatusEnable');
       syncStatus.hidden = false;
     };
     // AniReko signs in through a modal; the site opens it for this marker.
     const loginHref = `${siteBase}/${siteLocale}${DEEP_LINK_SIGN_IN}`;
     login.href = loginHref;
     headerLogin.href = loginHref;
+    let needsSignIn = false;
     try {
       // Startup detector awaits precede our preference listener. Reconcile the
       // small permission snapshot before account I/O; later changes use epoch.
@@ -421,11 +423,13 @@
       if (typeof payload?.localWriteRevision === 'string') {
         localWriteRevision = payload.localWriteRevision;
       }
+      needsSignIn = response?.status === 401 || (response?.ok && payload && !payload.user);
       if (response?.ok && payload?.success && payload.user) {
         currentUserId = Number(payload.user.id);
         const bound = preferences[SYNC_ACCOUNT_KEY];
         const boundUserId = Number(bound?.id);
         const sameAccount = Number.isInteger(boundUserId) && boundUserId === currentUserId;
+        const switchAccountRequired = Boolean(bound?.id && !sameAccount);
         syncAccountActive = sameAccount && preferences['auto-mark'] === true;
         const profile = document.createElement('a');
         profile.className = 'profile-link';
@@ -440,7 +444,7 @@
         if (syncAccountActive) chip.classList.add('sync-on');
         chip.title = t(syncAccountActive ? 'syncStatusOn' : 'syncStatusOff');
         chip.hidden = false;
-        showSyncStatus(syncAccountActive ? 'on' : 'off', syncAccountActive ? 'syncStatusOn' : 'syncStatusOff');
+        showSyncStatus(syncAccountActive ? 'on' : 'off', switchAccountRequired ? 'watchSaveAccountChanged' : syncAccountActive ? 'syncStatusOn' : 'syncStatusOff');
         // Rebinding from another account is spelled out before it happens.
         const switchTarget = bound?.id && !sameAccount
           ? [bound.name || String(bound.id), payload.user.name || String(payload.user.id)] : null;
@@ -471,7 +475,7 @@
         syncStatusAction.addEventListener('click', async () => {
           try { await enableSync(false); } catch { syncFailedNotice(); }
         });
-        if (!syncAccountActive && layout.syncPromptAnswered !== true) {
+        if (!switchAccountRequired && !syncAccountActive && layout.syncPromptAnswered !== true) {
           setSyncPrompt(switchTarget ? t('confirmSwitchSync', switchTarget) : t('syncPromptDetail', t('quotedName', displayName)),
             async () => {
               try { await enableSync(true); } catch {
@@ -513,9 +517,9 @@
     } catch { /* offline / API error — treat as not connected */ }
     setSyncPrompt(null);
     label.textContent = t('authorizationViaSite');
-    login.hidden = false;
-    headerLogin.hidden = false;
-    showSyncStatus('', 'syncStatusGuest');
+    login.hidden = !needsSignIn;
+    headerLogin.hidden = !needsSignIn;
+    if (needsSignIn) showSyncStatus('', 'watchSaveSignIn');
     autoMarkToggle.disabled = true;
     autoMarkToggle.checked = false;
     autoMarkToggle.title = t('loginRequiredTitle');
@@ -1143,7 +1147,11 @@
       set('watch-completion', completion);
       const current = currentOrigin?.state?.current;
       const parts = [];
-      if (snapshot.readiness !== 'ready') parts.push(t('watchReconciliation'));
+      if (snapshot.readiness !== 'ready') {
+        if (!watchProjection.pending && watchProjection.actions?.some(action => action.command === 'reconcile')) {
+          parts.push(t('watchReconciliation'));
+        }
+      }
       else if (current) {
         const otherTitle = currentOrigin.anime_id !== snapshot.requested_anime_id;
         if (current.kind === 'rewatching' || otherTitle) {
@@ -1261,109 +1269,35 @@
       if (!canPublish()) return;
       watchProjection = null;
       clearResume();
-      set('watch-completion', t('watchHistoryUnavailable'));
-      set('watch-current', t('watchNoLegacyFallback'));
+      watchCard.hidden = true;
+      set('watch-completion', '');
+      set('watch-current', '');
       if (watchHistoryOffline) await renderResume(false);
     }
   }
-  const saveWarning = document.getElementById('watch-save-warning');
-  const saveRetry = document.getElementById('watch-save-retry');
-  const saveError = document.getElementById('watch-save-error');
-  const saveRetryKey = `watch-save-retry:${currentUserId}:${match?.animeId}`;
-  let saveWarningRequest = 0;
-  let saveRetryTimer;
-  let saveRetryBusy = false;
-  const readWatchSaveStatus = () => requestBackground('popup-watch-save-status', {
-    tabId: tab?.id, animeId: Number(match.animeId), expectedUserId: currentUserId,
-  }).catch(() => null);
-  function showSaveRetryState(state) {
-    if (saveRetryTimer !== undefined) clearTimeout(saveRetryTimer);
-    saveRetryTimer = undefined;
-    const remaining = (state?.until ?? 0) - Date.now();
-    saveRetry.disabled = saveRetryBusy || remaining > 0;
-    saveError.textContent = state?.reason ? t(state.reason) : '';
-    saveError.hidden = !state?.reason;
-    if (remaining > 0) {
-      saveRetryTimer = setTimeout(() => {
-        saveRetry.disabled = saveRetryBusy;
-      }, remaining);
-    }
+  let syncMarkRenderVersion = 0;
+  async function renderSyncMark() {
+    const version = ++syncMarkRenderVersion;
+    const chip = document.getElementById('account-chip');
+    const status = document.getElementById('sync-status');
+    const accountEpoch = accountActivityEpoch;
+    const result = syncAccountActive && matchConfirmed
+      ? await requestBackground('popup-watch-save-status', {
+        tabId: tab?.id, animeId: Number(match.animeId), expectedUserId: currentUserId,
+      }).catch(() => null) : null;
+    if (version !== syncMarkRenderVersion || accountEpoch !== accountActivityEpoch) return;
+    const unsaved = syncAccountActive && result?.unsaved === true;
+    const tooltip = unsaved ? t('syncSomeViewsUnsaved') : '';
+    chip.classList.toggle('sync-unsaved', unsaved);
+    if (syncAccountActive) chip.title = tooltip || t('syncStatusOn');
+    status.title = tooltip;
+    status.classList.toggle('sync-unsaved', unsaved);
   }
-  async function renderWatchSaveWarning() {
-    const request = ++saveWarningRequest;
-    if (!syncAccountActive || match?.status !== 'ok') {
-      saveWarning.hidden = true;
-      return;
-    }
-    const [result, storedRetry] = await Promise.all([
-      readWatchSaveStatus(), chrome.storage.session.get(saveRetryKey).catch(() => ({})),
-    ]);
-    if (request !== saveWarningRequest || saveRetryBusy) return;
-    if (result?.rejected === true) {
-      const label = document.getElementById('watch-save-label');
-      const hint = document.getElementById('watch-save-hint');
-      const blockingTitle = result.blockingAnimeId && (result.blockingTitle || `#${result.blockingAnimeId}`);
-      label.textContent = result.foreignPending
-        ? t('watchQueueAccountBlocked')
-        : blockingTitle
-          ? t('watchQueueTitleBlocked', blockingTitle)
-          : Number.isSafeInteger(result.episode) && result.episode > 0
-            ? t('watchEpisodeNotSaved', String(result.episode)) : t('watchNotSaved');
-      if (blockingTitle && !result.foreignPending) label.title = blockingTitle;
-      else label.removeAttribute('title');
-      hint.textContent = result.foreignPending ? t('watchQueueAccountHint')
-        : blockingTitle ? t('watchQueueTitleHint') : '';
-      hint.hidden = !hint.textContent;
-      saveRetry.textContent = t(result.foreignPending ? 'watchQueueAccountRetry' : 'watchSaveRetry');
-    }
-    saveWarning.hidden = result?.rejected !== true;
-    showSaveRetryState(storedRetry[saveRetryKey]);
-  }
-  saveRetry.addEventListener('click', async () => {
-    if (saveWarning.hidden || saveRetry.disabled || !syncAccountActive || saveRetryBusy) return;
-    saveRetryBusy = true;
-    ++saveWarningRequest;
-    pauseSessionStateReload = true;
-    saveRetry.setAttribute('aria-busy', 'true');
-    showSaveRetryState();
-    let response;
-    let retryState = { until: Date.now() + SYNC_COOLDOWN_MS };
-    try {
-      await chrome.storage.session.set({ [saveRetryKey]: retryState });
-      response = await requestBackground('popup-sync-current', {
-        tabId: tab?.id, expectedUserId: currentUserId, retryRejected: true,
-      });
-      if (response?.payload?.localWriteRevision) localWriteRevision = response.payload.localWriteRevision;
-    } catch { /* Treat transport failure the same as an unavailable site. */ }
-    const status = response?.payload?.writeStatus ?? response?.status ?? 0;
-    const saved = response?.ok && !response.payload?.writeFailed
-      && (await readWatchSaveStatus())?.rejected === false;
-    if (saved) {
-      retryState = null;
-      saveWarning.hidden = true;
-      await chrome.storage.session.remove(saveRetryKey).catch(() => {});
-    } else {
-      const reason = status === 401 || response?.payload?.error === 'sync_account_mismatch' ? 'watchSaveSignIn'
-        : status === 403 ? 'watchSaveForbidden'
-          : response?.payload?.error === 'account_changed' ? 'watchSaveAccountChanged'
-            : response?.payload?.error === 'conflict' ? 'watchSaveConflictRetry'
-              : status === 0 || status >= 500 ? 'watchSaveUnavailable' : 'syncFailed';
-      retryState = { until: Date.now() + SYNC_COOLDOWN_MS, reason };
-      await chrome.storage.session.set({ [saveRetryKey]: retryState }).catch(() => {});
-    }
-    saveRetryBusy = false;
-    saveRetry.removeAttribute('aria-busy');
-    showSaveRetryState(retryState);
-    await renderWatchCycle(!response?.payload?.historyRefreshed, response?.payload?.historyReadFailed === true)
-      .then(() => renderResume(false)).catch(() => {});
-    pauseSessionStateReload = false;
-  });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1']
+    if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1'] || changes['watch-parked-v1']
       || changes['auto-mark'] || changes['sync-account']))
-      || (area === 'session' && (changes[`watch-init-rejected:${tab?.id}`] || changes['popup-session-info-v1']
-        || changes[saveRetryKey]))) {
-      renderWatchSaveWarning();
+      || (area === 'session' && changes['popup-session-info-v1'])) {
+      renderSyncMark();
     }
     const snapshotChange = changes[`popup-history:${currentUserId}:${match?.animeId}`];
     if (area === 'local' && snapshotChange?.oldValue && snapshotChange.newValue?.snapshot?.readiness === 'ready'
@@ -1375,7 +1309,7 @@
       renderWatchCycle().then(() => renderResume(false)).catch(() => {});
     }
   });
-  renderWatchSaveWarning();
+  renderSyncMark();
   renderWatchCycle().then(() => renderResume(false)).catch(() => {});
 
   async function loadResumeBulk(force) {
@@ -1622,7 +1556,7 @@
       let refreshOnly = false;
       try {
         if (matchConfirmed) {
-          await updatePreferences('mark-resume-sync', { expectedUserId: currentUserId, animeId: Number(match.animeId) });
+          await updatePreferences('mark-resume-sync', { expectedUserId: currentUserId, animeId: Number(match.animeId) }).catch(() => {});
         }
         let currentResponse = await requestBackground('popup-sync-current', {
           tabId: tab?.id,

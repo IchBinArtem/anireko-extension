@@ -249,9 +249,6 @@ test.beforeEach(async () => {
     // Drain writes from the preceding test before resetting the fake server.
     await hooks.resetLocalStorage();
     hooks.resetVolatileCaches();
-    const retryKeys = Object.keys(await chrome.storage.session.get(null))
-      .filter(key => key.startsWith('watch-save-retry:'));
-    if (retryKeys.length) await chrome.storage.session.remove(retryKeys);
     await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/reset');
   });
 });
@@ -756,7 +753,11 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', /\d+\.\d/, { timeout: 1500 });
     await popupReadGate('session', '&hold=0');
     await openSettings(popup);
-    await expect(popup.locator('#account-login')).toBeVisible();
+    const accountLabel = await popup.evaluate(() => chrome.i18n.getMessage('authorizationViaSite'));
+    await expect(popup.locator('#account-label')).toHaveText(accountLabel);
+    await expect(popup.locator('#account-login')).toBeHidden();
+    await expect(popup.locator('#header-login')).toBeHidden();
+    await expect(popup.locator('#sync-status')).toBeHidden();
     await expect(popup.locator('#auto-mark')).toBeDisabled();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
     await expect(popup.locator('#taste-match')).toBeHidden();
@@ -1048,11 +1049,12 @@ test('a lost ACK across account transfer settles only after an explicit popup re
     await setRecoveryTime((await recovery()).nextAt);
     expect((await receipts()).settlementPosts).toEqual([]);
     popup = await openPopup(tabId);
-    await expect(popup.locator('#watch-save-label')).toHaveText('Осталась несохранённая запись прошлого аккаунта');
+    await expect(popup.locator('#watch-save-warning')).toHaveCount(0);
+    await openSettings(popup);
     expect((await receipts()).settlementPosts).toEqual([]);
-    await popup.locator('#watch-save-retry').click();
+    await popup.locator('#resume-sync').click();
     await expect.poll(async () => (await receipts()).settlementPosts.length).toBe(1);
-    await expect(popup.locator('#watch-save-error')).toBeVisible();
+    await expect(popup.locator('#resume-sync')).toBeDisabled();
     expect(await pending()).toEqual(original);
 
     await popup.close(); popup = await openPopup(tabId);
@@ -1062,9 +1064,10 @@ test('a lost ACK across account transfer settles only after an explicit popup re
 
     await popup.close(); popup = null;
     const deadline = await worker.evaluate(async () =>
-      (await chrome.storage.session.get('watch-save-retry:19:4242'))['watch-save-retry:19:4242'].until);
+      (await chrome.storage.local.get('popup-sync-at:19:4242'))['popup-sync-at:19:4242'] + 60_000);
     popup = await openPopup(tabId, siteBase, new Date(deadline + 1));
-    await popup.locator('#watch-save-retry').click();
+    await openSettings(popup);
+    await popup.locator('#resume-sync').click();
     await expect.poll(pending).toBeUndefined();
     await expect(popup.locator('#watch-current')).toHaveText(/Смотрю \d+-й раз/);
     await expect(popup.locator('#watch-completion')).toContainText('Тайтл досмотрен ранее');
@@ -3214,20 +3217,18 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
   const { page, tabId } = await localPopupPage();
   const popup = await context.newPage();
   await popup.setViewportSize({ width: 390, height: 700 });
-  const longTitle = 'Очень длинное название аниме о путешествии в далёкий мир и возвращении домой после приключений';
   try {
     const snapshot = await storedTabState(tabId);
-    await popup.addInitScript(({ tabId, snapshot, longTitle }) => {
+    await popup.addInitScript(({ tabId, snapshot }) => {
       const params = new URLSearchParams(location.search);
       const hasLive = params.get('live') === 'yes';
       const resume = params.get('resume');
       const launch = params.get('launch');
-      const rejected = params.get('rejected') === 'yes';
-      const queue = params.get('queue');
+      const quiet = params.get('quiet');
       const animeId = snapshot.match.animeId;
       const now = Date.now();
       const player = hasLive ? { ...snapshot.player, episode: 4, voice: 'AniLibria',
-        currentTime: 4, duration: 1500, playbackRate: 1.8, playbackStarted: true, playing: false } : null;
+        currentTime: 4, duration: 1500, playbackRate: 1.8, playbackStarted: true, playing: quiet === 'queue-blocked' } : null;
       const state = { ...snapshot, player, displayPlayer: player, voice: 'AniLibria' };
       const record = {
         animeId,
@@ -3255,83 +3256,66 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       chrome.runtime.sendMessage = ((message: { type: string }) => {
         if (message.type === 'popup-watch-save-status') {
-          if (queue === 'title') return Promise.resolve({ rejected: true, blockingAnimeId: 9001, blockingTitle: longTitle });
-          if (queue === 'account') return Promise.resolve({ rejected: true, foreignPending: true });
-          return Promise.resolve({ rejected, episode: params.has('movie') ? null : Number(params.get('unsavedEpisode')) });
+          return Promise.resolve({ unsaved: quiet === '403',
+            ...(quiet === 'queue-blocked' && { blockingAnimeId: 9001 }) });
         }
-        if (queue === 'conflict' && message.type === 'popup-sync-current') {
-          return Promise.resolve({ ok: false, status: 409, payload: { error: 'conflict' } });
+        if (message.type === 'popup-session-info' && quiet === 'logged-out') {
+          return Promise.resolve({ ok: false, status: 401 });
         }
-        if (message.type === 'popup-watch-history') return Promise.resolve({ ok: false, status: 503 });
+        if (message.type === 'popup-session-info' && quiet === 'account-mismatch') {
+          return Promise.resolve({ ok: true, payload: { success: true, user: { id: 19, name: 'OtherUser' } } });
+        }
+        if (message.type === 'popup-watch-history') {
+          return Promise.resolve(quiet === 'pending' ? {
+            ok: true, payload: { pending: true, snapshot: { history_adopted: false, readiness: 'ready' }, actions: [] },
+          } : { ok: false, status: 503 });
+        }
         return send(message);
       }) as typeof chrome.runtime.sendMessage;
-    }, { tabId, snapshot, longTitle });
+    }, { tabId, snapshot });
     const folder = path.join(path.dirname(testInfo.outputDir), 'viewing-matrix');
     fs.mkdirSync(folder, { recursive: true });
     for (const live of ['no', 'yes']) for (const resume of ['none', 'same', 'other']) {
-      for (const launch of ['none', 'same', 'other']) for (const rejected of ['no', 'yes']) {
-        const name = `live-${live}_resume-${resume}_launch-${launch}_rejected-${rejected}`;
-        const unsavedEpisode = live === 'yes' || resume === 'same' || launch === 'same' ? '4'
-          : resume === 'other' ? '2' : launch === 'other' ? '3' : '4';
-        const params = new URLSearchParams({ tabId: String(tabId), live, resume, launch, rejected, unsavedEpisode });
+      for (const launch of ['none', 'same', 'other']) {
+        const name = `live-${live}_resume-${resume}_launch-${launch}`;
+        const params = new URLSearchParams({ tabId: String(tabId), live, resume, launch });
         await popup.goto(`chrome-extension://${extensionId}/popup.html?${params}`);
-        await expect(popup.locator('#watch-current')).toBeVisible();
+        await expect(popup.locator('#account-chip')).toBeVisible();
         const expected = [
           live === 'yes' && 'playback-row',
           resume !== 'none' && (live === 'no' || resume === 'other') && 'resume-row',
           launch !== 'none' && !(launch === 'same' && (live === 'yes' || resume === 'same')) && 'last-launch-row',
-          rejected === 'yes' && 'watch-save-warning',
         ].filter(Boolean);
         const rows = popup.locator('#anime-fields > .viewing-row:not([hidden])');
         await expect.poll(() => rows.evaluateAll(items => items.map(item => item.id)), { message: name })
           .toEqual(expected);
-        if (rejected === 'yes') {
-          await expect(popup.locator('#watch-save-label')).toHaveText(`Серия ${unsavedEpisode} не сохранена на сайте`);
-        }
         expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
         await popup.locator(expected.length ? '#anime-fields' : '#player-check')
           .screenshot({ path: path.join(folder, name + '.png') });
       }
     }
-    await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&rejected=yes&movie=1&resume=none&launch=none`);
-    await expect(popup.locator('#watch-save-label')).toHaveText('Просмотр не сохранён на сайте');
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'movie-rejected.png') });
-
-    for (const [queue, label] of [
-      ['title', `Сначала нужно сохранить «${longTitle}»`],
-      ['account', 'Осталась несохранённая запись прошлого аккаунта'],
-      ['conflict', 'Серия 4 не сохранена на сайте'],
-    ]) {
-      const params = new URLSearchParams({ tabId: String(tabId), queue, rejected: 'yes',
-        resume: 'same', launch: 'none', unsavedEpisode: '4' });
+    for (const quiet of ['queue-blocked', 'pending', '403', 'logged-out', 'account-mismatch']) {
+      const params = new URLSearchParams({ tabId: String(tabId), quiet, live: 'yes', resume: 'none', launch: 'none' });
       await popup.goto(`chrome-extension://${extensionId}/popup.html?${params}`);
-      await expect(popup.locator('#watch-save-label')).toHaveText(label);
-      const retry = popup.locator('#watch-save-retry');
-      await expect(retry).toHaveText(queue === 'account' ? 'Проверить' : 'Синхронизировать');
-      await expect(retry).toBeEnabled();
-      if (queue === 'title') {
-        const headline = popup.locator('#watch-save-label');
-        await expect(headline).toHaveAttribute('title', longTitle);
-        await expect(headline).toHaveCSS('-webkit-line-clamp', '2');
-        await expect(popup.locator('#watch-save-hint')).toHaveText('Новые просмотры отправятся после него');
-      }
-      if (queue === 'account') {
-        await expect(popup.locator('#watch-save-hint')).toHaveText('Нажмите, чтобы проверить её и продолжить');
-      }
-      if (queue === 'conflict') {
-        await retry.click();
-        await expect(popup.locator('#watch-save-error')).toHaveText('История на сайте изменилась — повторите через минуту');
-        await expect(retry).toBeDisabled();
+      await expect(popup.locator('#playback-row')).toBeVisible();
+      await expect(popup.locator('#watch-save-warning')).toHaveCount(0);
+      if (quiet === 'logged-out') {
+        await expect(popup.locator('#sync-status-text')).toHaveText('Войдите на сайте под своим аккаунтом');
+        await expect(popup.locator('#header-login')).toBeVisible();
+      } else if (quiet === 'account-mismatch') {
+        await expect(popup.locator('#sync-status-text')).toHaveText('Аккаунт на сайте сменился');
+        await expect(popup.locator('#sync-status-action')).toBeVisible();
+      } else {
+        await expect(popup.locator('#account-chip')).toBeVisible();
+        const chip = popup.locator('#account-chip');
+        if (quiet === '403') {
+          await expect(chip).toHaveClass(/sync-unsaved/);
+          await expect(chip).toHaveAttribute('title', 'Некоторые просмотры ещё не сохранены на сайте');
+        } else await expect(chip).not.toHaveClass(/sync-unsaved/);
+        await expect(popup.locator('#watch-cycle-card')).toBeHidden();
       }
       expect(await popup.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
-      const layout = await popup.locator('#watch-save-warning').evaluate(row => {
-        const label = row.querySelector('#watch-save-label')!;
-        const button = row.querySelector('button')!;
-        return { fits: label.scrollWidth === label.clientWidth && button.scrollWidth === button.clientWidth,
-          separate: label.getBoundingClientRect().bottom <= button.getBoundingClientRect().top };
-      });
-      expect(layout).toEqual({ fits: true, separate: true });
-      await popup.locator('#anime-fields').screenshot({ path: path.join(folder, `save-queue-${queue}.png`) });
+      await popup.screenshot({ path: path.join(folder, `quiet-sync-${quiet}.png`), fullPage: true });
     }
   } finally { await popup.close(); await page.close(); }
 });
@@ -3437,7 +3421,7 @@ for (const refreshBeforeWatched of [false, true]) {
   });
 }
 
-test('playback reuses a fresh account and history and does not retry POST 403', async ({}, testInfo) => {
+test('playback reuses a fresh account and history and does not retry POST 403', async () => {
   const { page, tabId } = await localPopupPage();
   let reopened: Page | undefined;
   let popup: Page | undefined;
@@ -3467,10 +3451,7 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await waitForDetectorReady(repeatId);
     popup = await openPopup(repeatId);
     await expect(popup.locator('#playback-row')).toBeHidden();
-    await expect(popup.locator('#watch-save-label')).toHaveText('Серия 2 не сохранена на сайте');
-    const folder = path.join(path.dirname(testInfo.outputDir), 'viewing-matrix');
-    fs.mkdirSync(folder, { recursive: true });
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-rejected-no-playback.png') });
+    await expect(popup.locator('#watch-save-warning')).toHaveCount(0);
     await popup.close();
     await setSyntheticPlayback(reopened.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
     await waitForPlayerProgress(repeatId, 80 / 310);
@@ -3478,51 +3459,30 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     expect((await popupReadGate('session')).reads).toBe(counts.session);
     expect((await popupReadGate('history')).reads).toBe(counts.history);
     popup = await openPopup(repeatId);
-    const warning = popup.locator('#watch-save-warning');
-    await expect(warning).toBeVisible();
-    await expect(popup.locator('#watch-save-label')).toHaveText('Серия 2 не сохранена на сайте');
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-rejected.png') });
+    await expect(popup.locator('#account-chip')).not.toHaveClass(/sync-unsaved/);
     expect(await posts()).toBe(1);
     expect((await popupReadGate('session')).reads).toBe(counts.session);
     expect((await popupReadGate('history')).reads).toBe(counts.history);
-    await popup.evaluate(() => {
-      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
-      chrome.runtime.sendMessage = ((message: { retryRejected?: boolean }) => message.retryRejected
-        ? new Promise<void>(resolve => {
-          window.addEventListener('release-save-retry', () => resolve(), { once: true });
-          document.documentElement.dataset.retryHeld = 'yes';
-        })
-          .then(() => send(message))
-        : send(message)) as typeof chrome.runtime.sendMessage;
-    });
-    await popup.locator('#watch-save-retry').click();
-    await expect(popup.locator('#watch-save-retry')).toHaveAttribute('aria-busy', 'true');
-    await expect(popup.locator('html')).toHaveAttribute('data-retry-held', 'yes');
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-retrying.png') });
-    await popup.evaluate(() => window.dispatchEvent(new Event('release-save-retry')));
-    await expect(popup.locator('#watch-save-error')).toHaveText('Сайт отклонил запись от этой версии расширения');
-    await expect(popup.locator('#watch-save-retry')).toBeDisabled();
+    await openSettings(popup);
+    await popup.locator('#resume-sync').click();
     await expect.poll(posts).toBe(2);
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-cooldown.png') });
+    await expect(popup.locator('#account-chip')).toHaveClass(/sync-unsaved/);
+    await expect(popup.locator('#watch-save-warning')).toHaveCount(0);
     const until = await worker.evaluate(async () =>
-      (await chrome.storage.session.get('watch-save-retry:18:4242'))['watch-save-retry:18:4242'].until);
-    expect(until - Date.now()).toBeGreaterThan(55_000);
-    expect(until - Date.now()).toBeLessThanOrEqual(60_000);
+      (await chrome.storage.local.get('popup-sync-at:18:4242'))['popup-sync-at:18:4242'] + 60_000);
     await popup.close();
     await fetch(apiBase + '/__test/cycle-history?reject=0');
     popup = await openPopup(repeatId, siteBase, new Date(until - 5_000));
-    await expect(popup.locator('#watch-save-error')).toBeVisible();
-    await expect(popup.locator('#watch-save-retry')).toBeDisabled();
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-reopened.png') });
+    await openSettings(popup);
+    await expect(popup.locator('#resume-sync')).toBeDisabled();
     await popup.close();
     popup = await openPopup(repeatId, siteBase, new Date(until + 1));
-    await expect(popup.locator('#watch-save-retry')).toBeEnabled();
-    await popup.locator('#watch-save-retry').click();
+    await openSettings(popup);
+    await popup.locator('#resume-sync').click();
     await expect.poll(async () => (await (await fetch(apiBase + '/__test/cycle-history')).json()).posts.length).toBe(1);
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('watch-command-pending-v1'))['watch-command-pending-v1'])).toBeUndefined();
-    await expect(popup.locator('#watch-save-warning')).toBeHidden();
-    await popup.locator('#anime-fields').screenshot({ path: path.join(folder, 'save-recovered.png') });
+    await expect(popup.locator('#account-chip')).not.toHaveClass(/sync-unsaved/);
   } finally { await popup?.close(); await reopened?.close(); await page.close(); }
 });
 

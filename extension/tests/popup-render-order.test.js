@@ -23,7 +23,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
       disabled: id === 'auto-mark', checked: false, dataset: {}, style: {}, children: [], events: {},
-      classList: { add() {}, remove() {} }, attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
+      classList: { add() {}, remove() {}, toggle() {} }, attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
       addEventListener(type, listener) { this.events[type] = listener; },
