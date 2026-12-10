@@ -753,7 +753,11 @@ test('popup keeps local UI on failed session and rejects old taste after an acco
     await expect(popup.locator('#progress')).toHaveAttribute('aria-valuenow', /\d+\.\d/, { timeout: 1500 });
     await popupReadGate('session', '&hold=0');
     await openSettings(popup);
-    await expect(popup.locator('#account-login')).toBeVisible();
+    const accountLabel = await popup.evaluate(() => chrome.i18n.getMessage('authorizationViaSite'));
+    await expect(popup.locator('#account-label')).toHaveText(accountLabel);
+    await expect(popup.locator('#account-login')).toBeHidden();
+    await expect(popup.locator('#header-login')).toBeHidden();
+    await expect(popup.locator('#sync-status')).toBeHidden();
     await expect(popup.locator('#auto-mark')).toBeDisabled();
     await expect(popup.locator('#resume-sync')).toBeDisabled();
     await expect(popup.locator('#taste-match')).toBeHidden();
