@@ -304,7 +304,7 @@
       const payload = response.status === 204 ? null : action === 'progress-all'
         ? await readBulkJson(response).catch(() => null)
         : await response.json().catch(() => null);
-      const retryAfterMs = ['progress-all', 'history-command', 'history-select', 'history-read', 'history-settle'].includes(action)
+      const retryAfterMs = ['progress-all', 'history-initialize', 'history-command', 'history-select', 'history-read', 'history-settle'].includes(action)
         ? responseRetryAfter(response) : undefined;
       return { ok: response.ok, status: response.status, payload,
         ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };

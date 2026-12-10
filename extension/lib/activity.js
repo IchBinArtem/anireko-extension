@@ -118,5 +118,35 @@
     });
   }
 
-  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays });
+  function resumePoint(record) {
+    if (!record) return null;
+    if (Object.hasOwn(record, 'resumePoint')) return record.resumePoint;
+    // Older builds stored one endpoint per episode.
+    return record.completed || record.watchedSeconds == null || record.watchedSeconds >= 60
+      ? record : null;
+  }
+
+  function completedResume(snapshot, animeId) {
+    if (snapshot?.history_adopted !== true || snapshot.readiness !== 'ready'
+      || snapshot.requested_anime_id !== animeId || snapshot.foreground?.cycle_id !== null
+      || snapshot.page?.cycles_has_more === true) return null;
+    const historyIds = new Set((Array.isArray(snapshot.origins) ? snapshot.origins : [])
+      .filter(origin => origin.anime_id === animeId).map(origin => origin.history_id));
+    if (snapshot.start_anime_id === animeId) historyIds.add(snapshot.primary_history_id);
+    let latest = null;
+    for (const row of Array.isArray(snapshot.cycles) ? snapshot.cycles : []) {
+      const { history_id: historyId, cycle } = row || {};
+      if (!historyId || !historyIds.has(historyId) || cycle?.anime_id !== animeId || cycle.status !== 'completed'
+        || !Number.isSafeInteger(cycle.position_sec) || cycle.position_sec < 1 || cycle.position_sec > 259200
+        || (cycle.episode !== null && (!Number.isSafeInteger(cycle.episode) || cycle.episode < 1 || cycle.episode > 5000))
+        || (cycle.voice !== null && (typeof cycle.voice !== 'string' || Array.from(cycle.voice).length > 100))
+        || typeof cycle.ended_at !== 'string' || cycle.ended_at !== cycle.updated_at) continue;
+      const at = Date.parse(cycle.ended_at);
+      if (!Number.isFinite(at) || latest?.at >= at) continue;
+      latest = { episode: cycle.episode, position: cycle.position_sec, voice: cycle.voice, at, cycle: true };
+    }
+    return latest;
+  }
+
+  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays, resumePoint, completedResume });
 })(typeof globalThis !== 'undefined' ? globalThis : window);

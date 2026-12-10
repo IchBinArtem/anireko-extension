@@ -3,11 +3,21 @@
 All production requests are built by `lib/api-client.js` from the immutable `https://anireko.com` base and an action allowlist. Content scripts and the popup have no direct `fetch` egress. User-writable storage cannot redirect the API.
 
 Popup renders the validated current document's local title/player/progress and
-browser activity before waiting for account/history reads. Account checks remain
-fresh; personalized taste requires the matching freshly checked user/anime tuple.
+browser activity before waiting for account/history reads. Popup reads reuse a
+successful session check for up to ten minutes, including across worker suspension.
+Only the account ID and display name are saved in browser session storage.
+Playback and its journal share a session check for up to 60 seconds. Explicit Sync
+and rebind refresh it. The API still checks the bound user on every write.
+A rejected account or conflict response expires cached authorization.
+The account/title history snapshot is kept in local storage
+for popup rendering. Missing snapshots load asynchronously, and snapshots at
+least 24 hours old refresh in the background. The journal's authoritative history
+read after a write also updates the saved popup snapshot. Playback can reuse
+that same snapshot for up to 24 hours within the existing account and document
+guards. The command receipt is historical, so it cannot replace the readback.
 Account, history and resume render in order. When a navigation interrupts the
 refresh after an acknowledged progress POST, the popup can finish the
-account-bound history GET described below. Unknown/adopted history still suppresses legacy resume.
+account-bound history GET described below. Unknown adopted history still suppresses resume.
 Adopted resume reads the existing account/anime-bound current-cycle projection:
 the exact active foreground, or one paused origin after a complete, count-consistent
 origin enumeration. Conflicts, pending commands and unknown history hide it.
@@ -96,15 +106,28 @@ requires a new play for that account/title. This guard is local, never uploaded.
 Original retry/settlement revokes pre-command cycle capabilities; its receipt is
 not publication of current-document state, which requires an explicit fresh read.
 Ordinary playback checkpoints update local watch history without posting a playhead
-on a timer. Pause, native media end, page exit, player replacement and tab close can
-flush a verified position. Consecutive boundaries at the same saved position share
+on a timer. Crossing the watched threshold, pause, native media end, page exit,
+player replacement and tab close can flush a verified position. If the cycle
+binding is unavailable at the watched transition, the next verified observation
+of the same player and episode can flush it after the binding is ready.
+Consecutive boundaries at the same saved position share
 one upload. Automatic start, resume and completion retain their own evidence checks.
+The resume point requires a positive rounded position and either 60 seconds
+of observed playback or 60 seconds of forward movement within one native
+episode/media session. Short launches still update browser history and activity.
+The popup and page hint can show that launch below the established resume point.
+An AniSSS Kodik episode relay contributes episode metadata only to its matching
+iframe chain. Video detection and playback evidence still come from the media
+detector in the visible frame.
 Pending commands retry their exact original UUID/body/CAS on eligible playback or popup
 events after a persisted delay, with exponential backoff from five minutes to six hours
 and the server's longer Retry-After. A fresh authorized matching account is required; unknown outcomes remain
 in the journal. While a progress command is pending, the latest verified position in its
 document and cycle replaces the deferred position on disk. Recovery confirms the
 predecessor and checks the current cycle version before sending the deferred position.
+A 400 or 403 stops automatic retries of that command. A verified episode change
+in its original document, or an explicit retry or Sync for that account and title,
+can try the immutable command again.
 A completion waiting for recovery keeps priority. Previously acknowledged results
 use a fresh read, not another command.
 Day detail snapshots remain in local

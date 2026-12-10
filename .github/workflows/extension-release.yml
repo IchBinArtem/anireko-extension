@@ -3,7 +3,7 @@ name: Extension release
 on:
   pull_request:
   push:
-    branches: ['**']
+    branches: [main]
     paths:
       - "extension/**"
       - "tests/e2e/extension-specs/**"
@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-popup-screenshots:
     runs-on: windows-2022
@@ -34,7 +38,7 @@ jobs:
         working-directory: tests/e2e
       - run: npx playwright install chromium
         working-directory: tests/e2e
-      - run: npx playwright test -c playwright.extension.config.ts -g 'current-cycle resume.*\((active|rewatch)\)' --update-snapshots=none
+      - run: npx playwright test -c playwright.extension.config.ts -g 'current-cycle resume.*\((active|rewatch)\)|popup viewing rows' --update-snapshots=none
         working-directory: tests/e2e
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()

@@ -3,24 +3,34 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
+require('../lib/activity.js');
 
-async function render({ match, records, playing = false, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
+async function render({ match, records, playing = false, livePlayer = { playing }, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
-  const start = source.indexOf('  async function renderResume(force) {');
-  const end = source.indexOf('  renderResume(false);', start);
+  const start = source.indexOf('  async function renderResume(force, localOnly = false) {');
+  const end = source.indexOf('  if (!syncAccountActive) renderResume(false);', start);
   assert.ok(start >= 0 && end > start, 'execute the actual production renderer');
   const elements = {
+    'resume-row': { hidden: true },
     'resume-label': { hidden: true },
+    'last-launch-row': { hidden: true },
+    'last-launch-position': {},
+    'last-launch-meta': {},
     resume: { hidden: true, textContent: '', append(...items) { this.textContent += items.map(item => item.textContent ?? item).join(''); } },
   };
   const context = vm.createContext({
+    AniRekoActivity: globalThis.AniRekoActivity,
     animeFound: true,
     player: { playing },
+    displayPlayer: () => livePlayer,
+    displayVoice: () => livePlayer?.voice,
+    latestDisplayState: tabState,
     state: tabState,
     match,
     syncAccountActive,
     currentUserId,
     watchProjection,
+    watchHistoryOffline: false,
     recognition: { title: 'Naruto' },
     stored: { 'watch-history': { records } },
     dateLocale: 'en-US',
@@ -31,14 +41,17 @@ async function render({ match, records, playing = false, tabState = { navigation
     },
     document: { getElementById: (id) => elements[id], createElement: () => ({ textContent: '' }) },
   });
-  vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderResume;`, context);
+  const renderingHelpers = source.slice(source.indexOf('  const clockTime ='), source.indexOf('  const renderPlaybackProgress ='));
+  vm.runInContext(`${renderingHelpers}\n${source.slice(start, end)}\n globalThis.run = renderResume;`, context);
   await context.run(false);
   if (transition) {
     context.watchProjection = transition;
     await context.run(false);
     assert.equal(elements['resume-label'].hidden, true);
   }
-  return elements.resume;
+  return { ...elements.resume, rowHidden: elements['resume-row'].hidden,
+    lastLaunchHidden: elements['last-launch-row'].hidden, lastLaunchPosition: elements['last-launch-position'].textContent,
+    lastLaunchMeta: elements['last-launch-meta'].textContent };
 }
 
 const history = (animeId, position = 600) => ({ animeId, position, episode: 3, lastWatchedAt: 1 });
@@ -46,7 +59,7 @@ const history = (animeId, position = 600) => ({ animeId, position, episode: 3, l
 test('popup rejected bulk cache cannot return through offline fallback and authorized recovery is clean', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function loadResumeBulk(force) {');
-  const end = source.indexOf('\n  async function renderResume(force) {', start);
+  const end = source.indexOf('\n  async function renderResume(force, localOnly = false) {', start);
   for (const status of [401, 409]) for (const outcome of ['503', 'throw', 'success']) {
     const cache = { userId: 18, byAnime: { 1: { episode: 3, position_sec: 600 } }, fetchedAt: 1,
       authRejectedUserId: 18, authRejectedStatus: status };
@@ -69,7 +82,7 @@ test('popup rejected bulk cache cannot return through offline fallback and autho
 test('a bulk port rejection after revocation cannot return a previously accepted account snapshot', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function loadResumeBulk(force) {');
-  const end = source.indexOf('\n  async function renderResume(force) {', start);
+  const end = source.indexOf('\n  async function renderResume(force, localOnly = false) {', start);
   let reject;
   const held = new Promise((_, fail) => { reject = fail; });
   const context = vm.createContext({ syncAccountActive: true, currentUserId: 18,
@@ -91,7 +104,7 @@ test('a bulk port rejection after revocation cannot return a previously accepted
 test('popup never bypasses worker authorization even when persisted bulk cache is fresh', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function loadResumeBulk(force) {');
-  const end = source.indexOf('\n  async function renderResume(force) {', start);
+  const end = source.indexOf('\n  async function renderResume(force, localOnly = false) {', start);
   let calls = 0;
   const context = vm.createContext({ syncAccountActive: true, currentUserId: 18,
     localWriteRevision: 'revision', accountActivityEpoch: 0, accountActivityCache: null,
@@ -131,6 +144,103 @@ test('current active and sole paused cycle restore episode, position and voice w
     assert.ok(resume.textContent.includes('resumeCycleUpdated:'), 'date is explicitly cycle-update time');
     assert.equal(resume.textContent.includes('Old cycle'), false);
   }
+});
+
+test('resume uses the newer local or server observation for the confirmed title', async () => {
+  const older = Date.parse('2026-10-04T12:00:00Z');
+  const newer = Date.parse('2026-10-06T12:00:00Z');
+  for (const cycleOwned of [false, true]) {
+    const watchProjection = cycleOwned ? cycleResumeProjection('active')
+      : { snapshot: { history_adopted: false } };
+    for (const at of [older, newer]) {
+      const resume = await renderCycleResume(watchProjection, {
+        bulk: { 101: { episode: 1, position_sec: 1371, watched_at: '2026-10-05T12:00:00Z' } },
+        records: {
+          'local::2': { ...history(101), episode: 2, lastWatchedAt: at },
+          'other::3': { ...history(202), lastWatchedAt: newer + 1 },
+        },
+      });
+      assert.match(resume.textContent, at === newer ? /^episodeLabel:2 · 10:00/ : /^episodeLabel:1 · 22:51/);
+    }
+  }
+});
+
+test('completed server resume is scoped to the recognized anime and its history', async () => {
+  const projection = cycleResumeProjection('paused');
+  const { snapshot } = projection;
+  snapshot.origins[0].state.current = null;
+  const row = snapshot.cycles[0];
+  row.cycle.status = 'completed';
+  row.cycle.episode = 10;
+  row.cycle.position_sec = 1500;
+  row.cycle.ended_at = row.cycle.updated_at;
+  snapshot.cycles.push({ ...row, history_id: '44444444-4444-4444-8444-444444444444',
+    cycle: { ...row.cycle, episode: 11, updated_at: '2026-10-06T12:00:00Z', ended_at: '2026-10-06T12:00:00Z' } });
+  const resume = await renderCycleResume(projection, {
+    records: { 'local::7': { ...history(101), episode: 7, lastWatchedAt: Date.parse('2026-10-01') } },
+  });
+  assert.match(resume.textContent, /^episodeLabel:10 · 25:00/);
+  const live = await renderCycleResume(projection, {
+    playing: true,
+    tabState: { navigationToken: 'nav-1', resumeAtOpen: { navigationToken: 'nav-1', animeId: 101,
+      episode: 7, position: 1423, at: Date.parse('2026-10-01') } },
+  });
+  assert.match(live.textContent, /^episodeLabel:10 · 25:00/);
+});
+
+test('a short earlier episode is displayed as the last launch below the established resume point', async () => {
+  const resume = await render({
+    match: { status: 'ok', animeId: 101 },
+    records: {
+      'naruto::7': { animeId: 101, episode: 7, position: 780, watchedSeconds: 700, lastWatchedAt: Date.now() - 60000 },
+      'naruto::1': { animeId: 101, episode: 1, position: 19, watchedSeconds: 19, resumePoint: null,
+        lastLaunch: { episode: 1, position: 19, lastWatchedAt: Date.now() } },
+    },
+  });
+  assert.match(resume.textContent, /^episodeLabel:7 · 13:00/);
+  assert.equal(resume.lastLaunchHidden, false);
+  assert.equal(resume.lastLaunchPosition, 'episodeLabel:1 · 0:19');
+  assert.equal(resume.lastLaunchMeta, 'todayLower');
+});
+
+test('popup shows the saved point only when it differs from current playback', async () => {
+  for (const [episode, currentTime, voice, hidden] of [
+    [3, 539, 'Voice A', true], [3, 540, 'Voice B', true], [3, 660, 'Voice B', true],
+    [3, 539, 'Voice B', false], [3, 661, 'Voice B', false], [2, 600, 'Voice A', false],
+  ]) {
+    const resume = await render({
+      match: { status: 'ok', animeId: 101 }, records: { 'naruto::3': { ...history(101), voice: 'Voice A' } },
+      livePlayer: { episode, currentTime, voice, duration: 900, playbackStarted: true },
+    });
+    assert.equal(resume.rowHidden, hidden, `episode ${episode} at ${currentTime}s`);
+  }
+});
+
+test('popup hides a launch created by the current document and keeps a distinct voice from another document', async () => {
+  const livePlayer = { episode: 3, voice: 'Voice A', currentTime: 4, duration: 900, playbackStarted: true };
+  for (const [navigationToken, episode, voice, hidden] of [
+    ['nav-1', 4, 'Voice A', true],
+    ['other', 3, ' voice a ', true],
+    ['other', 3, 'Voice B', false],
+    ['other', 4, 'Voice A', false],
+  ]) {
+    const result = await render({
+      match: { status: 'ok', animeId: 101 }, livePlayer,
+      records: { 'naruto::3': { animeId: 101, resumePoint: null,
+        lastLaunch: { navigationToken, episode, voice, position: 4, lastWatchedAt: Date.now() } } },
+    });
+    assert.equal(result.lastLaunchHidden, hidden, `${navigationToken} episode ${episode} ${voice}`);
+  }
+});
+
+test('popup prefers the saved point when a later launch has the same episode and voice', async () => {
+  const result = await render({
+    match: { status: 'ok', animeId: 101 },
+    records: { 'naruto::3': { ...history(101), voice: 'Voice A',
+      lastLaunch: { episode: 3, voice: 'Voice A', position: 4, lastWatchedAt: Date.now() } } },
+  });
+  assert.equal(result.rowHidden, false);
+  assert.equal(result.lastLaunchHidden, true);
 });
 
 test('cycle position survives an absent or mismatched historical timestamp row', async () => {
@@ -203,8 +313,14 @@ test('paused resume requires complete consistent origins and one unambiguous ope
   assert.equal((await renderCycleResume(duplicate)).hidden, false, 'identical selected-origin duplication is not ambiguity');
 });
 
-test('cycle resume rejects malformed, terminal and zero-position current projections', async () => {
-  for (const [field, value] of [['position_sec', '1371'], ['position_sec', true], ['position_sec', 0],
+test('a valid zero-position cycle falls back to the local resume point', async () => {
+  const projection = cycleResumeProjection();
+  projection.snapshot.origins[0].state.current.position_sec = 0;
+  assert.match((await renderCycleResume(projection)).textContent, /^episodeLabel:3 · 10:00/);
+});
+
+test('cycle resume rejects malformed and terminal current projections', async () => {
+  for (const [field, value] of [['position_sec', '1371'], ['position_sec', true],
     ['position_sec', NaN], ['position_sec', -1], ['position_sec', 259201], ['episode', false],
     ['status', 'completed'], ['status', 'cancelled'], ['cycle_id', 'not-a-cycle'], ['voice', {}]]) {
     const projection = cycleResumeProjection();
@@ -218,7 +334,7 @@ test('cycle resume rejects malformed, terminal and zero-position current project
 test('actual repair renderer requires a human choice in every group and preserves text-only labels', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  chrome.storage.onChanged.addListener', start);
+  const end = source.indexOf('\n  const saveWarning', start);
   assert.ok(start >= 0 && end > start);
   const nodes = [];
   const element = tag => {
@@ -250,6 +366,7 @@ test('actual repair renderer requires a human choice in every group and preserve
       if (type === 'popup-watch-history') return { ok: true, payload: projection };
       mutations.push({ type, input }); return { ok: true };
     }, document: { createElement: element, getElementById: id => elements.get(id) } });
+  context.clearResume = () => {};
   vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderWatchCycle;`, context);
   await context.run();
   const radios = nodes.filter(node => node.tag === 'input');
@@ -280,7 +397,7 @@ test('actual repair renderer requires a human choice in every group and preserve
 test('failed explicit action remains visible after a fresh nonpending projection', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  chrome.storage.onChanged.addListener', start);
+  const end = source.indexOf('\n  const saveWarning', start);
   const element = tag => ({ tagName: String(tag).toUpperCase(), children: [], events: {}, textContent: '',
     append(child) { this.children.push(child); }, replaceChildren(...children) { this.children = children; },
     addEventListener(type, callback) { this.events[type] = callback; },
@@ -307,6 +424,7 @@ test('failed explicit action remains visible after a fresh nonpending projection
       return { ok: false };
     },
     document: { createElement: element, getElementById: id => elements.get(id) } });
+  context.clearResume = () => {};
   vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderWatchCycle;`, context);
   await context.run();
   const button = elements.get('watch-actions').children.find(child => child.tagName === 'BUTTON');
@@ -335,7 +453,7 @@ test('late legacy bulk response cannot restore resume after adoption', async () 
 test('actual cycle renderer retains completion and shows only component tracked completions, not invented lifetime', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  let watchCycleRenderVersion = 0;');
-  const end = source.indexOf('\n  chrome.storage.onChanged.addListener', start);
+  const end = source.indexOf('\n  const saveWarning', start);
   assert.ok(start >= 0 && end > start);
   const elements = new Map();
   const element = tag => ({ tagName: String(tag).toUpperCase(), hidden: true, textContent: '', children: [],
@@ -361,6 +479,7 @@ test('actual cycle renderer retains completion and shows only component tracked 
       return { ok: true, payload: projection };
     }, document: { createElement: element, getElementById: (id) => elements.get(id) },
   });
+  context.clearResume = () => {};
   vm.runInContext(`${source.slice(start, end)}\n globalThis.run = renderWatchCycle;`, context);
   await context.run();
   assert.equal(elements.get('watch-completion').textContent, 'watchPreviouslyCompleted');

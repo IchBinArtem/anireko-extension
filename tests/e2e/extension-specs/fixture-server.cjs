@@ -23,8 +23,8 @@ let resetGeneration = 0;
 let failProgressPosts = false;
 let holdTasteResponses = false;
 const pendingTasteResponses = [];
-const popupReadGates = Object.fromEntries(['session', 'history'].map(kind =>
-  [kind, { held: false, status: 200, pending: [] }]));
+const popupReadGates = Object.fromEntries(['session', 'history', 'taste'].map(kind =>
+  [kind, { held: false, status: 200, pending: [], reads: 0 }]));
 function finishPopupRead(kind, response, finish) {
   const gate = popupReadGates[kind];
   if (gate.held) {
@@ -32,6 +32,12 @@ function finishPopupRead(kind, response, finish) {
     return;
   }
   if (response.destroyed) return;
+  if (gate.status === 0) {
+    response.writeHead(200, { 'content-type': 'application/json', 'content-length': 100 });
+    response.write('{');
+    setImmediate(() => response.destroy());
+    return;
+  }
   if (gate.status !== 200) {
     response.writeHead(gate.status, { 'content-type': 'application/json' });
     response.end('{}');
@@ -47,6 +53,8 @@ function releasePopupReads(kind) {
 let cycleHistoryEnabled = false;
 let cycleImportEmpty = false;
 let failCycleWrites = false;
+let rejectCycleWrites = false;
+let rejectedCyclePosts = 0;
 let cycleMovie = false;
 let cycleCompleted = 1;
 let lastCycleCompletion = null;
@@ -56,6 +64,7 @@ let cycleLoseNextAck = false;
 let cycleLoseSettlementAck = false;
 const cycleSettlementPosts = [];
 let cycleCurrent = null;
+let cycleCompletedResume = null;
 let cycleUpdatedAt = null;
 let cycleOmitDate = false;
 let cycleVersion = 0;
@@ -78,6 +87,9 @@ function cycleSnapshot(animeId, page = null) {
   if (cycleHistoryEnabled && cycleCurrent && !cycleOmitDate) {
     snapshot.cycles = [{ history_id: cycleHistoryId, cycle: { ...cycleCurrent, anime_id: animeId,
       started_at: '2026-10-04T12:00:00Z', updated_at: cycleUpdatedAt, ended_at: null } }];
+  }
+  if (cycleHistoryEnabled && cycleCompletedResume && !cycleCurrent) {
+    snapshot.cycles = [{ history_id: cycleHistoryId, cycle: { ...cycleCompletedResume, anime_id: animeId } }];
   }
   if (cycleRepairEnabled) {
     const related = animeId + 1000;
@@ -427,6 +439,36 @@ pages['/nested-video.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
     <video id="nested-video" src="/episode.mp4" muted style="display:block;width:800px;height:450px"></video>
   </body></html>`];
+pages['/kodik-anime.html'] = [
+  pages['/nested-anime.html'][0],
+  pages['/nested-anime.html'][1].replace(
+    '<iframe id="outer-player" src="http://localhost:4178/iframeCVH.html?episode=2" width="800" height="450"></iframe>',
+    '<div id="player_kodik"><iframe id="outer-player" src="/kodik-wrapper.html" width="800" height="450"></iframe></div>'
+  ),
+];
+pages['/earlier-episode.html'] = [
+  pages['/anime.html'][0],
+  pages['/anime.html'][1].replace('2 серия', '1 серия'),
+];
+pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
+  <html><body>
+    <iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>
+    <script>
+      window.addEventListener('message', (event) => {
+        if (event.source === document.querySelector('iframe').contentWindow) {
+          parent.postMessage(event.data, location.origin);
+        }
+      });
+    </script>
+  </body></html>`];
+pages['/kodik-video.html'] = [
+  pages['/nested-video.html'][0],
+  pages['/nested-video.html'][1].replace('</body>', `<script>
+    document.querySelector('video').addEventListener('playing', () => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 7 } }, 'http://127.0.0.2:4178');
+    });
+  </script></body>`),
+];
 pages['/lazy-nested-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
@@ -453,24 +495,42 @@ const server = http.createServer((request, response) => {
     cycleHistoryEnabled = true;
     const settings = new URL(request.url, 'http://localhost').searchParams;
     if (settings.has('empty')) cycleImportEmpty = true;
+    if (settings.get('adopt') === '1') cycleImportEmpty = false;
+    if (settings.get('legacyResume') === '1') {
+      const progress = { anime_id: 4242, episode: 7, position_sec: 1423, duration_sec: 1500, voice: 'AnimeVost' };
+      progressPosts.push(progress);
+      progressSavedAt.set(progress, '2026-11-08T12:00:00Z');
+    }
     if (settings.has('fail')) failCycleWrites = true;
+    if (settings.has('reject')) rejectCycleWrites = settings.get('reject') === '1';
     if (['active', 'paused'].includes(settings.get('resume'))) {
       cycleCurrent = { cycle_id: cycleId, status: settings.get('resume'), kind: settings.has('firstWatch') ? 'watching' : 'rewatching',
-        tracked_start_ordinal: 2, episode: 1, position_sec: 1371, duration_sec: 1500, voice: 'Dream Cast' };
+        tracked_start_ordinal: 2, episode: settings.has('episode') ? Number(settings.get('episode')) : 1,
+        position_sec: 1371, duration_sec: 1500, voice: 'Dream Cast' };
       cycleVersion++; cycleGeneration++;
-      cycleUpdatedAt = '2026-10-05T12:00:00Z';
+      cycleUpdatedAt = settings.get('updatedAt') || '2026-10-05T12:00:00Z';
       cycleOmitDate = settings.get('noDate') === '1';
+    }
+    if (settings.get('resume') === 'completed') {
+      cycleCurrent = null;
+      cycleVersion++; cycleGeneration++;
+      cycleCompletedResume = { cycle_id: cycleId, status: 'completed', kind: 'watching',
+        tracked_start_ordinal: 1, episode: Number(settings.get('episode')), position_sec: 1500,
+        duration_sec: 1500, voice: 'AnimeVost', started_at: '2026-11-08T12:00:00Z',
+        updated_at: '2026-11-29T12:00:00Z', ended_at: '2026-11-29T12:00:00Z' };
     }
     if (settings.get('movie') === '1') cycleMovie = true;
     if (settings.get('repair') === '1') cycleRepairEnabled = true;
     if (settings.get('lostAck') === '1') { cycleLoseNextAck = true; cycleLoseSettlementAck = true; }
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ posts: cyclePosts, settlementPosts: cycleSettlementPosts }));
+    response.end(JSON.stringify({ current: cycleCurrent, posts: cyclePosts, settlementPosts: cycleSettlementPosts,
+      rejectedPosts: rejectedCyclePosts }));
     return;
   }
   if (request.url.startsWith('/api/extension/history.php')) {
     const query = new URL(request.url, 'http://localhost').searchParams;
     if (request.method === 'GET') {
+      popupReadGates.history.reads++;
       finishPopupRead('history', response, () => {
       if (!sessionUser || Number(query.get('expected_user_id')) !== sessionUser.id) {
         response.writeHead(409, { 'content-type': 'application/json' }); response.end('{}'); return;
@@ -531,6 +591,12 @@ const server = http.createServer((request, response) => {
         || payload.history_id !== cycleHistoryId || payload.expected_version !== cycleVersion
         || payload.expected_foreground_generation !== cycleGeneration) {
         response.writeHead(409, { 'content-type': 'application/json' }); response.end('{}'); return;
+      }
+      if (rejectCycleWrites) {
+        rejectedCyclePosts++;
+        response.writeHead(403, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'history_csrf_rejected' }));
+        return;
       }
       if (failCycleWrites) {
         response.writeHead(503, { 'content-type': 'application/json' });
@@ -728,6 +794,7 @@ const server = http.createServer((request, response) => {
     return;
   }
   if (/^\/api\/anime\/\d+\/match/u.test(request.url)) {
+    popupReadGates.taste.reads++;
     if (holdTasteResponses) {
       pendingTasteResponses.push(() => {
         if (response.destroyed) return;
@@ -890,7 +957,8 @@ const server = http.createServer((request, response) => {
     if (query.get('hold') === '1') gate.held = true;
     if (query.get('hold') === '0') releasePopupReads(kind);
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ held: gate.held, pending: gate.pending.length, status: gate.status }));
+    response.end(JSON.stringify({ held: gate.held, pending: gate.pending.length, status: gate.status,
+      reads: kind === 'session' ? sessionInfoRequests : gate.reads }));
     return;
   }
   if (request.url.startsWith('/__test/session')) {
@@ -918,13 +986,16 @@ const server = http.createServer((request, response) => {
   }
   if (request.url.startsWith('/__test/reset')) {
     for (const kind of Object.keys(popupReadGates)) {
+      popupReadGates[kind].reads = 0;
       popupReadGates[kind].status = 503;
       releasePopupReads(kind);
       popupReadGates[kind].status = 200;
     }
-    cycleHistoryEnabled = false; cycleMovie = false; cycleCompleted = 1;
+    cycleHistoryEnabled = false; cycleMovie = false; cycleCompleted = 1; cycleCompletedResume = null;
     cycleImportEmpty = false;
     failCycleWrites = false;
+    rejectCycleWrites = false;
+    rejectedCyclePosts = 0;
     lastCycleCompletion = null;
     finalPositionReceipt = null;
     cycleRepairEnabled = false; cycleCurrent = null; cycleVersion = 0; cycleGeneration = 0; cyclePosts.length = 0;

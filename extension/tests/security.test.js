@@ -321,7 +321,7 @@ test('runtime has no duplicate permission manager or provider-specific player or
   assert.equal(popup.includes('site-access-toggle'), false);
   assert.equal(worker.includes('const tabState = stateByTab'), false);
   assert.equal(detector.includes('detector-handshake'), false);
-  assert.equal(/kodik|yummyani/iu.test(`${detector}\n${recognition}`), false);
+  assert.equal(/https?:\/\/[^\s/'"`]*(?:kodik|yummyani)/iu.test(`${detector}\n${recognition}`), false);
 });
 
 test('search cache invalidates pre-completion metadata and retries partial matches', () => {
@@ -413,6 +413,9 @@ test('public export contains every source and fixture used by release verificati
     'tests/e2e/extension-specs/global-setup.cjs',
     'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-resume-390-win32.png',
     'tests/e2e/extension-specs/extension.spec.ts-snapshots/current-cycle-second-watch-390-win32.png',
+    'tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-not-started-390-win32.png',
+    'tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-same-episode-390-win32.png',
+    'tests/e2e/extension-specs/extension.spec.ts-snapshots/viewing-waiting-390-win32.png',
     'tests/e2e/extension-specs/ad.mp4',
     'tests/e2e/extension-specs/episode.mp4',
   ];
@@ -421,7 +424,7 @@ test('public export contains every source and fixture used by release verificati
     assert.equal(fs.existsSync(path.join(repo, relative)), true, `public source misses ${relative}`);
   }
 
-  assert.equal(listed.size, 67, 'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 70, 'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',

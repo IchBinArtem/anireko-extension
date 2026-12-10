@@ -80,6 +80,7 @@
       .badge { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: rgba(78, 205, 196, .14); color: #4ecdc4;
         font-size: 11px; font-weight: 600; vertical-align: 1px; }
       .meta { grid-column: 2; color: #aab3c2; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+      .launch { white-space: normal; overflow-wrap: anywhere; }
       button { grid-column: 3; grid-row: 1; align-self: start; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px;
         background: transparent; color: #8b95a7; font: 16px/1 system-ui, sans-serif; cursor: pointer; }
       button:hover { background: rgba(148, 163, 184, .16); color: #e8edf5; }
@@ -109,20 +110,28 @@
       main.append(badge);
     }
     // Same wording as the popup's resume line: voice, then when it was watched.
-    const when = (() => {
-      if (!Number.isFinite(hint.at)) return '';
+    const formatDate = (at) => {
+      if (!Number.isFinite(at)) return '';
       const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-      const days = Math.round((startOfDay(new Date()) - startOfDay(new Date(hint.at))) / 86400000);
+      const days = Math.round((startOfDay(new Date()) - startOfDay(new Date(at))) / 86400000);
       if (days <= 0) return t('todayLower');
       if (days === 1) return t('yesterday');
       if (days < 7) return t('daysAgo', String(days));
-      return new Date(hint.at).toLocaleDateString(chrome.i18n.getUILanguage?.() || undefined);
-    })();
+      return new Date(at).toLocaleDateString(chrome.i18n.getUILanguage?.() || undefined);
+    };
     const meta = document.createElement('span');
     meta.className = 'meta';
-    meta.textContent = [hint.voice, when].filter(value => typeof value === 'string' && value).join(' · ');
+    meta.textContent = [hint.voice, formatDate(hint.at)].filter(value => typeof value === 'string' && value).join(' · ');
     card.append(icon, label, close, main);
     if (meta.textContent) card.append(meta);
+    if (hint.lastLaunch) {
+      const launch = document.createElement('span');
+      launch.className = 'meta launch';
+      const episode = hint.lastLaunch.episode == null ? '' : t('episodeLabel', String(hint.lastLaunch.episode));
+      launch.textContent = t('resumeLastLaunch', [episode, clock(hint.lastLaunch.position),
+        formatDate(hint.lastLaunch.at)].filter(Boolean).join(' · '));
+      card.append(launch);
+    }
     root.append(style, card);
     let timer = null;
     const remove = () => {
@@ -677,6 +686,8 @@
     reportEpisodeIfChanged(true, 'document-event');
   }
 
+  const kodikFrameEpisodes = new WeakMap();
+
   function reportEpisodeMessage(event) {
     if (window !== window.top || !event?.source) return;
     let payload = event.data;
@@ -688,7 +699,8 @@
       }
     }
     const eventType = String(payload?.eventType || payload?.type || payload?.event || '').toLowerCase();
-    if (![
+    const kodikEpisode = payload?.key === 'kodik_player_current_episode';
+    if (!kodikEpisode && ![
       'selectepisode', 'episodechangedinfullscreen', 'episodechange',
       'nextepisode', 'prevepisode'
     ].includes(eventType)) return;
@@ -698,6 +710,16 @@
     const fromPlayerFrame = deepQueryAll('iframe')
       .find((frame) => frame.contentWindow === event.source);
     if (!fromPlayerFrame) return;
+    if (kodikEpisode) {
+      const src = fromPlayerFrame.src;
+      if (!fromPlayerFrame.closest('#player_kodik') || !URL.canParse(src)
+        || event.origin !== new URL(src).origin) return;
+      const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
+      if (episode === null) return;
+      kodikFrameEpisodes.set(fromPlayerFrame, { src, episode });
+      reportFrameVisibility();
+      return;
+    }
     const currentEpisode = eventEpisode ?? episodeFromPlayerAttributes();
     const episode = recognitionApi.episodeFromPlayerMessage(payload, currentEpisode);
     if (episode === null) return;
@@ -789,7 +811,8 @@
       .slice(0, 50).map((frame) => ({
         src: frame.src,
         visible: isLocallyVisible(frame),
-        episode: recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
+        episode: episodeFromKodikFrame(frame)
+          ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
         rect: {
           width: Math.round(frame.getBoundingClientRect().width),
           height: Math.round(frame.getBoundingClientRect().height)
@@ -805,6 +828,11 @@
       frames,
       observedAt: Date.now()
     }).catch(() => {});
+  }
+
+  function episodeFromKodikFrame(frame) {
+    const known = kodikFrameEpisodes.get(frame);
+    return known?.src === frame.src && frame.closest('#player_kodik') ? known.episode : null;
   }
 
   function episodeFromFrameHost(frame) {

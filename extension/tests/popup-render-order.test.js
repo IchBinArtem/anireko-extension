@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
+require('../lib/activity.js');
+const activity = globalThis.AniRekoActivity;
 
 const popupPath = process.env.ANIREKO_POPUP_SOURCE || path.join(__dirname, '..', 'popup.js');
 const source = fs.readFileSync(popupPath, 'utf8');
@@ -21,7 +23,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
       disabled: id === 'auto-mark', checked: false, dataset: {}, style: {}, children: [], events: {},
-      classList: { add() {}, remove() {} }, setAttribute() {},
+      classList: { add() {}, remove() {} }, attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
       addEventListener(type, listener) { this.events[type] = listener; },
@@ -49,7 +51,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   const context = vm.createContext({
     URLSearchParams, navigator: { language: 'en' }, location: { search: '?tabId=1', reload() { popupReloads++; } },
     window: { close() {} }, confirm: () => false, setTimeout: () => {},
-    AniRekoActivity: { calendar: () => [], accountDays: () => ({}) },
+    AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
       i18n: { getMessage: (key, value) => key + (value === undefined ? '' : ':' + value), getUILanguage: () => 'en' },
@@ -69,6 +71,9 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply() : syncReply;
         if (message.type === 'popup-progress-all') return typeof bulkReply === 'function' ? bulkReply() : bulkReply;
+        if (message.type === 'popup-update-preferences' && message.operation === 'mark-resume-sync') {
+          return { ok: true, payload: { localWriteRevision: 'initial' } };
+        }
         if (message.type === 'popup-update-preferences' && preferenceReply) return preferenceReply(message);
         throw new Error('unexpected request ' + message.type);
       } },
@@ -243,9 +248,9 @@ test('preference revocation during detector startup is reconciled before cached 
 });
 function localVisible(ui) {
   assert.equal(ui.get('anime-check-detail').textContent, 'Current anime');
-  assert.equal(ui.get('progress').textContent, '10.0%');
+  assert.equal(ui.get('progress').attributes['aria-valuenow'], '10.0');
   assert.equal(ui.get('episode').textContent, 'episodeLabel:3');
-  assert.equal(ui.get('player').textContent, 'html5');
+  assert.equal(ui.get('playback-row').title, 'html5');
   assert.equal(ui.get('status').textContent, 'statusPaused');
   assert.equal(ui.get('stats-card').hidden, false);
   assert.equal(ui.get('today-time').textContent, 'activityUnknown');
@@ -260,19 +265,19 @@ test('actual popup renders local details before pending fresh account and keeps 
     localVisible(ui);
     assert.equal(ui.get('auto-mark').disabled, true);
     assert.equal(ui.get('resume-sync').disabled, true);
-    assert.equal(ui.get('resume').hidden, true);
+    assert.equal(ui.get('resume').hidden, false);
     assert.ok(ui.calls.every(call => !/command|retry|sync-current|update-preferences/.test(call.type)));
   } finally { gate.resolve(authorized(18)); await ui.done; await tick(); }
 });
 
-test('actual popup renders progress before pending adopted-history response and never borrows legacy resume', async () => {
+test('actual popup shows local resume while adopted history loads and then applies its projection', async () => {
   const gate = deferred();
   const ui = popup({ account: authorized(18), projection: gate.promise });
   try {
     await tick();
     assert.ok(ui.calls.some(call => call.type === 'popup-watch-history'));
     localVisible(ui);
-    assert.equal(ui.get('resume').hidden, true);
+    assert.equal(ui.get('resume').hidden, false);
     assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'),
       'calendar reads must not become a legacy resume fallback');
   } finally { gate.resolve(history(true)); await ui.done; await tick(); }
@@ -295,7 +300,7 @@ test('local-first rendering still rejects the stale native detector document bef
   const ui = popup({ account: authorized(18), projection: history(true), staleDocument: true });
   await ui.done;
   assert.notEqual(ui.get('anime-check-detail').textContent, 'Current anime');
-  assert.equal(ui.get('progress').textContent, '');
+  assert.equal(ui.get('progress').attributes['aria-valuenow'], undefined);
   assert.ok(!ui.calls.some(call => call.type === 'popup-session-info'));
 });
 
@@ -334,7 +339,7 @@ test('progress arriving while account is pending is not overwritten by the older
   ui.publishProgress(.25);
   gate.resolve(authorized(18));
   await ui.done; await tick();
-  assert.equal(ui.get('progress').textContent, '25.0%');
+  assert.equal(ui.get('progress').attributes['aria-valuenow'], '25.0');
 });
 
 test('unknown or malformed adopted history keeps legacy resume hidden on opening', async () => {
@@ -378,7 +383,7 @@ test('full popup restores current resume after every no-write Sync terminal path
     assert.equal(ui.get('resume').children.at(-1).textContent, 'Dream Cast');
     assert.equal(ui.calls.filter(call => call.type === 'popup-watch-history').length, 2);
     assert.equal(ui.calls.filter(call => call.type === 'popup-sync-current').length, 1);
-    assert.ok(!ui.calls.some(call => /command|retry|update-preferences/.test(call.type)));
+    assert.ok(!ui.calls.some(call => /command|retry/.test(call.type)));
   }
 });
 
@@ -398,7 +403,12 @@ test('no-write Sync does not restore a stale cycle when its fresh read becomes p
     assert.equal(ui.get('resume').hidden, false);
     await ui.get('resume-sync').events.click();
     assert.equal(reads, 2, mode);
-    assert.equal(ui.get('resume').hidden, true, mode);
-    assert.equal(ui.get('resume').textContent, '', mode);
+    if (mode === 'offline') {
+      assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+      assert.match(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
+    } else {
+      assert.equal(ui.get('resume').hidden, true, mode);
+      assert.equal(ui.get('resume').textContent, '', mode);
+    }
   }
 });

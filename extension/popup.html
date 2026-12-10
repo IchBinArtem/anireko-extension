@@ -61,13 +61,6 @@
                 <div class="check-copy">
                   <strong id="player-check-title" data-i18n="findingVideoPlayer"></strong>
                   <span id="player-check-detail" data-i18n="checkingAvailableFrames"></span>
-                  <div class="playback-summary">
-                    <span class="status-chip" id="status">—</span>
-                    <strong class="progress-time" id="progress-time"></strong>
-                    <strong id="progress">—</strong>
-                    <span class="player-tech"><span id="player">—</span><span aria-hidden="true">·</span><span id="player-count">—</span><span id="player-count-label"></span></span>
-                    <span class="progress-track" aria-hidden="true"><span class="progress-fill" id="progress-fill"></span></span>
-                  </div>
                 </div>
               </div>
               <a class="primary-action" id="anime-primary-action" hidden target="_blank" rel="noopener"><span data-i18n="openInAniReko"></span> <span aria-hidden="true">→</span></a>
@@ -87,8 +80,31 @@
           </div>
         </div>
         <section class="resume-card" id="anime-fields">
-          <span id="resume-label" hidden data-i18n="resumeLabel"></span>
-          <strong id="resume" hidden>—</strong>
+          <div class="viewing-row" id="playback-row" hidden>
+            <span class="viewing-icon" id="playback-icon" aria-hidden="true"></span>
+            <span class="viewing-label" id="playback-label" data-i18n="nowWatching"></span>
+            <strong class="viewing-position" id="playback-position"><span id="playback-episode"></span><span id="progress-time"></span></strong>
+            <span class="viewing-meta"><span id="playback-voice"></span><span id="status"></span><span id="playback-rate"></span></span>
+            <span class="progress-track" id="progress" role="progressbar" aria-labelledby="playback-label"><span class="progress-fill" id="progress-fill"></span></span>
+          </div>
+          <div class="viewing-row" id="resume-row" hidden>
+            <span class="viewing-icon" aria-hidden="true">↶</span>
+            <span class="viewing-label" id="resume-label" data-i18n="resumeLabel"></span>
+            <strong class="viewing-position" id="resume"></strong>
+          </div>
+          <div class="viewing-row viewing-row-muted" id="last-launch-row" hidden>
+            <span class="viewing-icon" aria-hidden="true">↻</span>
+            <span class="viewing-label" data-i18n="lastLaunchLabel"></span>
+            <strong class="viewing-position" id="last-launch-position"></strong>
+            <span class="viewing-meta" id="last-launch-meta"></span>
+          </div>
+          <div class="viewing-row viewing-row-muted" id="watch-save-warning" hidden role="status">
+            <span class="viewing-icon" aria-hidden="true">!</span>
+            <span class="viewing-label" id="watch-save-label" data-i18n="watchNotSaved"></span>
+            <span class="viewing-meta" id="watch-save-hint" hidden></span>
+            <span class="viewing-meta" id="watch-save-error" hidden></span>
+            <button type="button" id="watch-save-retry" data-i18n="watchSaveRetry" disabled></button>
+          </div>
         </section>
         <section class="resume-card" id="watch-cycle-card" hidden>
           <strong id="watch-completion"></strong>
@@ -121,7 +137,18 @@
           <div class="activity-map" id="week-chart" data-i18n-aria-label="activityCalendarAria"></div>
           <p class="activity-detail" id="activity-detail" aria-live="polite" data-i18n="activityHint"></p>
           <div class="activity-entries" id="activity-entries"></div>
-          <p class="activity-legend" id="activity-legend" data-i18n="activityLegend"></p>
+          <div class="activity-legend" id="activity-legend">
+            <span data-i18n="activityLess"></span>
+            <span class="activity-swatch level-unknown" aria-hidden="true"></span>
+            <span class="activity-swatch level-1" aria-hidden="true"></span>
+            <span class="activity-swatch level-2" aria-hidden="true"></span>
+            <span class="activity-swatch level-3" aria-hidden="true"></span>
+            <span class="activity-swatch level-4" aria-hidden="true"></span>
+            <span data-i18n="activityMore"></span>
+            <span aria-hidden="true">·</span>
+            <span class="activity-swatch account-only" aria-hidden="true"></span>
+            <span data-i18n="activityFromAccount"></span>
+          </div>
         </div>
       </section>
       <p class="hint" id="hint" data-i18n="localHistoryHint"></p>

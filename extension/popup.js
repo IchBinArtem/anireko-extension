@@ -47,7 +47,7 @@
   function bindDisclosure(toggleIds, containerId, preference, defaultOpen) {
     const toggles = toggleIds.map(id => document.getElementById(id));
     const container = document.getElementById(containerId);
-    let open = typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
+    let open = preference && typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
     const apply = () => {
       if (open) container.classList.remove('collapsed');
       else container.classList.add('collapsed');
@@ -56,7 +56,7 @@
     const setOpen = (value, persist) => {
       open = value;
       apply();
-      if (persist) {
+      if (persist && preference) {
         layout[preference] = open;
         try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* view state only */ }
       }
@@ -68,7 +68,7 @@
     return { reveal() { setOpen(true, false); } };
   }
   bindDisclosure(['activity-toggle'], 'stats-card', 'activity', false);
-  const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', 'settings', false);
+  const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', null, false);
   // First popup after sign-in asks once whether to sync; the answer is kept
   // with the layout so the question never comes back on its own.
   // The popup reloads itself whenever the tab's page state changes, and the
@@ -119,15 +119,50 @@
     const tail = `${String(Math.floor((value % 3600) / 60)).padStart(value >= 3600 ? 2 : 1, '0')}:${String(value % 60).padStart(2, '0')}`;
     return value >= 3600 ? `${Math.floor(value / 3600)}:${tail}` : tail;
   };
-  const renderProgressFill = (player) => {
-    const time = document.getElementById('progress-time');
-    time.textContent = Number.isFinite(player?.currentTime) && Number.isFinite(player?.duration) && player.duration > 0
-      && player.playbackStarted === true ? `${clockTime(player.currentTime)} / ${clockTime(player.duration)}` : '';
+  let displayedResume = null;
+  let displayedLaunch = null;
+  const clearResume = () => {
+    displayedResume = null;
+    displayedLaunch = null;
+    document.getElementById('resume-row').hidden = true;
+    document.getElementById('last-launch-row').hidden = true;
+    document.getElementById('resume-label').hidden = true;
+    const resume = document.getElementById('resume');
+    resume.hidden = true;
+    resume.textContent = '';
+  };
+  const playbackReady = (player) => player?.playbackStarted === true && Number.isFinite(player.currentTime)
+    && Number.isFinite(player.duration) && player.duration > 0;
+  const sameEpisode = (a, b) => (a.episode ?? null) === (b.episode ?? null);
+  const voiceKey = (voice) => typeof voice === 'string' ? voice.trim().toLowerCase() : '';
+  const sameViewingEntry = (a, b) => sameEpisode(a, b)
+    && (!voiceKey(a.voice) || !voiceKey(b.voice) || voiceKey(a.voice) === voiceKey(b.voice));
+  const updateResumeVisibility = (player) => {
+    const live = playbackReady(player) ? {
+      episode: player.episode, currentTime: player.currentTime,
+      voice: displayVoice(latestDisplayState) || player.voice,
+    } : null;
+    const resume = displayedResume;
+    const launch = displayedLaunch;
+    const showResume = resume && (!live || (!sameViewingEntry(live, resume)
+      && !(sameEpisode(live, resume) && Math.abs(resume.position - live.currentTime) <= 60)));
+    const fromCurrentTab = launch?.navigationToken && launch.navigationToken === latestDisplayState?.navigationToken;
+    document.getElementById('resume-row').hidden = !showResume;
+    document.getElementById('last-launch-row').hidden = !launch
+      || Boolean(live && (fromCurrentTab || sameViewingEntry(live, launch)))
+      || Boolean(showResume && sameViewingEntry(resume, launch));
+  };
+  const renderPlaybackProgress = (player) => {
+    document.getElementById('progress-time').textContent = playbackReady(player)
+      ? `${clockTime(player.currentTime)} / ${clockTime(player.duration)}` : '';
+    const track = document.getElementById('progress');
     const fill = document.getElementById('progress-fill');
-    const progress = Number(player?.progress);
-    fill.style.width = Number.isFinite(progress) ? `${Math.max(0, Math.min(1, progress)) * 100}%` : '0%';
+    const progress = Number.isFinite(player?.progress) ? Math.max(0, Math.min(1, player.progress)) * 100 : 0;
+    track.setAttribute('aria-valuenow', progress.toFixed(1));
+    fill.style.width = `${progress}%`;
     if (player?.watched === true) fill.classList.add('done');
     else fill.classList.remove('done');
+    updateResumeVisibility(player);
   };
   // Site deep links. They are listed in api-contract.json "deep_links", which
   // the AniReko site tests, so neither side can drop one silently.
@@ -227,12 +262,7 @@
         if (playerFieldsReady) renderPlayerFields(nextState);
         return;
       }
-      const progressElement = document.getElementById('progress');
-      if (progressElement) {
-        const progress = displayPlayer(nextState)?.progress;
-        progressElement.textContent = progress == null ? '—' : `${(progress * 100).toFixed(1)}%`;
-      }
-      renderProgressFill(nextState.player);
+      renderPlaybackProgress(nextState.player);
     });
   }
 
@@ -275,7 +305,6 @@
       diagnosticsSetting.disabled = true;
       diagnosticsError.textContent = t('diagnosticsSaveFailed');
       diagnosticsError.hidden = false;
-      settingsDisclosure.reveal();
     }
   }
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -528,7 +557,7 @@
     const days = AniRekoActivity.calendar(history, now, 12, accountDays);
     const hasAccountRecords = days.some(day => day.accountCount > 0);
     set('activity-heading', t(hasAccountRecords ? 'activityHeadingAccount' : 'activityHeading'));
-    set('activity-legend', t('activityLegend') + (hasAccountRecords ? ` ${t('activityAccountLegend')}` : ''));
+    document.getElementById('activity-legend').title = t('activityLegend') + ` ${t('activityAccountLegend')}`;
     const dayLabel = day => `${day.date.toLocaleDateString(dateLocale, { day: 'numeric', month: 'short', year: 'numeric' })} · ${day.seconds === null
       ? t('activityUnknown') : t('minutesShort', String(Math.floor(day.seconds / 60)))}${day.accountCount > 0 ? ` · ${t('activityAccountSaved')}` : ''}`;
     const chart = document.getElementById('week-chart');
@@ -669,9 +698,7 @@
     accountActivityEpoch++;
     accountActivityCache = null;
     syncAccountActive = false;
-    document.getElementById('resume').hidden = true;
-    document.getElementById('resume').textContent = '';
-    document.getElementById('resume-label').hidden = true;
+    clearResume();
     document.getElementById('watch-cycle-card').hidden = true;
     set('watch-completion', '');
     set('watch-current', '');
@@ -981,42 +1008,40 @@
     const player = displayPlayer(value);
     const playerFound = Boolean(player);
     // Episode is optional for movies and unmarked players.
-    const playerReady = playerFound
-      && player.playbackStarted === true
-      && Number.isFinite(player.currentTime)
-      && Number.isFinite(player.duration)
-      && player.duration > 0;
+    const playerReady = playbackReady(player);
+    const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
+    document.getElementById('player-check').hidden = playerReady;
     setCheck(
       'player-check',
-      playerReady ? 'success' : playerFound ? 'waiting' : 'pending',
-      playerReady ? '✓' : playerFound ? '▶' : '·',
-      playerReady ? t('playerReadyTitle') : playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
-      playerReady
-        ? `${player.episode != null ? t('episodeLabel', String(player.episode)) : t('movieUnmarked')} · ${t('minutesShort', String(Math.round(player.duration / 60)))} · ${t('timingReadable')}`
-        : playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
+      playerFound ? 'waiting' : 'pending',
+      playerFound ? '▶' : '·',
+      playerFound ? t('playerWaitingTitle') : t('playerMissingTitle'),
+      playerFound ? t('playToReadTiming') : t('checkingHtml5Frames')
     );
-    const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
     set('episode', episode != null ? t('episodeLabel', String(episode)) : t('episodeUnknown'));
     set('voice', displayVoice(value));
     // An empty voice is a placeholder dash; as a chip it would read as data.
     document.getElementById('voice').hidden = !displayVoice(value);
-    set('player', player?.player);
     const playerCount = Object.keys(value.players || {}).length || (player?.player === 'iframe-shell' ? 1 : null);
-    set('player-count', playerCount);
-    document.getElementById('player-count-label').textContent = playerCount
-      ? ` ${t(`playerCount${pluralCategory(playerCount)}`)}`
-      : '';
-    // Technical player details stay available on hover, not as visible text.
-    document.getElementById('player-check').title = player?.player
+    const technology = player?.player
       ? [player.player, playerCount ? countLabel('playerCount', playerCount) : null].filter(Boolean).join(' · ') : '';
-    const rate = Number.isFinite(player?.playbackRate) ? player.playbackRate : 1;
-    const rateSuffix = rate !== 1 ? ` ×${rate}` : '';
-    set('status', player?.watched ? t('statusWatched')
-      : player?.playing ? `${t('statusWatching')}${rateSuffix}`
-        : player?.playbackStarted ? `${t('statusPaused')}${rateSuffix}` : playerFound ? t('statusWaiting') : null);
-    document.getElementById('status').className = `status-chip${player?.watched ? ' ok' : ''}`;
-    set('progress', player?.progress == null ? null : `${(player.progress * 100).toFixed(1)}%`);
-    renderProgressFill(player);
+    document.getElementById('player-check').title = technology;
+    const liveRow = document.getElementById('playback-row');
+    liveRow.hidden = !playerReady;
+    liveRow.title = technology;
+    if (playerFound && !playerReady && technology) {
+      set('player-check-detail', `${t('playToReadTiming')} · ${technology}`);
+    }
+    if (playerReady) {
+      const voice = displayVoice(value);
+      const rate = Number.isFinite(player.playbackRate) ? player.playbackRate : 1;
+      document.getElementById('playback-icon').textContent = player.playing ? '▶' : '❚❚';
+      document.getElementById('playback-episode').textContent = episode == null ? '' : `${t('episodeLabel', String(episode))} · `;
+      document.getElementById('playback-voice').textContent = voice ? `${voice} · ` : '';
+      set('status', t(player.watched ? 'statusWatched' : player.playing ? 'statusWatching' : 'statusPaused'));
+      document.getElementById('playback-rate').textContent = rate === 1 ? '' : ` · ×${rate}`;
+    }
+    renderPlaybackProgress(player);
     const hint = document.getElementById('hint');
     hint.hidden = playerReady || (playerFound && matchConfirmed);
     if (!hint.hidden) set('hint', matchConfirmed ? t('animeFoundPlayVideo') : t('catalogMatchNotConfirmed'));
@@ -1024,6 +1049,7 @@
   playerFieldsReady = true;
   renderPlayerFields(latestDisplayState);
 
+  await renderResume(false, true);
   await renderAccount();
   void refreshAccountActivity();
   const taste = state.taste;
@@ -1076,11 +1102,12 @@
   const SYNC_COOLDOWN_MS = 60 * 1000;
   // Unknown/adopted history must never borrow a previous cycle's legacy resume.
   let watchProjection = null;
+  let watchHistoryOffline = false;
   const watchCard = document.getElementById('watch-cycle-card');
   const watchFeedback = document.getElementById('watch-feedback');
   const watchActions = document.getElementById('watch-actions');
   let watchCycleRenderVersion = 0;
-  async function renderWatchCycle() {
+  async function renderWatchCycle(refresh = false, historyReadFailed = false) {
     if (!matchConfirmed || !syncAccountActive) return;
     const renderVersion = ++watchCycleRenderVersion;
     const renderEpoch = accountActivityEpoch;
@@ -1089,7 +1116,7 @@
       && localWriteRevision === renderRevision;
     const canPublish = () => renderVersion === watchCycleRenderVersion && isCurrentContext();
     watchProjection = null;
-    await renderResume(false);
+    await renderResume(false, true);
     if (!canPublish()) return;
     watchCard.hidden = false;
     for (const node of watchActions.querySelectorAll('details')) {
@@ -1099,17 +1126,14 @@
     }
     watchActions.replaceChildren();
     try {
-      const response = await requestBackground('popup-watch-history', { tabId: tab?.id });
+      const response = historyReadFailed ? { status: 503 }
+        : await requestBackground('popup-watch-history', { tabId: tab?.id, refresh }).catch(() => ({ status: 0 }));
       if (!canPublish()) return;
+      watchHistoryOffline = response?.status === 503 || response?.status === 0;
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
       watchProjection = response.payload;
       const snapshot = watchProjection.snapshot;
-      if (snapshot.history_adopted !== false) {
-        document.getElementById('resume-label').hidden = true;
-        const legacyResume = document.getElementById('resume');
-        legacyResume.hidden = true;
-        legacyResume.textContent = '';
-      }
+      if (snapshot.history_adopted !== false) clearResume();
       const origins = [...(snapshot.origins || []), ...(snapshot.selected_origin ? [snapshot.selected_origin] : [])];
       const currentOrigin = origins.find((origin) => origin.state?.current?.cycle_id === snapshot.foreground?.cycle_id);
       const count = snapshot.totals?.completed;
@@ -1236,20 +1260,123 @@
     } catch {
       if (!canPublish()) return;
       watchProjection = null;
-      document.getElementById('resume-label').hidden = true;
-      document.getElementById('resume').hidden = true;
-      document.getElementById('resume').textContent = '';
+      clearResume();
       set('watch-completion', t('watchHistoryUnavailable'));
       set('watch-current', t('watchNoLegacyFallback'));
+      if (watchHistoryOffline) await renderResume(false);
     }
   }
+  const saveWarning = document.getElementById('watch-save-warning');
+  const saveRetry = document.getElementById('watch-save-retry');
+  const saveError = document.getElementById('watch-save-error');
+  const saveRetryKey = `watch-save-retry:${currentUserId}:${match?.animeId}`;
+  let saveWarningRequest = 0;
+  let saveRetryTimer;
+  let saveRetryBusy = false;
+  const readWatchSaveStatus = () => requestBackground('popup-watch-save-status', {
+    tabId: tab?.id, animeId: Number(match.animeId), expectedUserId: currentUserId,
+  }).catch(() => null);
+  function showSaveRetryState(state) {
+    if (saveRetryTimer !== undefined) clearTimeout(saveRetryTimer);
+    saveRetryTimer = undefined;
+    const remaining = (state?.until ?? 0) - Date.now();
+    saveRetry.disabled = saveRetryBusy || remaining > 0;
+    saveError.textContent = state?.reason ? t(state.reason) : '';
+    saveError.hidden = !state?.reason;
+    if (remaining > 0) {
+      saveRetryTimer = setTimeout(() => {
+        saveRetry.disabled = saveRetryBusy;
+      }, remaining);
+    }
+  }
+  async function renderWatchSaveWarning() {
+    const request = ++saveWarningRequest;
+    if (!syncAccountActive || match?.status !== 'ok') {
+      saveWarning.hidden = true;
+      return;
+    }
+    const [result, storedRetry] = await Promise.all([
+      readWatchSaveStatus(), chrome.storage.session.get(saveRetryKey).catch(() => ({})),
+    ]);
+    if (request !== saveWarningRequest || saveRetryBusy) return;
+    if (result?.rejected === true) {
+      const label = document.getElementById('watch-save-label');
+      const hint = document.getElementById('watch-save-hint');
+      const blockingTitle = result.blockingAnimeId && (result.blockingTitle || `#${result.blockingAnimeId}`);
+      label.textContent = result.foreignPending
+        ? t('watchQueueAccountBlocked')
+        : blockingTitle
+          ? t('watchQueueTitleBlocked', blockingTitle)
+          : Number.isSafeInteger(result.episode) && result.episode > 0
+            ? t('watchEpisodeNotSaved', String(result.episode)) : t('watchNotSaved');
+      if (blockingTitle && !result.foreignPending) label.title = blockingTitle;
+      else label.removeAttribute('title');
+      hint.textContent = result.foreignPending ? t('watchQueueAccountHint')
+        : blockingTitle ? t('watchQueueTitleHint') : '';
+      hint.hidden = !hint.textContent;
+      saveRetry.textContent = t(result.foreignPending ? 'watchQueueAccountRetry' : 'watchSaveRetry');
+    }
+    saveWarning.hidden = result?.rejected !== true;
+    showSaveRetryState(storedRetry[saveRetryKey]);
+  }
+  saveRetry.addEventListener('click', async () => {
+    if (saveWarning.hidden || saveRetry.disabled || !syncAccountActive || saveRetryBusy) return;
+    saveRetryBusy = true;
+    ++saveWarningRequest;
+    pauseSessionStateReload = true;
+    saveRetry.setAttribute('aria-busy', 'true');
+    showSaveRetryState();
+    let response;
+    let retryState = { until: Date.now() + SYNC_COOLDOWN_MS };
+    try {
+      await chrome.storage.session.set({ [saveRetryKey]: retryState });
+      response = await requestBackground('popup-sync-current', {
+        tabId: tab?.id, expectedUserId: currentUserId, retryRejected: true,
+      });
+      if (response?.payload?.localWriteRevision) localWriteRevision = response.payload.localWriteRevision;
+    } catch { /* Treat transport failure the same as an unavailable site. */ }
+    const status = response?.payload?.writeStatus ?? response?.status ?? 0;
+    const saved = response?.ok && !response.payload?.writeFailed
+      && (await readWatchSaveStatus())?.rejected === false;
+    if (saved) {
+      retryState = null;
+      saveWarning.hidden = true;
+      await chrome.storage.session.remove(saveRetryKey).catch(() => {});
+    } else {
+      const reason = status === 401 || response?.payload?.error === 'sync_account_mismatch' ? 'watchSaveSignIn'
+        : status === 403 ? 'watchSaveForbidden'
+          : response?.payload?.error === 'account_changed' ? 'watchSaveAccountChanged'
+            : response?.payload?.error === 'conflict' ? 'watchSaveConflictRetry'
+              : status === 0 || status >= 500 ? 'watchSaveUnavailable' : 'syncFailed';
+      retryState = { until: Date.now() + SYNC_COOLDOWN_MS, reason };
+      await chrome.storage.session.set({ [saveRetryKey]: retryState }).catch(() => {});
+    }
+    saveRetryBusy = false;
+    saveRetry.removeAttribute('aria-busy');
+    showSaveRetryState(retryState);
+    await renderWatchCycle(!response?.payload?.historyRefreshed, response?.payload?.historyReadFailed === true)
+      .then(() => renderResume(false)).catch(() => {});
+    pauseSessionStateReload = false;
+  });
   chrome.storage.onChanged.addListener((changes, area) => {
+    if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1']
+      || changes['auto-mark'] || changes['sync-account']))
+      || (area === 'session' && (changes[`watch-init-rejected:${tab?.id}`] || changes['popup-session-info-v1']
+        || changes[saveRetryKey]))) {
+      renderWatchSaveWarning();
+    }
+    const snapshotChange = changes[`popup-history:${currentUserId}:${match?.animeId}`];
+    if (area === 'local' && snapshotChange?.oldValue && snapshotChange.newValue?.snapshot?.readiness === 'ready'
+      && Date.now() - snapshotChange.oldValue.fetchedAt >= 24 * 60 * 60_000 && syncAccountActive) {
+      renderWatchCycle().then(() => renderResume(false)).catch(() => {});
+    }
     if (area === 'local' && changes['watch-command-pending-v1']?.oldValue
       && changes['watch-command-pending-v1'].newValue === undefined && syncAccountActive) {
       renderWatchCycle().then(() => renderResume(false)).catch(() => {});
     }
   });
-  await renderWatchCycle();
+  renderWatchSaveWarning();
+  renderWatchCycle().then(() => renderResume(false)).catch(() => {});
 
   async function loadResumeBulk(force) {
     const empty = () => ({ userId: null, byAnime: {}, fetchedAt: 0 });
@@ -1286,21 +1413,13 @@
     return empty();
   }
 
-  async function renderResume(force) {
-    document.getElementById('resume-label').hidden = true;
-    document.getElementById('resume').hidden = true;
-    document.getElementById('resume').textContent = '';
+  async function renderResume(force, localOnly = false) {
+    clearResume();
     if (!animeFound) return;
     const confirmedAnimeId = match?.status === 'ok'
       ? (typeof match.animeId === 'number' || typeof match.animeId === 'string' ? Number(match.animeId) : NaN)
       : null;
     if (confirmedAnimeId !== null && (!Number.isSafeInteger(confirmedAnimeId) || confirmedAnimeId < 1)) return;
-    const fmtTime = (sec) => {
-      const s = Math.max(0, Math.round(sec));
-      return s >= 3600
-        ? `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
-        : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-    };
     const fmtWhen = (ts) => {
       if (!Number.isFinite(ts)) return null;
       const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -1311,16 +1430,24 @@
       return new Date(ts).toLocaleDateString(dateLocale);
     };
     let resume = null;
-    // While the video plays, live progress is in the player card; keep showing
-    // where the user stopped when this page opened instead.
+    let lastLaunch = null;
+    // While the video plays, preserve where the user stopped before this visit.
     const playing = player?.playing === true;
     const atOpen = state.resumeAtOpen;
     if (playing) {
-      if (!atOpen || atOpen.navigationToken !== state.navigationToken || confirmedAnimeId === null
-        || atOpen.animeId !== confirmedAnimeId || !(atOpen.position > 0)) return;
-      resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
+      if (atOpen?.navigationToken === state.navigationToken && confirmedAnimeId !== null
+        && atOpen.animeId === confirmedAnimeId && atOpen.position > 0) {
+        resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
+        lastLaunch = atOpen.lastLaunch;
+      }
+      if (!localOnly && syncAccountActive && !watchHistoryOffline && !watchProjection?.pending
+        && watchProjection?.snapshot?.user_id === currentUserId) {
+        const completed = AniRekoActivity.completedResume(watchProjection.snapshot, confirmedAnimeId);
+        if (completed && completed.at > (resume?.at || 0)) resume = completed;
+      }
     }
-    const cycleOwned = !playing && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false;
+    const cycleOwned = !localOnly && !playing && syncAccountActive && !watchHistoryOffline
+      && watchProjection?.snapshot?.history_adopted !== false;
     if (cycleOwned) {
       const snapshot = watchProjection?.snapshot;
       if (confirmedAnimeId === null || snapshot?.history_adopted !== true
@@ -1360,31 +1487,37 @@
       } else if (foreground === null) {
         const page = snapshot.page;
         if (page?.has_more !== false || page.next !== null || !Number.isSafeInteger(page.origins_total)
-          || page.origins_total !== origins.size || open.length !== 1
-          || open[0].anime_id !== confirmedAnimeId || open[0].state.current.status !== 'paused') return;
-        selected = open[0];
+          || page.origins_total !== origins.size) return;
+        if (open.length === 0) resume = AniRekoActivity.completedResume(snapshot, confirmedAnimeId);
+        else if (open.length === 1 && open[0].anime_id === confirmedAnimeId
+          && open[0].state.current.status === 'paused') selected = open[0];
+        else return;
       } else return;
-      const current = selected.state.current;
-      if (current.position_sec <= 0) return;
-      resume = { episode: current.episode, position: current.position_sec, voice: current.voice,
-        at: NaN, cycle: true };
-      // Historical pagination can omit this row. Its update time is not watch time.
-      const rows = (Array.isArray(snapshot.cycles) ? snapshot.cycles : []).filter(row =>
-        row?.history_id === selected.history_id && row.cycle?.anime_id === selected.anime_id
-        && row.cycle.cycle_id === current.cycle_id && row.cycle.status === current.status
-        && ['episode', 'position_sec', 'duration_sec', 'voice'].every(field => row.cycle[field] === current[field]));
-      const updatedAt = rows.length === 1 ? rows[0].cycle.updated_at : null;
-      if (typeof updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(updatedAt)) {
-        const timestamp = Date.parse(updatedAt);
-        if (Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === updatedAt) {
-          resume.at = timestamp;
+      if (selected) {
+        const current = selected.state.current;
+        resume = { episode: current.episode, position: current.position_sec, voice: current.voice,
+          at: NaN, cycle: true };
+        // Historical pagination can omit this row. Its update time is not watch time.
+        const rows = (Array.isArray(snapshot.cycles) ? snapshot.cycles : []).filter(row =>
+          row?.history_id === selected.history_id && row.cycle?.anime_id === selected.anime_id
+          && row.cycle.cycle_id === current.cycle_id && row.cycle.status === current.status
+          && ['episode', 'position_sec', 'duration_sec', 'voice'].every(field => row.cycle[field] === current[field]));
+        const updatedAt = rows.length === 1 ? rows[0].cycle.updated_at : null;
+        if (typeof updatedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(updatedAt)) {
+          const timestamp = Date.parse(updatedAt);
+          if (Number.isFinite(timestamp) && new Date(timestamp).toISOString().replace('.000Z', 'Z') === updatedAt) {
+            resume.at = timestamp;
+          }
         }
+        if (current.position_sec <= 0) resume = null;
+      } else if (!resume) {
+        return;
       }
     }
-    if (!playing && !cycleOwned && confirmedAnimeId !== null) {
+    if (!localOnly && !playing && !cycleOwned && !watchHistoryOffline && confirmedAnimeId !== null) {
       const bulk = await loadResumeBulk(force);
       const progress = bulk.byAnime?.[confirmedAnimeId];
-      if (progress) {
+      if (progress?.position_sec > 0) {
         resume = {
           episode: progress.episode,
           position: progress.position_sec,
@@ -1393,35 +1526,56 @@
         };
       }
     }
-    if (!playing && !cycleOwned && !resume) {
+    if ((playing && !lastLaunch) || (!playing && (!resume || !cycleOwned || Number.isFinite(resume.at)))) {
       const titleKey = String(recognition.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
       const records = Object.entries(stored['watch-history']?.records || {})
         .filter(([recordKey, record]) => confirmedAnimeId !== null
           ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string')
             && Number(record.animeId) === confirmedAnimeId
           : recordKey.startsWith(`${titleKey}::`))
-        .map(([, record]) => record)
-        .filter((record) => Number.isFinite(record.position) && record.position > 0);
-      const last = records.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
-      if (last) {
-        resume = {
-          episode: last.episode,
-          position: last.position,
-          voice: last.voice || null,
-          at: last.lastWatchedAt,
-        };
+        .map(([, record]) => record);
+      lastLaunch = records.map(record => record?.lastLaunch).filter(Boolean)
+        .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)[0];
+      if (!playing) {
+        const points = records.map(record => AniRekoActivity.resumePoint(record))
+          .filter((record) => Number.isFinite(record?.position) && record.position > 0);
+        const last = points.sort((a, b) => (b.lastWatchedAt || 0) - (a.lastWatchedAt || 0))[0];
+        const sameObservation = resume && last?.episode === resume.episode
+          && Math.round(last.position) === resume.position && (last.voice || null) === resume.voice
+          && Math.floor(last.lastWatchedAt / 1000) * 1000 === resume.at;
+        if (last && (!resume || (Number.isFinite(last.lastWatchedAt)
+          && last.lastWatchedAt > (Number.isFinite(resume.at) ? resume.at : 0) && !sameObservation))) {
+          resume = {
+            episode: last.episode,
+            position: last.position,
+            voice: last.voice || null,
+            at: last.lastWatchedAt,
+          };
+        }
       }
     }
     // A Start/adoption read can finish while the older bulk read awaits.
-    if (!playing && !cycleOwned && syncAccountActive && watchProjection?.snapshot?.history_adopted !== false) return;
-    if (!resume) return;
+    if (!localOnly && !playing && !cycleOwned && syncAccountActive && !watchHistoryOffline
+      && watchProjection?.snapshot?.history_adopted !== false) return;
+    const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;
+    if (Number.isFinite(launchAt) && (!resume || launchAt > resume.at)) {
+      const episode = lastLaunch.episode == null ? null : t('episodeLabel', String(lastLaunch.episode));
+      document.getElementById('last-launch-position').textContent = [episode, clockTime(lastLaunch.position)].filter(Boolean).join(' · ');
+      document.getElementById('last-launch-meta').textContent = [lastLaunch.voice, fmtWhen(launchAt)].filter(Boolean).join(' · ');
+      displayedLaunch = lastLaunch;
+    }
+    if (!resume) {
+      updateResumeVisibility(displayPlayer(latestDisplayState));
+      return;
+    }
     const parts = [];
     if (resume.episode != null) parts.push(t('episodeLabel', String(resume.episode)));
-    parts.push(fmtTime(resume.position));
+    parts.push(clockTime(resume.position));
     const metadata = [];
     if (resume.voice) metadata.push(resume.voice);
     const when = fmtWhen(resume.at);
     if (when) metadata.push(resume.cycle ? t('resumeCycleUpdated', when) : when);
+    if (!localOnly && watchHistoryOffline) metadata.push(t('resumeLocalOnly'));
     document.getElementById('resume-label').hidden = false;
     const resumeElement = document.getElementById('resume');
     resumeElement.hidden = false;
@@ -1432,16 +1586,17 @@
       detail.textContent = metadata.join(' · ');
       resumeElement.append(' ', detail);
     }
+    displayedResume = resume;
+    updateResumeVisibility(displayPlayer(latestDisplayState));
   }
-  renderResume(false);
+  if (!syncAccountActive) renderResume(false);
 
-  // Кнопка ручного синка: force bulk-GET, кулдаун 60с переживает переоткрытие
-  // попапа (timestamp в storage) — защита от закликивания.
   (async function bindSyncButton() {
     const syncButton = document.getElementById('resume-sync');
     syncButton.dataset.accountAllowed = syncAccountActive ? '1' : '0';
-    if (!syncAccountActive) syncButton.disabled = true;
-    const lastAt = (await chrome.storage.local.get('resume-sync-at'))['resume-sync-at'] || 0;
+    const cooldownKey = `popup-sync-at:${currentUserId}:${match?.animeId}`;
+    const cooldown = await chrome.storage.local.get([cooldownKey, 'resume-sync-at']);
+    const lastAt = cooldown[cooldownKey] ?? cooldown['resume-sync-at'] ?? 0;
     const remaining = SYNC_COOLDOWN_MS - (Date.now() - lastAt);
     syncButton.disabled = !syncAccountActive || remaining > 0;
     if (remaining > 0) {
@@ -1457,23 +1612,30 @@
       pauseSessionStateReload = true;
       syncButton.disabled = true;
       syncButton.textContent = t('syncUpdating');
+      const startedAt = Date.now();
       watchProjection = null;
       await renderResume(false);
       const resumeSessionReload = () => setTimeout(() => { pauseSessionStateReload = false; }, 500);
       let refreshLegacyBulk = false;
+      let historyRefreshed = false;
+      let historyReadFailed = false;
+      let refreshOnly = false;
       try {
+        if (matchConfirmed) {
+          await updatePreferences('mark-resume-sync', { expectedUserId: currentUserId, animeId: Number(match.animeId) });
+        }
         let currentResponse = await requestBackground('popup-sync-current', {
           tabId: tab?.id,
           expectedUserId: currentUserId,
         });
+        if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
+        historyRefreshed = currentResponse?.payload?.historyRefreshed === true;
+        historyReadFailed = currentResponse?.payload?.historyReadFailed === true;
         if (!currentResponse?.ok) {
           syncButton.textContent = currentResponse?.payload?.error === 'anime_match_required'
             ? t('chooseAnimeBeforeSync')
-            : t('syncFailed');
-          setTimeout(() => {
-            syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-          }, 2500);
+            : currentResponse?.payload?.error === 'account_changed' ? t('watchSaveAccountChanged')
+              : currentResponse?.payload?.error === 'conflict' ? t('watchSaveConflict') : t('syncFailed');
           return;
         }
         if (currentResponse.payload?.confirmationRequired === true) {
@@ -1482,7 +1644,6 @@
           ]));
           if (!accepted) {
             syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
             return;
           }
           currentResponse = await requestBackground('popup-sync-current', {
@@ -1490,12 +1651,11 @@
             expectedUserId: currentUserId,
             confirmLegacyHistory: true,
           });
+          if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
+          historyRefreshed ||= currentResponse?.payload?.historyRefreshed === true;
+          historyReadFailed ||= currentResponse?.payload?.historyReadFailed === true;
           if (!currentResponse?.ok) {
             syncButton.textContent = t('syncFailed');
-            setTimeout(() => {
-              syncButton.textContent = t('syncButton');
-              syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-            }, 2500);
             return;
           }
         }
@@ -1503,43 +1663,32 @@
           || currentResponse.payload?.statusSynced === true;
         if (currentResponse.payload?.writeFailed === true) {
           syncButton.textContent = t('syncFailed');
-          setTimeout(() => {
-            syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-          }, 2500);
           return;
         }
         if (!wroteData) {
+          refreshOnly = true;
           syncButton.textContent = t('syncNothingToSend');
-          setTimeout(() => {
-            syncButton.textContent = t('syncButton');
-            syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-          }, 2500);
           return;
         }
-        await updatePreferences('mark-resume-sync', { expectedUserId: currentUserId });
         refreshLegacyBulk = true;
         syncButton.textContent = t('syncUpdated');
       } catch {
         syncButton.textContent = t('syncFailed');
-        setTimeout(() => {
-          syncButton.textContent = t('syncButton');
-          syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-        }, 2500);
         return;
       } finally {
         try {
           // Every terminal command result needs a fresh fenced projection, including no-op/cancel/error.
-          await renderWatchCycle();
+          await renderWatchCycle(!historyRefreshed, historyReadFailed);
           if (refreshLegacyBulk && watchProjection?.snapshot?.history_adopted === false) await loadResumeBulk(true);
           await renderResume(false);
+          if (refreshOnly) syncButton.textContent = t(watchProjection ? 'syncUpdated' : 'syncFailed');
         } catch { /* Read failures keep resume cleared without changing the command outcome. */ }
         resumeSessionReload();
+        setTimeout(() => { syncButton.textContent = t('syncButton'); }, 2500);
+        setTimeout(() => {
+          syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
+        }, Math.max(0, startedAt + SYNC_COOLDOWN_MS - Date.now()));
       }
-      setTimeout(() => {
-        syncButton.textContent = t('syncButton');
-        syncButton.disabled = syncButton.dataset.accountAllowed !== '1';
-      }, SYNC_COOLDOWN_MS);
     });
   })();
 })();
