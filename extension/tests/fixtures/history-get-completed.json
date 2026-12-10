@@ -1,0 +1,144 @@
+{
+  "capture": {
+    "method": "GET",
+    "path": "/api/extension/history.php?anime_id=10&expected_user_id=1",
+    "status": 200,
+    "backend_revision": "8de7930b2882d6bddb83c1f638ee63aaa9106f76",
+    "environment": "Local PHP 8.3.6 server, disposable PostgreSQL 16.16, synthetic user and completed cycle",
+    "captured_at": "2026-12-10T23:13:18Z",
+    "redacted_fields": [
+      "reconciliation_token"
+    ]
+  },
+  "snapshot": {
+    "user_id": 1,
+    "requested_anime_id": 10,
+    "effective_anime_id": 10,
+    "history_adopted": true,
+    "start_anime_id": 10,
+    "start_state": {
+      "anime_id": 10,
+      "version": 2,
+      "previously_completed": true,
+      "history_before_tracking_unknown": true,
+      "first_completed_at": null,
+      "first_tracked_completed_at": "2026-12-10T23:13:18Z",
+      "tracked_started_count": 1,
+      "tracked_completed_count": 1,
+      "tracked_cancelled_count": 0,
+      "lifetime_completed_count": null,
+      "completed_count_lower_bound": 1,
+      "current": null
+    },
+    "primary_history_id": "a157da75-38b4-4e50-874a-406f7294edc1",
+    "foreground": {
+      "anime_id": 10,
+      "generation": 2,
+      "cycle_id": null
+    },
+    "readiness": "ready",
+    "reconciliation": null,
+    "reconciliation_token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "previously_completed": true,
+    "watchlist_completed": true,
+    "origins": [
+      {
+        "history_id": "a157da75-38b4-4e50-874a-406f7294edc1",
+        "anime_id": 10,
+        "state": {
+          "anime_id": 10,
+          "version": 2,
+          "previously_completed": true,
+          "history_before_tracking_unknown": true,
+          "first_completed_at": null,
+          "first_tracked_completed_at": "2026-12-10T23:13:18Z",
+          "tracked_started_count": 1,
+          "tracked_completed_count": 1,
+          "tracked_cancelled_count": 0,
+          "lifetime_completed_count": null,
+          "completed_count_lower_bound": 1,
+          "current": null
+        }
+      }
+    ],
+    "original_evidence": [
+      {
+        "anime_id": 10,
+        "evidence_kind": "watchlist",
+        "original_status": "completed",
+        "original_score": 9,
+        "original_source": "manual",
+        "completion_observed": true,
+        "source_updated_at": "2026-01-01 00:00:00",
+        "captured_at": "2026-12-11 02:13:17.966391+03",
+        "history_id": "a157da75-38b4-4e50-874a-406f7294edc1"
+      }
+    ],
+    "current_legacy": [
+      {
+        "evidence_kind": "watchlist",
+        "anime_id": 10,
+        "status": "completed",
+        "score": 9
+      }
+    ],
+    "cycles": [
+      {
+        "history_id": "a157da75-38b4-4e50-874a-406f7294edc1",
+        "cycle": {
+          "cycle_id": "5f510e64-0ef4-4279-b267-54bf4fd018d3",
+          "anime_id": 10,
+          "status": "completed",
+          "kind": "rewatching",
+          "tracked_start_ordinal": 1,
+          "started_at": "2026-12-10T23:13:17Z",
+          "updated_at": "2026-12-10T23:13:18Z",
+          "ended_at": "2026-12-10T23:13:18Z",
+          "episode": 1,
+          "position_sec": 90,
+          "duration_sec": 100,
+          "voice": null
+        }
+      }
+    ],
+    "totals": {
+      "started": 1,
+      "completed": 1,
+      "cancelled": 0,
+      "open": 0
+    },
+    "component_choices": [],
+    "page": {
+      "limit": 50,
+      "origins_total": 1,
+      "has_more": false,
+      "next": null,
+      "original_evidence_total": 1,
+      "original_evidence_has_more": false,
+      "original_evidence_next": null,
+      "current_legacy_total": 1,
+      "current_legacy_has_more": false,
+      "current_legacy_next": null,
+      "cycles_has_more": false,
+      "cycles_next": null,
+      "choices_has_more": false,
+      "choices_next": null
+    },
+    "selected_origin": null,
+    "catalog": {
+      "anime_id": 10,
+      "title": "Synthetic",
+      "title_ru": null,
+      "title_en": null,
+      "season": "WINTER",
+      "season_year": 2026,
+      "type": "MOVIE"
+    },
+    "requested_catalog_completion": {
+      "type": "MOVIE",
+      "release_status": "FINISHED",
+      "episodes_total": 1,
+      "release_episodes_total": 1
+    }
+  }
+}

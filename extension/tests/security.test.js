@@ -395,6 +395,7 @@ test('public export contains every source and fixture used by release verificati
     'extension/scripts/cws_publish.py',
     'extension/tests/search-resolve.test.js',
     'extension/tests/popup-resume.test.js',
+    'extension/tests/fixtures/history-get-completed.json',
     'extension/tests/watch-history-client.test.js',
     'extension/tests/watch-command-journal.test.js',
     'extension/lib/watch-command-journal.js',
@@ -424,7 +425,7 @@ test('public export contains every source and fixture used by release verificati
     assert.equal(fs.existsSync(path.join(repo, relative)), true, `public source misses ${relative}`);
   }
 
-  assert.equal(listed.size, 70, 'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 71, 'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',

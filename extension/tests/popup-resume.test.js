@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 require('../lib/activity.js');
 
-async function render({ match, records, playing = false, livePlayer = { playing }, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, transition = null, duringLoad = null }) {
+async function render({ match, records, animeFound = true, playing = false, livePlayer = { playing }, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, historyStatus = 200, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function renderResume(force, localOnly = false) {');
   const end = source.indexOf('  if (!syncAccountActive) renderResume(false);', start);
@@ -20,7 +20,7 @@ async function render({ match, records, playing = false, livePlayer = { playing 
   };
   const context = vm.createContext({
     AniRekoActivity: globalThis.AniRekoActivity,
-    animeFound: true,
+    animeFound,
     player: { playing },
     displayPlayer: () => livePlayer,
     displayVoice: () => livePlayer?.voice,
@@ -30,7 +30,7 @@ async function render({ match, records, playing = false, livePlayer = { playing 
     syncAccountActive,
     currentUserId,
     watchProjection,
-    watchHistoryOffline: false,
+    watchHistoryOffline: historyStatus === 0 || historyStatus === 503,
     recognition: { title: 'Naruto' },
     stored: { 'watch-history': { records } },
     dateLocale: 'en-US',
@@ -42,14 +42,15 @@ async function render({ match, records, playing = false, livePlayer = { playing 
     document: { getElementById: (id) => elements[id], createElement: () => ({ textContent: '' }) },
   });
   const renderingHelpers = source.slice(source.indexOf('  const clockTime ='), source.indexOf('  const renderPlaybackProgress ='));
-  vm.runInContext(`${renderingHelpers}\n${source.slice(start, end)}\n globalThis.run = renderResume;`, context);
+  vm.runInContext(`${renderingHelpers}\n${source.slice(start, end)}\n globalThis.run = renderResume;
+    globalThis.readPoint = () => displayedResume;`, context);
   await context.run(false);
   if (transition) {
     context.watchProjection = transition;
     await context.run(false);
     assert.equal(elements['resume-label'].hidden, false);
   }
-  return { ...elements.resume, rowHidden: elements['resume-row'].hidden,
+  return { ...elements.resume, point: context.readPoint(), rowHidden: elements['resume-row'].hidden,
     lastLaunchHidden: elements['last-launch-row'].hidden, lastLaunchPosition: elements['last-launch-position'].textContent,
     lastLaunchMeta: elements['last-launch-meta'].textContent };
 }
@@ -135,6 +136,167 @@ function cycleResumeProjection(status = 'paused') {
 const renderCycleResume = (watchProjection, options = {}) => render({ match: { status: 'ok', animeId: 101 },
   records: { 'naruto::old': history(101, 600) }, bulk: { 101: { episode: 99, position_sec: 900, voice: 'Old cycle' } },
   syncAccountActive: true, watchProjection, ...options });
+
+const workerSource = fs.readFileSync(path.join(__dirname, '..', 'service-worker.js'), 'utf8');
+const toastSource = workerSource.slice(workerSource.indexOf('function watchProjectionPending('),
+  workerSource.indexOf('function confirmedAnimeMatch('));
+
+async function pageToast({ snapshot, pending, records, bulk, userId, animeId }) {
+  const state = { navigationToken: 'navigation', topDocumentId: 'document', match: { status: 'ok', animeId } };
+  const cacheKey = `popup-history:${userId}:${animeId}`;
+  const stored = {
+    'watch-history': { records }, 'auto-mark': true, 'sync-account': { id: userId },
+    'privacy-consent': { version: 1, acceptedAt: 1 }, 'resume-bulk': bulk,
+    [cacheKey]: { snapshot }, parked: pending ? { [`${userId}:${snapshot?.effective_anime_id}`]: true } : {},
+  };
+  let hint;
+  const context = vm.createContext({
+    state,
+    AniRekoActivity, AniRekoWatchCommandJournal: { key: 'journal' }, WATCH_PARKED_KEY: 'parked',
+    RESUME_BULK_KEY: 'resume-bulk', SYNC_ACCOUNT_KEY: 'sync-account',
+    PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1,
+    stateByTab: { 1: state }, confirmedAnimeMatch: match => match?.status === 'ok',
+    popupHistoryKey: (id, anime) => `popup-history:${id}:${anime}`, watchLane: () => null,
+    requireLocalWrite() {}, setSession: async () => {},
+    chrome: { storage: { local: { get: async keys => typeof keys === 'string' ? { [keys]: stored[keys] } : stored } },
+      tabs: { sendMessage: async (_id, message) => { hint = message; } } },
+  });
+  assert.ok(toastSource.includes('async function maybeSendResumeHint'));
+  await vm.runInContext(`${toastSource}\nmaybeSendResumeHint(1, state)`, context);
+  return hint;
+}
+
+function closeMatrixCycle(snapshot, status) {
+  snapshot.origins[0].state.current = null;
+  Object.assign(snapshot.cycles[0].cycle, { status, ended_at: snapshot.cycles[0].cycle.updated_at });
+}
+
+const resumeSnapshotCases = [
+  ['sole paused', null, () => {}, true],
+  ['active foreground', null, s => { s.foreground.cycle_id = s.origins[0].state.current.cycle_id; s.origins[0].state.current.status = 'active'; s.cycles[0].cycle.status = 'active'; }, true],
+  ['completed with no open cycle', null, s => closeMatrixCycle(s, 'completed'), true],
+  ['completed with multiple closed origins', null, s => {
+    closeMatrixCycle(s, 'completed');
+    s.origins.push({ ...s.origins[0], history_id: '44444444-4444-4444-8444-444444444444' });
+    s.page.origins_total = 2;
+  }, true],
+  ['closed without a completed point', 'no-completed-point', s => closeMatrixCycle(s, 'cancelled')],
+  ['no origins or cycles', 'no-completed-point', s => { s.origins = []; s.cycles = []; s.page.origins_total = 0; }],
+  ['not adopted', 'history-not-adopted', s => { s.history_adopted = false; }],
+  ['reconciliation required', 'not-ready', s => { s.readiness = 'reconciliation_required'; }],
+  ['foreground mismatch', 'foreground-mismatch', s => { s.foreground.cycle_id = '99999999-9999-4999-8999-999999999999'; }],
+  ['foreground missing', 'invalid-foreground', s => { delete s.foreground.cycle_id; }],
+  ['active without a foreground', 'ambiguous-open-cycle', s => { s.origins[0].state.current.status = 'active'; }],
+  ['two paused cycles', 'ambiguous-open-cycle', s => {
+    const distinct = structuredClone(s.origins[0]);
+    distinct.history_id = '44444444-4444-4444-8444-444444444444';
+    distinct.state.current.cycle_id = '55555555-5555-4555-8555-555555555555';
+    s.origins.push(distinct);
+    s.page.origins_total = 2;
+  }],
+  ['closed origin page has more', 'incomplete-origins', s => { closeMatrixCycle(s, 'completed'); s.page.has_more = true; }],
+  ['completed history page has more', 'no-completed-point', s => { closeMatrixCycle(s, 'completed'); s.page.cycles_has_more = true; }],
+  ['origins total mismatch', 'incomplete-origins', s => { s.page.origins_total = 2; }],
+  ['pending command', 'pending', () => {}, false, true],
+  ['foreign identity', 'identity-mismatch', s => { s.user_id = 99; }],
+  ['invalid origins list', 'invalid-origins', s => { s.origins = null; }],
+  ['malformed origin', 'invalid-origin', s => { s.origins[0].state.version = -1; }],
+  ['malformed current', 'invalid-current', s => { s.origins[0].state.current.position_sec = '217'; }],
+  ['conflicting duplicate origin', 'conflicting-origin', s => {
+    s.selected_origin = structuredClone(s.origins[0]);
+    ++s.selected_origin.state.version;
+  }],
+  ['zero cycle position', 'zero-position', s => { s.origins[0].state.current.position_sec = 0; }],
+];
+
+test('resume invariant across snapshots, offline replies and source availability', async t => {
+  const userId = 18, animeId = 101;
+  const match = { status: 'ok', animeId };
+  const local = { ...history(animeId, 217), episode: 9, voice: 'AnimeVost', lastWatchedAt: Date.parse('2026-10-01') };
+  const account = { episode: 8, position_sec: 301, duration_sec: 1440, voice: 'Account', watched_at: '2026-10-02T00:00:00Z' };
+  const tuple = point => point == null ? null : [
+    point.episode, point.position, point.voice, Number.isFinite(point.at) ? point.at : null,
+  ];
+  for (const [name, reason, change, hasSitePoint, pending = false] of resumeSnapshotCases) {
+    await t.test(name, async () => {
+      for (const status of [200, 0, 503]) {
+        for (const hasLocal of [false, true]) for (const hasBulk of [false, true]) {
+          const label = `status=${status} browser=${hasLocal} bulk=${hasBulk}`;
+          const { snapshot } = cycleResumeProjection();
+          change(snapshot);
+          // A failed history read supplies no current site snapshot. Browser
+          // history and already-admitted bulk progress are separate inputs.
+          const admittedSnapshot = status === 200 ? snapshot : undefined;
+          const records = hasLocal ? { 'local::9': local } : {};
+          const bulk = hasBulk ? { [animeId]: account } : {};
+          const projection = { snapshot: admittedSnapshot, pending, cachedResumeProgress: bulk[animeId] };
+          const expected = status === 200 && hasSitePoint ? [1, 1371, 'Dream Cast', Date.parse('2026-10-05T12:00:00Z')]
+            : hasBulk ? [8, 301, 'Account', Date.parse(account.watched_at)]
+              : hasLocal ? [9, 217, 'AnimeVost', local.lastWatchedAt] : null;
+          const resolved = AniRekoActivity.resolveResume({ projection, userId, animeId,
+            records: Object.values(records), progress: bulk[animeId] });
+          assert.equal(resolved.cycleReason, status === 200 ? reason : 'history-not-adopted', label);
+          assert.deepEqual(tuple(resolved.point), expected, label);
+          const [popup, toast] = await Promise.all([
+            render({ match, records, bulk, syncAccountActive: true, watchProjection: projection, historyStatus: status }),
+            pageToast({ snapshot: admittedSnapshot, pending, records, bulk: { userId, byAnime: bulk }, userId, animeId }),
+          ]);
+          assert.equal(popup.rowHidden, expected === null, label);
+          assert.deepEqual(tuple(popup.point), expected, label);
+          assert.deepEqual(tuple(toast), expected, label);
+          if (expected) {
+            const [episode, position, voice] = expected;
+            const clock = `${Math.floor(position / 60)}:${String(position % 60).padStart(2, '0')}`;
+            assert.ok(popup.textContent.startsWith(`episodeLabel:${episode} · ${clock} ${voice}`), label);
+          } else {
+            assert.equal(popup.textContent, '', label);
+          }
+        }
+      }
+    });
+  }
+});
+
+test('resume uses the completed point captured from the PHP history GET contract', async () => {
+  const { capture, snapshot } = require('./fixtures/history-get-completed.json');
+  assert.equal(capture.status, 200);
+  const { user_id: userId, requested_anime_id: animeId } = snapshot;
+  const match = { status: 'ok', animeId };
+  const expected = { episode: 1, position: 90, voice: null, at: Date.parse('2026-12-10T23:13:18Z') };
+  const fallback = { ...history(animeId, 217), episode: 9, voice: 'AnimeVost', at: Date.parse('2026-12-04T12:00:00Z') };
+  const records = { 'local::9': { ...fallback, lastWatchedAt: fallback.at } };
+  for (const partial of [false, true]) {
+    const view = structuredClone(snapshot);
+    if (partial) view.page.has_more = true;
+    const [popup, toast] = await Promise.all([
+      render({ match, records, currentUserId: userId, syncAccountActive: true, watchProjection: { snapshot: view } }),
+      pageToast({ snapshot: view, pending: false, records, userId, animeId }),
+    ]);
+    assert.equal(popup.rowHidden, false);
+    const point = partial ? fallback : expected;
+    for (const field of ['episode', 'position', 'voice', 'at']) {
+      assert.equal(popup.point[field], point[field], field);
+      assert.equal(toast[field], point[field], field);
+    }
+    if (partial) assert.match(popup.textContent, /resumeLocalOnly/);
+  }
+});
+
+test('popup without recognized anime clears its resume row', async () => {
+  const popup = await render({ animeFound: false, records: { 'local::9': history(101) } });
+  assert.equal(popup.rowHidden, true);
+  assert.equal(popup.point, null);
+});
+
+test('popup formats finite resume dates as today, yesterday, relative days or calendar dates', async () => {
+  const now = new Date();
+  for (const [days, label] of [[0, 'todayLower'], [1, 'yesterday'], [3, 'daysAgo:3'], [8, null]]) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days, 12);
+    const popup = await render({ match: { status: 'ok', animeId: 101 },
+      records: { 'local::9': { ...history(101), lastWatchedAt: date.getTime() } } });
+    assert.ok(popup.textContent.endsWith(label ?? date.toLocaleDateString('en-US')));
+  }
+});
 
 test('current active and sole paused cycle restore episode, position and voice without borrowing legacy', async () => {
   for (const status of ['active', 'paused']) {
