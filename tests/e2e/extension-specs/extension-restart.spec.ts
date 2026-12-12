@@ -9,7 +9,8 @@ const apiBase = `http://127.0.0.1:${fixturePort}`;
 const siteBase = `http://127.0.0.2:${fixturePort}`;
 
 test('browser restart preserves consent and native host access but clears URL-bearing session state', async () => {
-  test.setTimeout(60_000);
+  // The test includes two real Chromium launches and a clean shutdown on the same profile.
+  test.setTimeout(180_000);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'anireko-extension-restart-'));
   const extensionPath = path.join(root, 'extension');
   const userDataDir = path.join(root, 'profile');

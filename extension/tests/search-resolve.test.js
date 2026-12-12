@@ -7,6 +7,275 @@ const test = require('node:test');
 const extensionDir = path.join(__dirname, '..');
 const serviceWorkerPath = process.env.ANIREKO_SW_UNDER_TEST || path.join(extensionDir, 'service-worker.js');
 
+test('popup history prunes expired and oldest entries across concurrent writes', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const binding = context.captureLocalWrite();
+  const now = Date.now();
+  const entries = Object.fromEntries(Array.from({ length: 100 }, (_, id) => [
+    `popup-history:18:${id + 1}`, { fetchedAt: now - 1000 + id },
+  ]));
+  await storage.local.set({
+    ...entries,
+    'popup-history:19:1': { fetchedAt: now - 25 * 60 * 60_000 },
+    'unrelated-setting': true,
+  });
+  await Promise.all([
+    context.savePopupHistory(binding, 18, 101, {}),
+    context.savePopupHistory(binding, 19, 102, {}),
+  ]);
+  const saved = await storage.local.get(null);
+  assert.equal(Object.keys(saved).filter(key => key.startsWith('popup-history:')).length, 100);
+  for (const key of ['popup-history:19:1', 'popup-history:18:1', 'popup-history:18:2']) {
+    assert.equal(saved[key], undefined);
+  }
+  assert.ok(saved['popup-history:18:101']);
+  assert.ok(saved['popup-history:19:102']);
+  assert.equal(saved['unrelated-setting'], true);
+});
+
+function legacyProgressHistory(count = 1) {
+  return { records: Object.fromEntries(Array.from({ length: count }, (_, index) => [index, {
+    animeId: index + 101, episode: 1, position: 80, duration: 310,
+    watchedSeconds: 100, lastWatchedAt: Date.now() - 1000 - index,
+  }])) };
+}
+
+function popupImportFixture(count = 1) {
+  let userId = 18;
+  let failSecondPreview = false;
+  const requests = [];
+  const { context, storage } = loadServiceWorker({ fetchImpl: async (url, init) => {
+    assert.match(String(url), /progress-import\.php$/);
+    const request = JSON.parse(init.body);
+    requests.push(request);
+    if (failSecondPreview && request.operation === 'preview' && request.positions[0].anime_id === 151) {
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    const result = request.operation === 'preview' ? 'ready' : 'imported';
+    return { ok: true, status: 200, json: async () => ({ user_id: userId,
+      positions: request.positions.map(({ anime_id }) => ({ anime_id, result })) }) };
+  } });
+  const history = legacyProgressHistory(count);
+  context.activeSyncAccount = async () => ({ userId });
+  context.loadHistory = async () => history;
+  return { context, storage, requests, history,
+    rebind(id) { userId = id; }, failPreview(value) { failSecondPreview = value; } };
+}
+
+test('legacy history is never sent to a different account after import or from existing migration markers', async () => {
+  for (const previous of [null, 'legacy-progress-sync-v1', 'legacy-progress-sync-v1:18']) {
+    const fixture = popupImportFixture();
+    const { context, storage, requests, history } = fixture;
+    const binding = context.captureLocalWrite();
+    await storage.local.set({ 'watch-history': history });
+    if (previous) await storage.local.set({ [previous]: { animeIds: [101] } });
+    else {
+      assert.equal((await context.syncStoredPositions(18, binding)).imported, true);
+      assert.equal(requests.length, 2);
+    }
+    fixture.rebind(19);
+    const count = requests.length;
+    const savedHistoryBlocks = [];
+    context.popupTabState = async () => ({ match: { status: 'ok', animeId: 101, exact: true } });
+    context.popupTabExists = async () => true;
+    context.persistPopupTabState = async () => {};
+    context.syncCurrentOrHistoryFromPopup = async (_state, options) => {
+      savedHistoryBlocks.push(options.skipSavedHistory);
+      return {};
+    };
+    await context.syncPopupPositions({ expectedUserId: 19 }, binding);
+    await context.syncPopupCurrent({ expectedUserId: 19, confirmLegacyHistory: true }, binding);
+    assert.equal(requests.length, count);
+    assert.deepEqual(savedHistoryBlocks, [true, true]);
+    assert.deepEqual((await storage.local.get('watch-history'))['watch-history'], history);
+  }
+});
+
+test('legacy title confirmation reserves account A before account B can import it', async () => {
+  const { context, storage, requests, history, rebind } = popupImportFixture();
+  const record = { ...history.records[0], animeId: undefined };
+  history.records = { 'legacy title::1': record };
+  const state = { match: { status: 'ok', animeId: 101, exact: true, title: 'Legacy title' },
+    recognition: { title: 'Legacy title' }, player: { episode: 1, playbackStarted: false } };
+  context.popupTabState = async () => state;
+  context.popupTabExists = async () => true;
+  context.persistPopupTabState = async () => {};
+  context.verifyWatchDocument = async () => false;
+  await context.syncPopupCurrent({ tabId: 1, expectedUserId: 18, confirmLegacyHistory: true });
+  assert.equal(record.animeId, 101);
+  rebind(19);
+  const result = await context.syncStoredPositions(19, context.captureLocalWrite());
+  assert.equal(requests.length, 0);
+  assert.equal(result.blockSavedHistory, true);
+  assert.equal((await storage.local.get('legacy-progress-sync-v1'))['legacy-progress-sync-v1'].userId, 18);
+});
+
+test('a second account waits for the first manual legacy reservation to persist', async () => {
+  const { context, storage, requests, history, rebind } = popupImportFixture();
+  const record = { ...history.records[0], animeId: undefined };
+  history.records = { 'legacy title::1': record };
+  const state = { match: { status: 'ok', animeId: 101, exact: true, title: 'Legacy title' },
+    recognition: { title: 'Legacy title' }, player: { episode: 1, playbackStarted: false } };
+  context.verifyWatchDocument = async () => false;
+  const originalSet = storage.local.set;
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  storage.local.set = async items => {
+    if (items['legacy-progress-sync-v1']?.userId === 18) {
+      entered();
+      await held;
+    }
+    return originalSet(items);
+  };
+
+  const a = context.syncCurrentOrHistoryFromPopup(state, { confirmLegacyHistory: true });
+  await Promise.race([started, a.then(() => assert.fail('Manual confirmation did not reserve the legacy owner'))]);
+  assert.equal(record.animeId, undefined);
+  rebind(19);
+  const b = context.syncStoredPositions(19, context.captureLocalWrite());
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  await a;
+  assert.equal((await b).blockSavedHistory, true);
+  assert.equal(requests.length, 0);
+});
+
+test('a known replacement session cannot show an in-page resume hint from the old binding', async () => {
+  const { context, storage, chrome } = loadServiceWorker({});
+  const messages = [];
+  chrome.tabs.sendMessage = async (_tabId, message) => { messages.push(message); };
+  await storage.local.set({
+    'auto-mark': true, 'sync-account': { id: 18 },
+    'resume-bulk': { userId: 18, byAnime: { 101: { episode: 1, position_sec: 150,
+      duration_sec: 900, watched_at: new Date().toISOString(), voice: 'Account A voice' } } },
+  });
+  const session = id => ({ ok: true, payload: { success: true, user: { id } } });
+  context.noteSessionIdentity(session(18));
+  const state = { navigationToken: 'first-document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
+    match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' } };
+  vm.runInContext('stateByTab', context)[1] = state;
+  const originalSend = chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage = async (id, message, target) => {
+    if (message.type !== 'anireko-detector-status') return originalSend(id, message, target);
+    const current = vm.runInContext('stateByTab', context)[id];
+    return { ok: true, documentUrl: current.pageUrl, documentToken: current.navigationToken, resumeRoute: 0 };
+  };
+  await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
+  assert.equal(messages[0]?.voice, 'Account A voice');
+  context.noteSessionIdentity(session(19));
+  assert.equal(messages[1]?.type, 'anireko-dismiss-resume-hint');
+  assert.equal(messages[1]?.documentToken, 'first-document');
+  assert.equal(state.resumeAtOpen, undefined);
+  const later = { ...state, navigationToken: 'second-document', resumeAtOpen: null };
+  vm.runInContext('stateByTab', context)[1] = later;
+  await context.maybeSendResumeHint(1, later, context.captureLocalWrite());
+  assert.equal(messages.filter(message => message.type === 'anireko-resume-hint').length, 1);
+  assert.equal(later.resumeAtOpen, null);
+
+  await storage.local.set({ 'watch-history': { records: { recent: {
+    animeId: 101, episode: 3, position: 240, duration: 900, lastWatchedAt: Date.now(), voice: 'Browser voice',
+  } } } });
+  const local = { ...later, navigationToken: 'third-document' };
+  vm.runInContext('stateByTab', context)[1] = local;
+  await context.maybeSendResumeHint(1, local, context.captureLocalWrite());
+  assert.equal(messages.at(-1)?.voice, 'Browser voice');
+  assert.equal(local.resumeAtOpen?.userId, null);
+});
+
+test('a restarted worker revokes an account hint stored for the previous session', async () => {
+  const { context, storage, chrome } = loadServiceWorker({});
+  const messages = [];
+  chrome.tabs.sendMessage = async (id, message) => { messages.push([id, message.type, message.documentToken]); };
+  await storage.session.set({ 'tab:31': { resumeAtOpen: { userId: 18, navigationToken: 'account-a-document' } },
+    'tab:32': { resumeAtOpen: { userId: null, navigationToken: 'browser-document' } } });
+  const get = storage.session.get.bind(storage.session);
+  storage.session.get = async keys => structuredClone(await get(keys));
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(messages, [[31, 'anireko-dismiss-resume-hint', 'account-a-document']]);
+  assert.equal((await storage.session.get('tab:31'))['tab:31'].resumeAtOpen, undefined);
+});
+
+test('partial legacy import preserves live success and never repeats committed batches', async () => {
+  const fixture = popupImportFixture(51);
+  const { context, history, requests, storage } = fixture;
+  const binding = context.captureLocalWrite();
+  context.syncPopupCurrent = async () => ({ ok: true, status: 200, payload: { progressSynced: true } });
+  fixture.failPreview(true);
+  const partial = await context.syncPopupPositions({ expectedUserId: 18 }, binding);
+  assert.equal(partial.payload.progressSynced, true);
+  assert.equal(partial.payload.legacyImport.imported, true);
+  assert.equal(partial.payload.legacyImport.failed, true);
+  assert.equal((await storage.local.get('legacy-progress-sync-v1'))['legacy-progress-sync-v1'].animeIds.length, 50);
+  assert.deepEqual(requests.map(row => [row.operation, row.positions.length]), [['preview', 50], ['apply', 50], ['preview', 1]]);
+  fixture.rebind(19);
+  await context.syncPopupPositions({ expectedUserId: 19 }, binding);
+  assert.equal(requests.length, 3);
+  fixture.rebind(18);
+  await new Promise(resolve => setTimeout(resolve, 2));
+  history.records[50].lastWatchedAt = Date.now();
+  history.records[50].position = 190;
+  fixture.failPreview(false);
+  await context.syncPopupPositions({ expectedUserId: 18 }, binding);
+  assert.deepEqual(requests.slice(3).map(row => [row.operation, ...row.positions.map(item => item.anime_id)]),
+    [['preview', 151], ['apply', 151]]);
+  assert.equal(requests.at(-1).positions[0].position_sec, 80);
+});
+
+test('an incomplete legacy marker with no saved batch cannot re-collect browser history', async () => {
+  const { context, storage, requests } = popupImportFixture();
+  await storage.local.set({
+    'legacy-progress-sync-v1': { userId: 18, startedAt: Date.now() - 2000, complete: false, animeIds: [42] },
+  });
+  const result = await context.syncStoredPositions(18, context.captureLocalWrite());
+  assert.equal(result.blockSavedHistory, true);
+  assert.equal(requests.length, 0);
+});
+
+test('successful import does not turn a current conflict into success', async () => {
+  for (const current of [
+    { ok: false, status: 409, payload: { error: 'conflict' } },
+    { ok: true, status: 200, payload: { writeFailed: true, writeStatus: 409 } },
+  ]) {
+    const { context, requests } = popupImportFixture();
+    context.syncPopupCurrent = async () => current;
+    const result = await context.syncPopupPositions({ expectedUserId: 18 }, context.captureLocalWrite());
+    assert.equal(result.ok, current.ok);
+    assert.equal(result.status, current.status);
+    for (const [key, value] of Object.entries(current.payload)) assert.equal(result.payload[key], value);
+    assert.equal(result.payload.legacyImport.imported, true);
+    assert.equal(result.payload.legacyImport.failed, false);
+    assert.equal(requests.filter(row => row.operation === 'apply').length, 1);
+  }
+});
+
+test('popup history eviction cannot recreate a snapshot invalidated by a later write', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const binding = context.captureLocalWrite();
+  const get = storage.local.get;
+  let release;
+  let reportRead;
+  const held = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { reportRead = resolve; });
+  storage.local.get = async keys => {
+    if (keys === null) {
+      reportRead();
+      await held;
+    }
+    return get(keys);
+  };
+  const save = context.savePopupHistory(binding, 18, 101, {});
+  await started;
+  try {
+    await context.removeLocal(binding, 'popup-history:18:101');
+  } finally {
+    release();
+    await save;
+  }
+  assert.equal((await get('popup-history:18:101'))['popup-history:18:101'], undefined);
+});
+
 test('playback account checks reuse the session while explicit checks force one refresh', async () => {
   let requests = 0;
   const { context, storage } = loadServiceWorker({
@@ -64,7 +333,7 @@ test('late cold history hydration cannot discard another tab’s locally saved p
   assert.equal(history.records['second tab::1']?.position, 42);
 });
 
-function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621-test') {
+function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621-test', selectedOptions = []) {
   const listeners=new Map(), sent=[];let selected='Серия 1', playerVideos=[];
   function video(src,inside) {const handlers=new Map();return {tagName:'VIDEO',isConnected:true,src,currentSrc:src,
     readyState:4,currentTime:100,duration:1000,paused:false,ended:false,seeking:false,muted:false,volume:1,
@@ -75,6 +344,7 @@ function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621
   const document={documentElement:{},title:'',readyState:'complete',
     addEventListener(type,fn){const list=listeners.get(type)||[];list.push(fn);listeners.set(type,list);},
     querySelectorAll(selector){if(selector==='#player video')return playerVideos;if(selector==='video')return [old,next];
+      if(selector==='select')return selectedOptions.map(textContent => ({ selectedOptions: [{ textContent }] }));
       if(selector==='#player .pjs-player-active-pl')return [{textContent:selected}];return [];},
     querySelector(selector){return selector==='#player video'?playerVideos[0]||null:selector==='video'?old:null;}};
   const window={addEventListener(){},navigation:{addEventListener(){}}};window.top=window;
@@ -85,9 +355,22 @@ function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621
   for(const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(extensionDir,file),'utf8'),context,{filename:file});
   return {old,next,url,sent,proof(n){for(const fn of listeners.get('anireko-dreamcast-prototype')||[])fn({detail:JSON.stringify({episode:n})});},
+    episode(detail){for(const fn of listeners.get('episodeChange')||[])fn({detail});},
     replace(){old.isConnected=false;next.inside=true;next.paused=true;playerVideos=[next];selected='Серия 2';},
     progress(){return sent.filter(m=>m.type==='player-progress');}};
 }
+
+test('player messages skip invalid episode labels and preserve valid episode evidence', () => {
+  const withValidLabel = dreamCastSensorFixture('https://player.example/watch', ['Episode 0', 'Серия 5000']);
+  withValidLabel.old.emit('play');
+  assert.equal(withValidLabel.progress().at(-1).episode, 5000);
+
+  const withPlayerUrl = dreamCastSensorFixture('https://player.example/watch?episode=7', ['Episode 5001']);
+  withPlayerUrl.old.emit('play');
+  assert.equal(withPlayerUrl.progress().at(-1).episode, 7);
+  withPlayerUrl.episode({ episodeNumber: 'Episode 9999', episode: 8 });
+  assert.equal(withPlayerUrl.progress().at(-1).episode, 8);
+});
 
 test('ordinary player reports a new media generation when the same element switches source', () => {
   const sensor = dreamCastSensorFixture('https://player.example/watch');
@@ -3923,9 +4206,10 @@ test('guest session refresh keeps local clear available in the actual popup acco
     document: { getElementById(id) { if (!elements.has(id)) elements.set(id, {}); return elements.get(id); } },
     siteBase: 'https://anireko.com', siteLocale: 'ru', stored: {}, SYNC_ACCOUNT_KEY: 'sync-account',
     autoMarkToggle: {}, syncAccountActive: false, currentUserId: null, t: (key) => key,
-    localWriteRevision: runtime.payload.localWriteRevision, accountActivityEpoch: 0,
+    localWriteRevision: runtime.payload.localWriteRevision, accountActivityEpoch: 0, sessionEpoch: 0,
     PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1, setSyncPrompt: () => {}, DEEP_LINK_SIGN_IN: '/extension#anireko-login',
-    chrome: { storage: { local: { get: async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 } }) } } },
+    chrome: { storage: { local: { get: async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 } }) } },
+      runtime: { sendMessage: message => context.handlePopupRequest(message) } },
     requestBackground: (type) => context.handlePopupRequest({ type, expectedRevision: popup.localWriteRevision }),
   });
   const source = fs.readFileSync(path.join(extensionDir, 'popup.js'), 'utf8');
@@ -5723,7 +6007,8 @@ test('manual sync imports eligible local progress for the bound account without 
   assert.equal(calls.length, 0);
   account = 18;
   const result = await send(sync);
-  assert.equal(result.payload.progressSynced, true);
+  assert.equal(result.payload.legacyImport.imported, true);
+  assert.equal(result.payload.legacyImport.failed, false);
   assert.deepEqual(calls.map(call => call.operation), ['preview', 'apply']);
   assert.deepEqual(calls[0].positions, [
     { anime_id: 42, observed_at_ms: now - 1000 }, { anime_id: 51, observed_at_ms: now - 2000 },
@@ -5793,4 +6078,206 @@ test('switching tabs persists accumulated local activity once without contacting
   assert.equal(snapshots.length, 4, 'closing a background tab also checkpoints');
   assert.equal(Object.values(snapshots[3].days)[0].watchedSeconds, 25);
   assert.deepEqual(calls, []);
+});
+
+test('history authorization denial after worker restart retires cached account resume', async () => {
+  for (const status of [401, 403, 503]) {
+    const { context, storage, chrome } = loadServiceWorker({
+      historyFetchImpl: async () => ({ status, ok: false, json: async () => ({}) }),
+      fetchImpl: async () => { throw new Error('unexpected_session_request'); },
+    });
+    const restore = context.activeSyncAccount;
+    const { state, send } = prepareController(context, chrome);
+    context.activeSyncAccount = restore;
+    await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+    await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+    await storage.local.set({ 'resume-bulk': { userId: 18, byAnime: {
+      101: { episode: 2, position_sec: 150, duration_sec: 900, voice: null, watched_at: new Date().toISOString() },
+    } } });
+    const { localWriteRevision } = (await context.handlePopupRequest({ type: 'popup-runtime-info' })).payload;
+    const result = await send({ type: 'popup-watch-history', tabId: 71, expectedRevision: localWriteRevision, refresh: true });
+    assert.equal(result.status, status);
+    assert.equal(result.payload?.cachedResumeProgress?.position_sec, status === 503 ? 150 : undefined);
+    const saved = await storage.session.get('popup-session-info-v1');
+    assert.equal(saved['popup-session-info-v1']?.user.id, status === 503 ? 18 : undefined);
+    const hints = [];
+    chrome.tabs.sendMessage = async (_id, message) => {
+      if (message.type === 'anireko-detector-status') return { ok: true, documentUrl: state.pageUrl,
+        documentToken: state.navigationToken, resumeRoute: 0 };
+      hints.push(message);
+    };
+    await context.maybeSendResumeHint(71, state, context.captureLocalWrite());
+    assert.equal(hints.some(message => message.type === 'anireko-resume-hint'), status === 503);
+  }
+});
+
+test('a late history denial cannot retire a renewed session for the same account', async () => {
+  let entered, finish;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { finish = resolve; });
+  const { context, storage, chrome } = loadServiceWorker({
+    historyFetchImpl: async () => { entered(); await held; return { status: 401, ok: false, json: async () => ({}) }; },
+    fetchImpl: async () => { throw new Error('unexpected_session_request'); },
+  });
+  const restore = context.activeSyncAccount;
+  const { send } = prepareController(context, chrome);
+  context.activeSyncAccount = restore;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const { localWriteRevision } = (await context.handlePopupRequest({ type: 'popup-runtime-info' })).payload;
+  const pending = send({ type: 'popup-watch-history', tabId: 71, expectedRevision: localWriteRevision, refresh: true });
+  await started;
+  const renewed = { ok: true, payload: { success: true, user: { id: 18 } } };
+  context.noteSessionIdentity(renewed);
+  finish();
+  assert.equal((await pending).status, 503);
+  assert.equal(await context.currentSessionInfo(), renewed);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'].user.id, 18);
+});
+
+test('journal history denial retires restored authorization without releasing acknowledged progress', async () => {
+  const calls = [];
+  const snapshot = controllerSnapshot(true);
+  const subject = loadServiceWorker({ historyFetchImpl: async (_url, options) => {
+    calls.push(options.method ?? 'GET');
+    if (options.method === 'POST') return { ok: true, status: 200, json: async () => ({
+      history_id: controllerHistoryId, anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state,
+    }) };
+    return { ok: false, status: 401, json: async () => ({}) };
+  } });
+  const { context, storage, chrome } = subject;
+  const restore = context.activeSyncAccount;
+  const { state, send } = prepareController(context, chrome);
+  const commandId = await admitAcknowledgedControllerProgress(context);
+  const journalKey = 'watch-command-pending-v1';
+  const original = JSON.parse(JSON.stringify((await storage.local.get(journalKey))[journalKey]));
+  assert.equal(original.acknowledged, true);
+  assert.equal(original.request.command_id, commandId);
+  context.activeSyncAccount = restore;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 },
+    'resume-bulk': { userId: 18, byAnime: { 101: { episode: 2, position_sec: 150,
+      duration_sec: 900, voice: null, watched_at: new Date().toISOString() } } },
+  });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const revision = context.captureLocalWrite().revision;
+  const result = await send({ type: 'popup-watch-history', tabId: 71, expectedRevision: revision, refresh: true });
+  assert.equal(result.status, 401);
+  assert.equal(result.payload?.cachedResumeProgress, undefined);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'], undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify((await storage.local.get(journalKey))[journalKey])), original);
+  assert.deepEqual(calls, ['POST', 'GET']);
+  const hints = [];
+  chrome.tabs.sendMessage = async (_id, message) => { hints.push(message); };
+  await context.maybeSendResumeHint(71, state, context.captureLocalWrite());
+  assert.equal(hints.some(message => message.type === 'anireko-resume-hint'), false);
+});
+
+test('authorization denial on a direct history alias also retires the captured session', async () => {
+  const first = repairSnapshot([repairRow(101, 101, 1)], true);
+  const urls = [];
+  const subject = loadServiceWorker({ historyFetchImpl: async url => {
+    urls.push(new URL(url));
+    return urls.length === 1 ? { ok: true, status: 200, json: async () => first }
+      : { ok: false, status: 403, json: async () => ({}) };
+  } });
+  const { context, storage, chrome } = subject;
+  const restore = context.activeSyncAccount;
+  const { send } = prepareController(context, chrome);
+  context.activeSyncAccount = restore;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const result = await send({ type: 'popup-watch-history', tabId: 71,
+    expectedRevision: context.captureLocalWrite().revision, refresh: true });
+  assert.equal(urls.length, 2);
+  assert.equal(urls[1].searchParams.has('page'), true);
+  assert.equal(result.status, 403);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'], undefined);
+});
+
+test('foreign hint revocation checks tabs restored while session storage is pending', async () => {
+  const { context, storage, chrome } = loadServiceWorker({});
+  const messages = [];
+  chrome.tabs.sendMessage = async (id, message) => { messages.push([id, message.documentToken]); };
+  const old = token => ({ resumeAtOpen: { userId: 18, navigationToken: token } });
+  const active = { resumeAtOpen: { userId: 19, navigationToken: 'new-document' } };
+  const get = storage.session.get.bind(storage.session);
+  let release;
+  storage.session.get = keys => keys === null ? new Promise(resolve => { release = resolve; }) : get(keys);
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  const tabs = vm.runInContext('stateByTab', context);
+  tabs[31] = old('restored-document');
+  tabs[32] = active;
+  release({ 'tab:31': old('restored-document'), 'tab:32': old('old-document') });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tabs[31].resumeAtOpen, undefined);
+  assert.equal(tabs[32], active);
+  assert.equal(active.resumeAtOpen.userId, 19);
+  assert.deepEqual(messages, [[31, 'restored-document'], [32, 'old-document']]);
+});
+
+test('history denial makes the next popup session read discover the replacement immediately', async () => {
+  let sessionReads = 0;
+  const { context, storage, chrome } = loadServiceWorker({
+    historyFetchImpl: async () => ({ status: 401, ok: false, json: async () => ({}) }),
+    fetchImpl: async url => {
+      assert.match(url, /session-info\.php/);
+      sessionReads++;
+      return { status: 200, ok: true, json: async () => ({ success: true, user: { id: 19, name: 'Replacement' } }) };
+    },
+  });
+  const active = context.activeSyncAccount;
+  const { send } = prepareController(context, chrome);
+  context.activeSyncAccount = active;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const initial = await send({ type: 'popup-runtime-info' });
+  assert.equal((await send({ type: 'popup-watch-history', tabId: 71,
+    expectedRevision: initial.payload.localWriteRevision, refresh: true })).status, 401);
+  assert.equal(sessionReads, 0);
+  const reopened = await send({ type: 'popup-session-info' });
+  assert.equal(reopened.payload?.user?.id, 19);
+  assert.equal(sessionReads, 1);
+  assert.notEqual(reopened.payload.localWriteRevision, initial.payload.localWriteRevision);
+});
+
+test('persisted foreign hint scrub cannot overwrite a tab write during its read', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const key = 'tab:31';
+  const old = { navigationToken: 'old', resumeAtOpen: { userId: 18, navigationToken: 'old' } };
+  const newer = { navigationToken: 'new', resumeAtOpen: { userId: 19, navigationToken: 'new' } };
+  await storage.session.set({ [key]: old });
+  const get = storage.session.get.bind(storage.session);
+  let held = false, release, begin;
+  const started = new Promise(resolve => { begin = resolve; });
+  storage.session.get = async keys => {
+    const data = structuredClone(await get(keys));
+    if (keys !== key || held) return data;
+    held = true;
+    return new Promise(resolve => {
+      release = () => resolve(data);
+      begin();
+    });
+  };
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  await started;
+  await context.setSession(context.captureLocalWrite(), { [key]: newer });
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await get(key))[key], newer);
+});
+
+test('a late tab writer cannot restore foreign resume after the first observed identity', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const key = 'tab:31';
+  const state = { navigationToken: 'doc', resumeAtOpen: { userId: 18, navigationToken: 'doc' } };
+  await storage.session.set({ [key]: structuredClone(state) });
+  const heldState = structuredClone(state);
+  const oldBinding = context.captureLocalWrite();
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  await new Promise(resolve => setImmediate(resolve));
+  heldState.player = { episode: 3 };
+  await context.setSession(oldBinding, { [key]: heldState });
+  const saved = (await storage.session.get(key))[key];
+  assert.equal(saved.player.episode, 3);
+  assert.equal(saved.resumeAtOpen, undefined);
 });

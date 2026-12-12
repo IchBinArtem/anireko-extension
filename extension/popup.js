@@ -38,6 +38,14 @@
   // viewing data, so it lives in this extension page's localStorage and is
   // applied synchronously before any await to avoid a layout flash.
   const LAYOUT_KEY = 'anireko-popup-layout';
+  const settingsRefreshKey = 'anireko-settings-player-refresh';
+  const settingsRefreshLifetime = 30_000;
+  let pendingSettingsRefresh = null;
+  try {
+    const saved = sessionStorage.getItem(settingsRefreshKey);
+    sessionStorage.removeItem(settingsRefreshKey);
+    if (saved) pendingSettingsRefresh = JSON.parse(saved);
+  } catch { /* settings can still be opened normally */ }
   const layout = (() => {
     try {
       const value = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}');
@@ -48,6 +56,7 @@
     const toggles = toggleIds.map(id => document.getElementById(id));
     const container = document.getElementById(containerId);
     let open = preference && typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
+    let toggled = false;
     const apply = () => {
       if (open) container.classList.remove('collapsed');
       else container.classList.add('collapsed');
@@ -63,9 +72,16 @@
       if (open) container.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
     };
     apply();
-    for (const toggle of toggles) toggle.addEventListener('click', () => setOpen(!open, true));
+    for (const toggle of toggles) toggle.addEventListener('click', () => {
+      toggled = true;
+      setOpen(!open, true);
+    });
     // Reveal without persisting: used when a panel holds something actionable.
-    return { reveal() { setOpen(true, false); } };
+    return {
+      reveal() { setOpen(true, false); },
+      restore() { if (!toggled) { open = true; apply(); } },
+      isOpen() { return open; },
+    };
   }
   bindDisclosure(['activity-toggle'], 'stats-card', 'activity', false);
   const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', null, false);
@@ -78,6 +94,13 @@
   const saveLayout = () => {
     try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* view state only */ }
   };
+  if (Object.hasOwn(layout, 'syncPromptDetail')) {
+    if (typeof layout.syncPromptDetail === 'string' && layout.syncPromptAnswered !== true) {
+      layout.syncPromptPending = true;
+    }
+    delete layout.syncPromptDetail;
+    saveLayout();
+  }
   const syncPromptEnable = document.getElementById('sync-prompt-enable');
   let syncPromptAction = null;
   function setSyncPrompt(detail, onEnable = null) {
@@ -88,22 +111,24 @@
     root.classList[detail ? 'add' : 'remove']('prompt-mode');
     syncPromptAction = onEnable;
     syncPromptEnable.disabled = !onEnable;
-    const remembered = detail || undefined;
-    if (layout.syncPromptDetail !== remembered) {
-      if (remembered) layout.syncPromptDetail = remembered;
-      else delete layout.syncPromptDetail;
+    const pending = Boolean(detail);
+    if (Boolean(layout.syncPromptPending) !== pending) {
+      if (pending) layout.syncPromptPending = true;
+      else delete layout.syncPromptPending;
       saveLayout();
     }
   }
   // Pages without a recognised anime never contact the account, so a
   // remembered question is only hidden there, not forgotten.
   function hideSyncPromptView() {
+    syncPromptAction = null;
+    syncPromptEnable.disabled = true;
     document.getElementById('sync-prompt').hidden = true;
     document.getElementById('popup-root').classList.remove('prompt-mode');
   }
   function rememberSyncPromptAnswered() {
     layout.syncPromptAnswered = true;
-    delete layout.syncPromptDetail;
+    delete layout.syncPromptPending;
     saveLayout();
   }
   syncPromptEnable.addEventListener('click', () => { void syncPromptAction?.(); });
@@ -111,8 +136,8 @@
     rememberSyncPromptAnswered();
     setSyncPrompt(null);
   });
-  if (layout.syncPromptAnswered !== true && typeof layout.syncPromptDetail === 'string') {
-    setSyncPrompt(layout.syncPromptDetail);
+  if (layout.syncPromptPending === true && layout.syncPromptAnswered !== true) {
+    setSyncPrompt(t('syncPromptPendingDetail'));
   }
   const clockTime = (seconds) => {
     const value = Math.max(0, Math.round(seconds));
@@ -214,8 +239,19 @@
       if (detectorConnected) detectorDocumentToken = reply.documentToken;
     } catch { /* no receiver, revoked access, or an invalidated old context */ }
   }
+  let settingsRefreshPage = null;
+  if (detectorConnected) {
+    try {
+      // Scope restoration to the exact SPA route without storing its URL in the popup.
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(tab.url));
+      settingsRefreshPage = Array.from(new Uint8Array(digest));
+    } catch { /* settings can still be opened normally */ }
+  }
   const sessionStored = key ? await chrome.storage.session.get(key) : {};
   const state = sessionStored[key];
+  const settingsRefreshContext = () => settingsRefreshPage && state?.navigationToken === detectorDocumentToken
+    && state.pageUrl === tab.url && localWriteRevision
+    ? JSON.stringify([tab.id, detectorDocumentToken, localWriteRevision, settingsRefreshPage]) : null;
   const displayPlayer = (value) => value?.displayPlayer || value?.player;
   const displayVoice = (value) => value?.displayPlayer
     ? value.displayPlayer.voice
@@ -253,6 +289,16 @@
       if (pauseSessionStateReload) return;
       const nextState = changes[key].newValue;
       if (displayFingerprint(nextState) !== initialDisplayFingerprint) {
+        // Player changes still refresh the data. Carry the open panel only to
+        // the next load of this popup for the same tab, document and account revision.
+        try {
+          sessionStorage.removeItem(settingsRefreshKey);
+          const context = settingsRefreshContext();
+          if (context && settingsDisclosure.isOpen()
+            && nextState.navigationToken === state.navigationToken && nextState.pageUrl === state.pageUrl) {
+            sessionStorage.setItem(settingsRefreshKey, JSON.stringify({ context, at: Date.now() }));
+          }
+        } catch { /* leave settings closed on the next load */ }
         location.reload();
         return;
       }
@@ -364,6 +410,7 @@
     try {
       const response = await requestBackground('popup-delete-local-data');
       if (!response?.ok) throw new Error('local_clear_failed');
+      localStorage.removeItem(LAYOUT_KEY);
       location.reload();
     } catch {
       deleteLocalDataButton.textContent = t('syncFailed');
@@ -381,7 +428,17 @@
   autoMarkToggle.checked = false;
   document.getElementById('resume-sync').disabled = true;
   let syncAccountActive = false;
+  let watchHistoryAuthDenied = false;
   let currentUserId = null;
+  let sessionEpoch = 0;
+  chrome.storage.onChanged.addListener((changes, area) => {
+    const change = area === 'session' ? changes['popup-session-info-v1'] : null;
+    const previousId = change?.oldValue?.user?.id;
+    if (!Number.isSafeInteger(previousId) || previousId === change.newValue?.user?.id) return;
+    sessionEpoch++;
+    if (currentUserId === previousId) void retirePopupResumeAccount().catch(() => {});
+  });
+  let showSyncDisabled = () => {};
 
   async function renderAccount() {
     const requestedEpoch = accountActivityEpoch;
@@ -400,11 +457,17 @@
       syncStatusAction.textContent = t(key === 'watchSaveAccountChanged' ? 'syncStatusSwitchAccount' : 'syncStatusEnable');
       syncStatus.hidden = false;
     };
+    showSyncDisabled = () => {
+      chip.classList.remove('sync-on');
+      chip.title = t('syncStatusOff');
+      showSyncStatus('off', 'syncStatusOff');
+    };
     // AniReko signs in through a modal; the site opens it for this marker.
     const loginHref = `${siteBase}/${siteLocale}${DEEP_LINK_SIGN_IN}`;
     login.href = loginHref;
     headerLogin.href = loginHref;
     let needsSignIn = false;
+    let revisionReceived = false;
     try {
       // Startup detector awaits precede our preference listener. Reconcile the
       // small permission snapshot before account I/O; later changes use epoch.
@@ -415,13 +478,28 @@
         renderPageUnavailable('consentRequiredTitle', 'syncOffUntilConsent');
         return;
       }
-      const response = await requestBackground('popup-session-info');
+      const readSession = () => chrome.runtime.sendMessage({ type: 'popup-session-info' });
+      let requestedSessionEpoch = sessionEpoch;
+      let response = await readSession();
       if (accountActivityEpoch !== requestedEpoch) return;
+      if (sessionEpoch !== requestedSessionEpoch) {
+        requestedSessionEpoch = sessionEpoch;
+        response = await readSession();
+        if (accountActivityEpoch !== requestedEpoch) return;
+        if (sessionEpoch !== requestedSessionEpoch) response = null;
+      }
       const payload = response?.payload;
       // This background-owned capability also covers local controls for guests;
       // a 401 account response must not strand clear behind the old account epoch.
       if (typeof payload?.localWriteRevision === 'string') {
+        revisionReceived = true;
         localWriteRevision = payload.localWriteRevision;
+        const context = settingsRefreshContext();
+        const age = Date.now() - pendingSettingsRefresh?.at;
+        if (context && pendingSettingsRefresh?.context === context && age >= 0 && age < settingsRefreshLifetime
+          && (response.status === 401 || (response.ok && payload.success))) {
+          settingsDisclosure.restore();
+        }
       }
       needsSignIn = response?.status === 401 || (response?.ok && payload && !payload.user);
       if (response?.ok && payload?.success && payload.user) {
@@ -469,7 +547,7 @@
             return true;
           } finally {
             syncWriting = false;
-            for (const control of syncControls()) control.disabled = false;
+            for (const control of syncControls()) control.disabled = syncToggleUnavailable;
           }
         }
         syncStatusAction.addEventListener('click', async () => {
@@ -483,6 +561,7 @@
               }
             });
         } else setSyncPrompt(null);
+        syncToggleUnavailable = false;
         autoMarkToggle.disabled = false;
         autoMarkToggle.checked = syncAccountActive;
         if (!sameAccount) {
@@ -502,19 +581,28 @@
               syncAccountActive = false;
               syncButton.disabled = true;
               rememberSyncPromptAnswered();
-              chip.classList.remove('sync-on');
-              showSyncStatus('off', 'syncStatusOff');
+              showSyncDisabled();
+              await renderResume(false, true);
               return;
             }
             if (!(await enableSync(false))) autoMarkToggle.checked = false;
           } catch {
             autoMarkToggle.checked = previouslyActive;
             syncFailedNotice();
-          } finally { autoMarkToggle.disabled = false; }
+          } finally { autoMarkToggle.disabled = syncToggleUnavailable; }
         });
         return;
       }
-    } catch { /* offline / API error — treat as not connected */ }
+    } catch { /* offline / API error: keep account controls inactive */ }
+    finally {
+      if (!revisionReceived) {
+        const previousRevision = localWriteRevision;
+        const runtime = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).catch(() => null);
+        if (localWriteRevision === previousRevision && typeof runtime?.payload?.localWriteRevision === 'string') {
+          localWriteRevision = runtime.payload.localWriteRevision;
+        }
+      }
+    }
     setSyncPrompt(null);
     label.textContent = t('authorizationViaSite');
     login.hidden = !needsSignIn;
@@ -696,6 +784,7 @@
     statsInitialized = true;
   }
 
+  let syncToggleUnavailable = true;
   const reportSection = document.getElementById('not-found-report');
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || ![SYNC_ACCOUNT_KEY, PRIVACY_CONSENT_KEY, 'auto-mark'].some(key => Object.hasOwn(changes, key))) return;
@@ -711,7 +800,41 @@
     document.getElementById('resume-sync').disabled = true;
     document.getElementById('resume-sync').dataset.accountAllowed = '0';
     autoMarkToggle.checked = false;
-    autoMarkToggle.disabled = true;
+    if (Object.hasOwn(changes, SYNC_ACCOUNT_KEY)) {
+      syncToggleUnavailable ||= Number(changes[SYNC_ACCOUNT_KEY].newValue?.id) !== currentUserId;
+    }
+    if (Object.hasOwn(changes, PRIVACY_CONSENT_KEY)) {
+      const permission = changes[PRIVACY_CONSENT_KEY].newValue;
+      syncToggleUnavailable ||= permission?.version !== PRIVACY_CONSENT_VERSION
+        || !Number.isFinite(permission.acceptedAt);
+    }
+    if (syncToggleUnavailable) autoMarkToggle.disabled = true;
+    else if (changes['auto-mark']?.newValue === false) {
+      showSyncDisabled();
+      void renderResume(false, true).catch(() => {});
+      const epoch = accountActivityEpoch;
+      const revision = localWriteRevision;
+      const statusAction = document.getElementById('sync-status-action');
+      autoMarkToggle.disabled = statusAction.disabled = true;
+      // Another popup can disable sync and rotate the write revision. Use the
+      // same read-only handshake as initial popup startup before enabling writes.
+      void (async () => {
+        const current = () => epoch === accountActivityEpoch && !syncToggleUnavailable;
+        // The storage event can arrive before the worker reopens its write barrier.
+        for (let attempt = 0; attempt < 20 && current(); attempt++) {
+          const response = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).catch(() => null);
+          if (!current()) return;
+          const freshRevision = response?.ok && response.payload?.localWriteRevision;
+          if (typeof freshRevision === 'string' && freshRevision) {
+            if (revision === localWriteRevision) localWriteRevision = freshRevision;
+            autoMarkToggle.disabled = statusAction.disabled = false;
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (current()) location.reload();
+      })();
+    }
     if (statsInitialized) renderStats(stored['watch-history']);
   });
 
@@ -1111,6 +1234,57 @@
   const watchFeedback = document.getElementById('watch-feedback');
   const watchActions = document.getElementById('watch-actions');
   let watchCycleRenderVersion = 0;
+  async function retirePopupResumeAccount() {
+    if (!Number.isSafeInteger(currentUserId)) return;
+    currentUserId = null;
+    syncAccountActive = false;
+    watchHistoryAuthDenied = true;
+    const epoch = ++accountActivityEpoch;
+    accountActivityCache = null;
+    watchProjection = null;
+    watchHistoryOffline = false;
+    watchCard.hidden = true;
+    watchActions.replaceChildren();
+    set('watch-completion', '');
+    set('watch-current', '');
+    set('watch-feedback', '');
+    const syncButton = document.getElementById('resume-sync');
+    syncButton.disabled = true;
+    syncButton.dataset.accountAllowed = '0';
+    autoMarkToggle.checked = false;
+    autoMarkToggle.disabled = true;
+    syncToggleUnavailable = true;
+    // Keep only the generic pending question for a reload during a session check.
+    hideSyncPromptView();
+    const chip = document.getElementById('account-chip');
+    chip.hidden = true;
+    chip.title = '';
+    chip.classList.remove('sync-on', 'sync-unsaved');
+    set('account-chip-name', '');
+    set('account-avatar', '');
+    document.getElementById('account-label').replaceChildren(t('authorizationViaSite'));
+    document.getElementById('account-login').hidden = false;
+    document.getElementById('header-login').hidden = false;
+    document.getElementById('account-warning').hidden = true;
+    set('account-warning', '');
+    const taste = document.getElementById('taste-match');
+    taste.hidden = true;
+    taste.replaceChildren();
+    taste.removeAttribute?.('href');
+    const status = document.getElementById('sync-status');
+    status.className = 'sync-status';
+    status.title = '';
+    status.hidden = false;
+    set('sync-status-text', t('watchSaveSignIn'));
+    document.getElementById('sync-status-action').hidden = true;
+    renderStats(stored['watch-history']);
+    await renderResume(false, true);
+    const runtime = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).catch(() => null);
+    if (accountActivityEpoch === epoch && typeof runtime?.payload?.localWriteRevision === 'string') {
+      localWriteRevision = runtime.payload.localWriteRevision;
+    }
+  }
+
   async function renderWatchCycle(refresh = false, historyReadFailed = false) {
     if (!matchConfirmed || !syncAccountActive) return;
     const renderVersion = ++watchCycleRenderVersion;
@@ -1134,6 +1308,10 @@
       const response = historyReadFailed ? { status: 503 }
         : await requestBackground('popup-watch-history', { tabId: tab?.id, refresh }).catch(() => ({ status: 0 }));
       if (!canPublish()) return;
+      if (response?.payload?.error === 'history_auth_denied' || response?.payload?.error === 'write_binding_changed') {
+        await retirePopupResumeAccount();
+        return;
+      }
       watchHistoryOffline = response?.status === 503 || response?.status === 0;
       if (watchHistoryOffline) cachedResumeProgress = response?.payload?.cachedResumeProgress;
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
@@ -1383,7 +1561,7 @@
         if (completed && completed.at > (resume?.at || 0)) resume = completed;
       }
     }
-    if (!playing) {
+    if (!playing || ((localOnly || watchHistoryAuthDenied) && !syncAccountActive && !resume)) {
       const projection = !localOnly && syncAccountActive && !watchHistoryOffline ? watchProjection : null;
       let progress = !localOnly && syncAccountActive ? watchProjection?.cachedResumeProgress : null;
       if (confirmedAnimeId !== null && projection?.snapshot?.history_adopted === false) {
@@ -1474,6 +1652,8 @@
         if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
         historyRefreshed = currentResponse?.payload?.historyRefreshed === true;
         historyReadFailed = currentResponse?.payload?.historyReadFailed === true;
+        const legacyImport = currentResponse?.payload?.legacyImport;
+        refreshLegacyBulk = legacyImport?.imported === true;
         if (!currentResponse?.ok) {
           syncButton.textContent = currentResponse?.payload?.error === 'anime_match_required'
             ? t('chooseAnimeBeforeSync')
@@ -1486,7 +1666,7 @@
             currentResponse.payload.animeTitle || match?.title || recognition?.title || '',
           ]));
           if (!accepted) {
-            syncButton.textContent = t('syncButton');
+            syncButton.textContent = t(legacyImport?.failed === true ? 'syncFailed' : 'syncButton');
             return;
           }
           currentResponse = await requestBackground('popup-sync-current', {
@@ -1502,9 +1682,9 @@
             return;
           }
         }
-        const wroteData = currentResponse.payload?.progressSynced === true
+        const wroteData = legacyImport?.imported === true || currentResponse.payload?.progressSynced === true
           || currentResponse.payload?.statusSynced === true;
-        if (currentResponse.payload?.writeFailed === true) {
+        if (legacyImport?.failed === true || currentResponse.payload?.writeFailed === true) {
           syncButton.textContent = t('syncFailed');
           return;
         }
