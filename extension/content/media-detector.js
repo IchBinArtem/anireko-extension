@@ -39,7 +39,7 @@
     }
     if (message?.type === 'anireko-dismiss-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
-        revokeResumeHint?.();
+        revokeResumeHint?.(message.userId);
       }
       return;
     }
@@ -146,9 +146,12 @@
       clearTimeout(timer);
       document.removeEventListener('play', onPlay, true);
       host.remove();
-      if (revokeResumeHint === dismiss) revokeResumeHint = null;
+      if (revokeResumeHint === revoke) revokeResumeHint = null;
     };
-    revokeResumeHint = hint.accountBacked === true ? dismiss : null;
+    const revoke = (userId) => {
+      if (userId === undefined || userId === hint.userId) dismiss();
+    };
+    revokeResumeHint = hint.accountBacked === true ? revoke : null;
     const remove = () => {
       clearTimeout(timer);
       document.removeEventListener('play', onPlay, true);
@@ -905,7 +908,10 @@
   function handleUrlChangeIfAny() {
     if (supportsNavigation && location.href.split('#', 1)[0] !== initialDreamCastUrl) dreamCastNavigatedAway = true;
     if (location.href === observedUrl) return;
-    if (location.href.split('#', 1)[0] !== observedUrl.split('#', 1)[0]) resumeHintShown = false;
+    if (location.href.split('#', 1)[0] !== observedUrl.split('#', 1)[0]) {
+      revokeResumeHint?.();
+      resumeHintShown = false;
+    }
     if (!supportsNavigation || dreamCastNavigatedAway) dreamCastProof = null;
     lastEpisode = null;
     eventEpisode = null;

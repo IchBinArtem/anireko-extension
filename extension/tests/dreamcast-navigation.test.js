@@ -277,3 +277,11 @@ for(const mode of ['missing','ambiguous','replacement']) {
     const count=f.messages().length;f.old.emit('pause');f.accept();assert.equal(f.messages().length,count);
   });
 }
+
+test('SPA navigation removes the old account hint before a browser hint can replace it', () => {
+  const f = sensor();
+  assert.equal(f.showHint(true), 1);
+  f.navigate(`${base}?episode=2`);
+  assert.equal(f.showHint(), 2);
+  assert.equal(f.dismissHint(), 1);
+});

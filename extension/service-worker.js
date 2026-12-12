@@ -236,12 +236,16 @@ function noteSessionIdentity(result) {
 }
 
 function dismissForeignResumeHints(userKey, binding) {
+  const dismissed = new Set();
   function dismiss(tabId, state) {
     const hint = state?.resumeAtOpen;
     if (!hint?.userId || userKey === 'user:' + hint.userId || !hint.navigationToken) return;
     delete state.resumeAtOpen;
+    const key = JSON.stringify([tabId, hint.navigationToken, hint.userId]);
+    if (dismissed.has(key)) return;
+    dismissed.add(key);
     chrome.tabs.sendMessage(Number(tabId), { type: 'anireko-dismiss-resume-hint',
-      documentToken: hint.navigationToken }, { frameId: 0 }).catch(() => {});
+      documentToken: hint.navigationToken, userId: hint.userId }, { frameId: 0 }).catch(() => {});
   }
 
   for (const [tabId, state] of Object.entries(stateByTab)) dismiss(tabId, state);
@@ -249,10 +253,11 @@ function dismissForeignResumeHints(userKey, binding) {
   chrome.storage.session.get(null).then(stored => {
     requireLocalWrite(binding);
     if (sessionIdentityKey(sessionInfoCache) !== userKey) return;
+    for (const [tabId, state] of Object.entries(stateByTab)) dismiss(tabId, state);
     for (const [key, state] of Object.entries(stored)) {
       if (!/^tab:\d+$/u.test(key)) continue;
       const tabId = key.slice(4);
-      if (!stateByTab[tabId]) dismiss(tabId, state);
+      dismiss(tabId, state);
     }
   }).catch(() => {});
 }
@@ -761,6 +766,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     || (best.source !== 'browser' && !accountStillCurrent())) return;
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
+      userId: current.resumeAtOpen.userId,
       title: String(current.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
       watched, at: best.at > 0 ? best.at : null,
@@ -1354,12 +1360,25 @@ function validWatchHistorySnapshot(value, userId, animeId) {
 
 const HISTORY_AUTH_DENIED = Symbol('history_auth_denied');
 
-async function retireHistorySession(status, session, userId, binding) {
-  if (!localWriteCurrent(binding)
-    || sessionInfoCache !== session || sessionIdentityKey(session) !== 'user:' + userId) return false;
-  noteSessionIdentity({ ok: false, status, payload: null });
-  await removeSession(captureLocalWrite(), POPUP_SESSION_KEY).catch(() => {});
-  return true;
+const historyAuthDenials = new WeakMap();
+
+function historyAuthDenialReply(status) {
+  return status ? { ok: false, status, payload: { error: 'history_auth_denied' } } : null;
+}
+
+async function requestAuthenticatedWatchHistory(binding, request) {
+  requireLocalWrite(binding);
+  const session = sessionInfoCache;
+  const response = await apiClient.request('history-read', request);
+  if ((response?.status === 401 || response?.status === 403) && localWriteCurrent(binding)
+    && sessionInfoCache === session && sessionIdentityKey(session) === 'user:' + request.expected_user_id) {
+    // The denial belongs to the session that sent the request, even if a
+    // different document or journal caller is now waiting on that read.
+    historyAuthDenials.set(binding, response.status);
+    noteSessionIdentity({ ok: false, status: response.status, payload: null });
+    await removeSession(captureLocalWrite(), POPUP_SESSION_KEY).catch(() => {});
+  }
+  return response;
 }
 
 async function readWatchHistory(event, writeBinding, userId, refresh = false, documentOnly = false, reportAuthDenial = false) {
@@ -1384,15 +1403,11 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
           && validWatchHistorySnapshot(saved.snapshot, userId, entry.animeId);
         if (watchHistoryReads.get(event.liveState) !== entry
           || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return;
-        const session = sessionInfoCache;
-        const response = reuse ? { ok: true, status: 200, payload: saved.snapshot } : await apiClient.request('history-read', {
+        const response = reuse ? { ok: true, status: 200, payload: saved.snapshot } : await requestAuthenticatedWatchHistory(writeBinding, {
           anime_id: entry.animeId, expected_user_id: userId,
         });
-        if ((response?.status === 401 || response?.status === 403)
-          && await retireHistorySession(response.status, session, userId, writeBinding)) {
-          entry.authDeniedStatus = response.status;
-          return;
-        }
+        entry.authDeniedStatus = historyAuthDenials.get(writeBinding);
+        if (entry.authDeniedStatus) return;
         if (watchHistoryReads.get(event.liveState) !== entry
           || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return;
         if (response?.ok === true && response.status === 200
@@ -1561,7 +1576,7 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
         || snapshot.foreground.cycle_id !== null
         || snapshot.foreground.generation !== request.expected_foreground_generation + 1
         || !/^[a-f0-9]{64}$/u.test(token || '')) return;
-      const response = await apiClient.request('history-read', { anime_id: request.anime_id,
+      const response = await requestAuthenticatedWatchHistory(binding, { anime_id: request.anime_id,
         expected_user_id: request.expected_user_id,
         page: { selected_cycle_id: request.cycle_id, snapshot_token: token } });
       requireLocalWrite(binding);
@@ -1637,7 +1652,8 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
         if (mediaEvent && !progressEventCurrent(event, binding)) throw new Error('media_binding_changed');
       }
       requireLocalWrite(binding);
-      const response = await apiClient.request(action, request);
+      const response = action === 'history-read' ? await requestAuthenticatedWatchHistory(binding, request)
+        : await apiClient.request(action, request);
       if (action !== 'history-read' && [401, 409].includes(response.status)) {
         sessionInfoExpiresAt = 0;
         await removeSession(binding, POPUP_SESSION_KEY).catch(() => {});
@@ -1794,7 +1810,7 @@ async function loadWatchRepairChoices(event, binding, userId, snapshot) {
       || !next.after_choice || Object.keys(next.after_choice).length !== 4
       || compare(previous, tuple(next.after_choice)) !== 0) throw new Error('history_page_restart_required');
     if (!await verifyWatchDocument(event, binding) || generation !== watchControllerGeneration) throw new Error('current_document_required');
-    const response = await apiClient.request('history-read', { anime_id: snapshot.requested_anime_id,
+    const response = await requestAuthenticatedWatchHistory(binding, { anime_id: snapshot.requested_anime_id,
       expected_user_id: userId, page: next });
     page = response?.payload;
     if (response?.ok !== true || response.status !== 200 || !validWatchHistorySnapshot(page, userId, snapshot.requested_anime_id)
@@ -1825,7 +1841,7 @@ async function loadWatchController(event, binding, userId, suppliedSnapshot = nu
   const cycleId = snapshot.foreground.cycle_id;
   const visible = snapshot.origins?.some((origin) => origin.state?.current?.cycle_id === cycleId);
   if (cycleId && !visible) {
-    const response = await apiClient.request('history-read', { anime_id: event.match.animeId,
+    const response = await requestAuthenticatedWatchHistory(binding, { anime_id: event.match.animeId,
       expected_user_id: userId, page: { selected_cycle_id: cycleId, snapshot_token: snapshot.reconciliation_token } });
     const selected = response.payload;
     if (!response.ok || response.status !== 200 || !validWatchHistorySnapshot(selected, userId, event.match.animeId)
@@ -2283,7 +2299,7 @@ async function retryWatchCommand(binding, expectedCommandId, reportStatus = fals
     if (!delivered.acknowledged && !delivered.settled && delivered.response?.status === 409
       && account.userId === pending.request.expected_user_id) {
       requireLocalWrite(binding);
-      const fresh = await apiClient.request('history-read', { anime_id: pending.request.anime_id,
+      const fresh = await requestAuthenticatedWatchHistory(binding, { anime_id: pending.request.anime_id,
         expected_user_id: account.userId });
       requireLocalWrite(binding);
       const snapshot = fresh?.payload;
@@ -2305,7 +2321,7 @@ async function retryWatchCommand(binding, expectedCommandId, reportStatus = fals
         let state = origin?.state || start;
         if (!state && pending.request.cycle_id && /^[a-f0-9]{64}$/u.test(snapshot.reconciliation_token || '')) {
           requireLocalWrite(binding);
-          const page = await apiClient.request('history-read', { anime_id: pending.request.anime_id,
+          const page = await requestAuthenticatedWatchHistory(binding, { anime_id: pending.request.anime_id,
             expected_user_id: account.userId, page: { selected_cycle_id: pending.request.cycle_id,
               snapshot_token: snapshot.reconciliation_token } });
           requireLocalWrite(binding);
@@ -2613,7 +2629,7 @@ async function recoverStoredWatchEnd(binding, journal) {
     if (await journal.pending()) return;
     const pacing = { lastScope: scope, nextAt: Date.now() + 60_000 };
     await setLocal(binding, { [WATCH_END_RECOVERY_KEY]: pacing });
-    const response = await apiClient.request('history-read', { anime_id: request.anime_id,
+    const response = await requestAuthenticatedWatchHistory(binding, { anime_id: request.anime_id,
       expected_user_id: account.userId });
     const snapshot = response.payload;
     if (Number.isFinite(response.retryAfterMs)) {
@@ -2630,7 +2646,7 @@ async function recoverStoredWatchEnd(binding, journal) {
         && ![...(snapshot.origins || []), snapshot.selected_origin].some(row =>
           row?.history_id === deferredEnd.history_id && row.state?.current?.cycle_id === cycleId)
         && /^[a-f0-9]{64}$/u.test(token || '')) {
-        const selected = await apiClient.request('history-read', { anime_id: request.anime_id,
+        const selected = await requestAuthenticatedWatchHistory(binding, { anime_id: request.anime_id,
           expected_user_id: account.userId, page: { selected_cycle_id: cycleId, snapshot_token: token } });
         if (Number.isFinite(selected.retryAfterMs)) {
           pacing.nextAt = Math.max(pacing.nextAt, Date.now() + selected.retryAfterMs);
@@ -2718,11 +2734,14 @@ async function refreshAcknowledgedWatchProgress(binding, userId, animeId, comman
       watchSnapshotRefreshRevisions.set(refreshed.snapshot, { generation: watchControllerGeneration, revision });
       return { snapshot: refreshed.snapshot, generation: watchControllerGeneration };
     }
+    const denied = historyAuthDenials.get(binding);
+    if (denied) return { [HISTORY_AUTH_DENIED]: denied };
     const retryAfterMs = refreshed.response?.retryAfterMs;
     await rememberWatchRetryAfter(binding, commandId, retryAfterMs);
     return { status: refreshed.response?.status === 429 ? 429 : 503, retryAfterMs };
   } catch {
-    return { status: 503 };
+    const denied = historyAuthDenials.get(binding);
+    return denied ? { [HISTORY_AUTH_DENIED]: denied } : { status: 503 };
   } finally {
     watchCycleJournals.delete(journal);
     releaseWatchMutation(reservation);
@@ -4786,6 +4805,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       const flight = watchProgressRefreshFlight;
       const refreshed = flight?.userId === userId && flight.animeId === animeId && flight.revision === writeBinding.revision
         ? await flight.pending : null;
+      if (refreshed?.[HISTORY_AUTH_DENIED]) return historyAuthDenialReply(refreshed[HISTORY_AUTH_DENIED]);
       if (refreshed?.status) {
         if (!watchDocumentCurrent(event, writeBinding)) throw new Error('current_document_required');
         return { ok: false, status: refreshed.status, payload: { pending: true, retryAfterMs: refreshed.retryAfterMs } };
@@ -4801,7 +4821,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       if ((message.refresh === true && !receiptSnapshot) || !snapshot) {
         snapshot = await readWatchHistory(event, writeBinding, userId, true, true, true);
         if (snapshot?.[HISTORY_AUTH_DENIED]) {
-          return { ok: false, status: snapshot[HISTORY_AUTH_DENIED], payload: { error: 'history_auth_denied' } };
+          return historyAuthDenialReply(snapshot[HISTORY_AUTH_DENIED]);
         }
       } else if (!receiptSnapshot && (!Number.isFinite(savedView?.fetchedAt) || savedView.fetchedAt > Date.now()
         || Date.now() - savedView.fetchedAt >= POPUP_HISTORY_TTL_MS)) {
@@ -5075,9 +5095,11 @@ function dreamCastMessageReceiptCurrent(message, sender, context) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (isPopupSender(sender)) {
-    handlePopupRequest(message)
-      .then(sendResponse)
-      .catch(() => sendResponse({ ok: false, status: 503, payload: null }));
+    const binding = captureLocalWrite();
+    const reply = result => sendResponse(historyAuthDenialReply(historyAuthDenials.get(binding)) || result);
+    handlePopupRequest(message, binding)
+      .then(reply)
+      .catch(() => reply({ ok: false, status: 503, payload: null }));
     return true;
   }
   const messageContext = AniRekoTrust.validateSensorMessage(message, sender, chrome.runtime.id);

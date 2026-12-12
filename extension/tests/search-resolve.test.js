@@ -6120,3 +6120,83 @@ test('a late history denial cannot retire a renewed session for the same account
   assert.equal(await context.currentSessionInfo(), renewed);
   assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'].user.id, 18);
 });
+
+test('journal history denial retires restored authorization without releasing acknowledged progress', async () => {
+  const calls = [];
+  const snapshot = controllerSnapshot(true);
+  const subject = loadServiceWorker({ historyFetchImpl: async (_url, options) => {
+    calls.push(options.method ?? 'GET');
+    if (options.method === 'POST') return { ok: true, status: 200, json: async () => ({
+      history_id: controllerHistoryId, anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state,
+    }) };
+    return { ok: false, status: 401, json: async () => ({}) };
+  } });
+  const { context, storage, chrome } = subject;
+  const restore = context.activeSyncAccount;
+  const { state, send } = prepareController(context, chrome);
+  const commandId = await admitAcknowledgedControllerProgress(context);
+  const journalKey = 'watch-command-pending-v1';
+  const original = JSON.parse(JSON.stringify((await storage.local.get(journalKey))[journalKey]));
+  assert.equal(original.acknowledged, true);
+  assert.equal(original.request.command_id, commandId);
+  context.activeSyncAccount = restore;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 },
+    'resume-bulk': { userId: 18, byAnime: { 101: { episode: 2, position_sec: 150,
+      duration_sec: 900, voice: null, watched_at: new Date().toISOString() } } },
+  });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const revision = context.captureLocalWrite().revision;
+  const result = await send({ type: 'popup-watch-history', tabId: 71, expectedRevision: revision, refresh: true });
+  assert.equal(result.status, 401);
+  assert.equal(result.payload?.cachedResumeProgress, undefined);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'], undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify((await storage.local.get(journalKey))[journalKey])), original);
+  assert.deepEqual(calls, ['POST', 'GET']);
+  const hints = [];
+  chrome.tabs.sendMessage = async (_id, message) => { hints.push(message); };
+  await context.maybeSendResumeHint(71, state, context.captureLocalWrite());
+  assert.equal(hints.some(message => message.type === 'anireko-resume-hint'), false);
+});
+
+test('authorization denial on a direct history alias also retires the captured session', async () => {
+  const first = repairSnapshot([repairRow(101, 101, 1)], true);
+  const urls = [];
+  const subject = loadServiceWorker({ historyFetchImpl: async url => {
+    urls.push(new URL(url));
+    return urls.length === 1 ? { ok: true, status: 200, json: async () => first }
+      : { ok: false, status: 403, json: async () => ({}) };
+  } });
+  const { context, storage, chrome } = subject;
+  const restore = context.activeSyncAccount;
+  const { send } = prepareController(context, chrome);
+  context.activeSyncAccount = restore;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const result = await send({ type: 'popup-watch-history', tabId: 71,
+    expectedRevision: context.captureLocalWrite().revision, refresh: true });
+  assert.equal(urls.length, 2);
+  assert.equal(urls[1].searchParams.has('page'), true);
+  assert.equal(result.status, 403);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'], undefined);
+});
+
+test('foreign hint revocation checks tabs restored while session storage is pending', async () => {
+  const { context, storage, chrome } = loadServiceWorker({});
+  const messages = [];
+  chrome.tabs.sendMessage = async (id, message) => { messages.push([id, message.documentToken]); };
+  const old = token => ({ resumeAtOpen: { userId: 18, navigationToken: token } });
+  const active = { resumeAtOpen: { userId: 19, navigationToken: 'new-document' } };
+  const get = storage.session.get.bind(storage.session);
+  let release;
+  storage.session.get = keys => keys === null ? new Promise(resolve => { release = resolve; }) : get(keys);
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  const tabs = vm.runInContext('stateByTab', context);
+  tabs[31] = old('restored-document');
+  tabs[32] = active;
+  release({ 'tab:31': old('restored-document'), 'tab:32': old('old-document') });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tabs[31].resumeAtOpen, undefined);
+  assert.equal(tabs[32], active);
+  assert.equal(active.resumeAtOpen.userId, 19);
+  assert.deepEqual(messages, [[31, 'restored-document'], [32, 'old-document']]);
+});

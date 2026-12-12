@@ -1206,7 +1206,8 @@
   const watchActions = document.getElementById('watch-actions');
   let watchCycleRenderVersion = 0;
   async function retirePopupResumeAccount() {
-    if (!syncAccountActive) return;
+    if (!Number.isSafeInteger(currentUserId)) return;
+    currentUserId = null;
     syncAccountActive = false;
     watchHistoryAuthDenied = true;
     const epoch = ++accountActivityEpoch;
@@ -1222,7 +1223,30 @@
     syncButton.disabled = true;
     syncButton.dataset.accountAllowed = '0';
     autoMarkToggle.checked = false;
-    showSyncDisabled();
+    autoMarkToggle.disabled = true;
+    syncToggleUnavailable = true;
+    setSyncPrompt(null);
+    const chip = document.getElementById('account-chip');
+    chip.hidden = true;
+    chip.title = '';
+    chip.classList.remove('sync-on', 'sync-unsaved');
+    set('account-chip-name', '');
+    set('account-avatar', '');
+    document.getElementById('account-label').replaceChildren(t('authorizationViaSite'));
+    document.getElementById('account-login').hidden = false;
+    document.getElementById('header-login').hidden = false;
+    document.getElementById('account-warning').hidden = true;
+    set('account-warning', '');
+    const taste = document.getElementById('taste-match');
+    taste.hidden = true;
+    taste.replaceChildren();
+    taste.removeAttribute?.('href');
+    const status = document.getElementById('sync-status');
+    status.className = 'sync-status';
+    status.title = '';
+    status.hidden = false;
+    set('sync-status-text', t('watchSaveSignIn'));
+    document.getElementById('sync-status-action').hidden = true;
     renderStats(stored['watch-history']);
     await renderResume(false, true);
     const runtime = await requestBackground('popup-runtime-info').catch(() => null);
@@ -1420,7 +1444,7 @@
   }
   chrome.storage.onChanged.addListener((changes, area) => {
     const sessionChange = area === 'session' ? changes['popup-session-info-v1'] : null;
-    if (syncAccountActive && currentUserId === sessionChange?.oldValue?.user?.id
+    if (Number.isSafeInteger(currentUserId) && currentUserId === sessionChange?.oldValue?.user?.id
       && currentUserId !== sessionChange.newValue?.user?.id) {
       void retirePopupResumeAccount().catch(() => {});
     }

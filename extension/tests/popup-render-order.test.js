@@ -545,5 +545,9 @@ test('explicit history denial clears account resume already at open but keeps br
   await tick();
   assert.equal(ui.get('resume').textContent.includes('Account A voice'), false);
   assert.match(ui.get('resume').textContent, /1:00/u);
+  assert.equal(ui.get('account-chip').hidden, true);
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('taste-match').hidden, true);
+  assert.equal(ui.get('taste-match').children.length, 0);
   assert.equal(ui.get('resume-sync').disabled, true);
 });
