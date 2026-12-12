@@ -144,7 +144,7 @@ const toastSource = workerSource.slice(workerSource.indexOf('function watchProje
   workerSource.indexOf('function confirmedAnimeMatch('));
 
 async function pageToast({ snapshot, pending, records, bulk, userId, animeId }) {
-  const state = { navigationToken: 'navigation', topDocumentId: 'document', match: { status: 'ok', animeId } };
+  const state = { navigationToken: 'navigation', topDocumentId: 'document', pageUrl: 'https://player.test/anime', match: { status: 'ok', animeId } };
   const cacheKey = `popup-history:${userId}:${animeId}`;
   const stored = {
     'watch-history': { records }, 'auto-mark': true, 'sync-account': { id: userId },
@@ -153,7 +153,7 @@ async function pageToast({ snapshot, pending, records, bulk, userId, animeId }) 
   };
   let hint;
   const context = vm.createContext({
-    state,
+    state, crypto: require('node:crypto').webcrypto, TextEncoder,
     AniRekoActivity, AniRekoWatchCommandJournal: { key: 'journal' }, WATCH_PARKED_KEY: 'parked',
     RESUME_BULK_KEY: 'resume-bulk', SYNC_ACCOUNT_KEY: 'sync-account',
     PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1,

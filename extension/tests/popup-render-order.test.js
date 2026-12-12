@@ -99,6 +99,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
       if (change.newValue === undefined) delete stored[key]; else stored[key] = structuredClone(change.newValue);
     }
     for (const listener of sessionListeners) listener(changes, 'local');
+  }, publishSession(changes) {
+    for (const listener of sessionListeners) listener(changes, 'session');
   }, publishPlayer(fields) {
     for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, ...fields } } } }, 'session');
   }, publishProgress(progress) {
@@ -550,4 +552,38 @@ test('explicit history denial clears account resume already at open but keeps br
   assert.equal(ui.get('taste-match').hidden, true);
   assert.equal(ui.get('taste-match').children.length, 0);
   assert.equal(ui.get('resume-sync').disabled, true);
+});
+
+test('startup discards a prepared account reply after an earlier session removal event', async () => {
+  const started = deferred(), held = deferred();
+  let requests = 0;
+  const ui = popup({ account: () => {
+    if (++requests > 1) return { ok: false, status: 401, payload: { localWriteRevision: 'guest' } };
+    started.resolve();
+    return held.promise;
+  }, projection: history(true), playing: true,
+  resumeAtOpen: { userId: 18, animeId: 1, navigationToken: 'current', position: 240 } });
+  await started.promise;
+  ui.publishSession({ 'popup-session-info-v1': { oldValue: { user: { id: 18 } } } });
+  held.resolve(authorized(18));
+  await ui.done;
+  assert.equal(requests, 2);
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('taste-match').hidden, true);
+  assert.equal(ui.get('resume-sync').disabled, true);
+  assert.equal(ui.calls.some(call => call.type === 'popup-watch-history'), false);
+});
+
+test('stale history revision clears account UI and refreshes the local control revision', async () => {
+  const ui = popup({ account: authorized(18), playing: true, runtimeRevision: () => 'current-local',
+    projection: { ok: false, status: 409, payload: { error: 'write_binding_changed' } } });
+  await ui.done;
+  await tick();
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('taste-match').hidden, true);
+  assert.equal(ui.get('resume-sync').disabled, true);
+  assert.equal(ui.get('delete-local-data').disabled, false);
+  const revisions = ui.calls.filter(call => call.type === 'popup-runtime-info');
+  assert.equal(revisions.length, 2);
+  assert.equal(revisions[1].expectedRevision, undefined);
 });

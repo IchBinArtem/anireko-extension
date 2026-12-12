@@ -152,7 +152,7 @@ test('a known replacement session cannot show an in-page resume hint from the ol
   });
   const session = id => ({ ok: true, payload: { success: true, user: { id } } });
   context.noteSessionIdentity(session(18));
-  const state = { navigationToken: 'first-document', topDocumentId: 'native-doc',
+  const state = { navigationToken: 'first-document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
     match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' } };
   vm.runInContext('stateByTab', context)[1] = state;
   await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
@@ -4197,9 +4197,10 @@ test('guest session refresh keeps local clear available in the actual popup acco
     document: { getElementById(id) { if (!elements.has(id)) elements.set(id, {}); return elements.get(id); } },
     siteBase: 'https://anireko.com', siteLocale: 'ru', stored: {}, SYNC_ACCOUNT_KEY: 'sync-account',
     autoMarkToggle: {}, syncAccountActive: false, currentUserId: null, t: (key) => key,
-    localWriteRevision: runtime.payload.localWriteRevision, accountActivityEpoch: 0,
+    localWriteRevision: runtime.payload.localWriteRevision, accountActivityEpoch: 0, sessionEpoch: 0,
     PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1, setSyncPrompt: () => {}, DEEP_LINK_SIGN_IN: '/extension#anireko-login',
-    chrome: { storage: { local: { get: async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 } }) } } },
+    chrome: { storage: { local: { get: async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 } }) } },
+      runtime: { sendMessage: message => context.handlePopupRequest(message) } },
     requestBackground: (type) => context.handlePopupRequest({ type, expectedRevision: popup.localWriteRevision }),
   });
   const source = fs.readFileSync(path.join(extensionDir, 'popup.js'), 'utf8');
@@ -6199,4 +6200,29 @@ test('foreign hint revocation checks tabs restored while session storage is pend
   assert.equal(tabs[32], active);
   assert.equal(active.resumeAtOpen.userId, 19);
   assert.deepEqual(messages, [[31, 'restored-document'], [32, 'old-document']]);
+});
+
+test('history denial makes the next popup session read discover the replacement immediately', async () => {
+  let sessionReads = 0;
+  const { context, storage, chrome } = loadServiceWorker({
+    historyFetchImpl: async () => ({ status: 401, ok: false, json: async () => ({}) }),
+    fetchImpl: async url => {
+      assert.match(url, /session-info\.php/);
+      sessionReads++;
+      return { status: 200, ok: true, json: async () => ({ success: true, user: { id: 19, name: 'Replacement' } }) };
+    },
+  });
+  const active = context.activeSyncAccount;
+  const { send } = prepareController(context, chrome);
+  context.activeSyncAccount = active;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const initial = await send({ type: 'popup-runtime-info' });
+  assert.equal((await send({ type: 'popup-watch-history', tabId: 71,
+    expectedRevision: initial.payload.localWriteRevision, refresh: true })).status, 401);
+  assert.equal(sessionReads, 0);
+  const reopened = await send({ type: 'popup-session-info' });
+  assert.equal(reopened.payload?.user?.id, 19);
+  assert.equal(sessionReads, 1);
+  assert.notEqual(reopened.payload.localWriteRevision, initial.payload.localWriteRevision);
 });

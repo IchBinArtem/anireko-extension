@@ -121,6 +121,8 @@
   // Pages without a recognised anime never contact the account, so a
   // remembered question is only hidden there, not forgotten.
   function hideSyncPromptView() {
+    syncPromptAction = null;
+    syncPromptEnable.disabled = true;
     document.getElementById('sync-prompt').hidden = true;
     document.getElementById('popup-root').classList.remove('prompt-mode');
   }
@@ -428,6 +430,14 @@
   let syncAccountActive = false;
   let watchHistoryAuthDenied = false;
   let currentUserId = null;
+  let sessionEpoch = 0;
+  chrome.storage.onChanged.addListener((changes, area) => {
+    const change = area === 'session' ? changes['popup-session-info-v1'] : null;
+    const previousId = change?.oldValue?.user?.id;
+    if (!Number.isSafeInteger(previousId) || previousId === change.newValue?.user?.id) return;
+    sessionEpoch++;
+    if (currentUserId === previousId) void retirePopupResumeAccount().catch(() => {});
+  });
   let showSyncDisabled = () => {};
 
   async function renderAccount() {
@@ -467,8 +477,16 @@
         renderPageUnavailable('consentRequiredTitle', 'syncOffUntilConsent');
         return;
       }
-      const response = await requestBackground('popup-session-info');
+      const readSession = () => chrome.runtime.sendMessage({ type: 'popup-session-info' });
+      let requestedSessionEpoch = sessionEpoch;
+      let response = await readSession();
       if (accountActivityEpoch !== requestedEpoch) return;
+      if (sessionEpoch !== requestedSessionEpoch) {
+        requestedSessionEpoch = sessionEpoch;
+        response = await readSession();
+        if (accountActivityEpoch !== requestedEpoch) return;
+        if (sessionEpoch !== requestedSessionEpoch) response = null;
+      }
       const payload = response?.payload;
       // This background-owned capability also covers local controls for guests;
       // a 401 account response must not strand clear behind the old account epoch.
@@ -1225,7 +1243,8 @@
     autoMarkToggle.checked = false;
     autoMarkToggle.disabled = true;
     syncToggleUnavailable = true;
-    setSyncPrompt(null);
+    // Keep only the generic pending question for a reload during a session check.
+    hideSyncPromptView();
     const chip = document.getElementById('account-chip');
     chip.hidden = true;
     chip.title = '';
@@ -1249,7 +1268,7 @@
     document.getElementById('sync-status-action').hidden = true;
     renderStats(stored['watch-history']);
     await renderResume(false, true);
-    const runtime = await requestBackground('popup-runtime-info').catch(() => null);
+    const runtime = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).catch(() => null);
     if (accountActivityEpoch === epoch && typeof runtime?.payload?.localWriteRevision === 'string') {
       localWriteRevision = runtime.payload.localWriteRevision;
     }
@@ -1278,7 +1297,7 @@
       const response = historyReadFailed ? { status: 503 }
         : await requestBackground('popup-watch-history', { tabId: tab?.id, refresh }).catch(() => ({ status: 0 }));
       if (!canPublish()) return;
-      if (response?.payload?.error === 'history_auth_denied') {
+      if (response?.payload?.error === 'history_auth_denied' || response?.payload?.error === 'write_binding_changed') {
         await retirePopupResumeAccount();
         return;
       }
@@ -1443,11 +1462,6 @@
     status.classList.toggle('sync-unsaved', unsaved);
   }
   chrome.storage.onChanged.addListener((changes, area) => {
-    const sessionChange = area === 'session' ? changes['popup-session-info-v1'] : null;
-    if (Number.isSafeInteger(currentUserId) && currentUserId === sessionChange?.oldValue?.user?.id
-      && currentUserId !== sessionChange.newValue?.user?.id) {
-      void retirePopupResumeAccount().catch(() => {});
-    }
     if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1'] || changes['watch-parked-v1']
       || changes['auto-mark'] || changes['sync-account']))
       || (area === 'session' && changes['popup-session-info-v1'])) {

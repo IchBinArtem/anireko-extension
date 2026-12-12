@@ -32,6 +32,7 @@
   const documentToken = globalThis.__anirekoDocumentToken ||= globalThis.crypto?.randomUUID?.()
     || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 
+  const pendingAccountResumeHints = new Set();
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'anireko-detector-status') {
       if (extensionContextAlive) sendResponse({ ok: true, documentUrl: location.href, documentToken });
@@ -39,12 +40,17 @@
     }
     if (message?.type === 'anireko-dismiss-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
+        for (const hint of pendingAccountResumeHints) {
+          if (message.userId === undefined || message.userId === hint.userId) pendingAccountResumeHints.delete(hint);
+        }
         revokeResumeHint?.(message.userId);
       }
       return;
     }
     if (message?.type === 'anireko-resume-hint') {
-      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) showResumeHint(message);
+      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
+        return showRouteResumeHint(message).catch(() => {});
+      }
       return;
     }
     if (message?.type !== 'anireko-disable-detector') return;
@@ -58,6 +64,23 @@
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
   let revokeResumeHint = null;
+  async function showRouteResumeHint(hint) {
+    if (typeof hint.routeKey !== 'string') return;
+    const route = location.href.split('#', 1)[0];
+    const accountBacked = hint.accountBacked === true;
+    if (accountBacked) pendingAccountResumeHints.add(hint);
+    try {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(route));
+      const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      if (!extensionContextAlive || hint.routeKey !== key || location.href.split('#', 1)[0] !== route
+        || (accountBacked && !pendingAccountResumeHints.has(hint))) return;
+      handleUrlChangeIfAny();
+      showResumeHint(hint);
+    } finally {
+      pendingAccountResumeHints.delete(hint);
+    }
+  }
+
   function showResumeHint(hint) {
     if (resumeHintShown || !document.documentElement) return;
     resumeHintShown = true;

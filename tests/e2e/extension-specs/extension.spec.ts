@@ -463,6 +463,7 @@ test('history 401 retires a restored account and keeps the browser resume in the
         lastWatchedAt: Date.now() - 60000,
       } } });
     });
+    await fetch(apiBase + '/__test/session?on=0');
     const before = await popupReadGate('history', '&status=401');
     popup = await openPopup(tabId);
     await expect.poll(async () => (await popupReadGate('history')).reads).toBeGreaterThan(before.reads);
@@ -471,6 +472,25 @@ test('history 401 retires a restored account and keeps the browser resume in the
     await expect(popup.locator('#resume')).toContainText('Серия 7 · 13:00');
     await expect(popup.locator('#resume')).not.toContainText('Account A voice');
     await expect(popup.locator('#resume-sync')).toBeDisabled();
+    await expect(popup.locator('#header-login')).toBeVisible();
+
+    await popup.locator('#settings-toggle').click();
+    const hints = popup.locator('#resume-hint-setting');
+    await hints.uncheck();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
+    await hints.check();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(true);
+
+    const sessions = (await popupReadGate('session')).reads;
+    await fetch(apiBase + '/__test/session?on=1&user=953&name=Replacement');
+    await popup.close();
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#account-label')).toContainText('Replacement');
+    await expect(popup.locator('#header-login')).toBeHidden();
+    await expect(popup.locator('#resume-sync')).toBeDisabled();
+    expect((await popupReadGate('session')).reads).toBeGreaterThan(sessions);
   } finally { await popup?.close(); await page.close(); }
 });
 

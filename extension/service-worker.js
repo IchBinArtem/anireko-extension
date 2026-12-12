@@ -717,6 +717,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   if (!token || state.resumeHintToken === token || !confirmedAnimeMatch(state.match)) return;
   state.resumeHintToken = token;
   const documentId = state.topDocumentId;
+  const route = state.pageUrl?.split('#', 1)[0];
   const animeId = Number(state.match.animeId);
   const journalKey = AniRekoWatchCommandJournal.key;
   const stored = await chrome.storage.local.get(['watch-history', RESUME_BULK_KEY, 'auto-mark',
@@ -761,12 +762,16 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   await setSession(writeBinding, { [`tab:${tabId}`]: current });
   requireLocalWrite(writeBinding);
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || stateByTab[String(tabId)] !== current
+  if (stored[RESUME_HINT_PREF_KEY] === false || !route || current.player?.playing) return;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(route));
+  requireLocalWrite(writeBinding);
+  const routeKey = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  if (stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
     || current.navigationToken !== token || current.player?.playing
     || (best.source !== 'browser' && !accountStillCurrent())) return;
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
-      userId: current.resumeAtOpen.userId,
+      userId: current.resumeAtOpen.userId, routeKey,
       title: String(current.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
       watched, at: best.at > 0 ? best.at : null,
@@ -1376,6 +1381,7 @@ async function requestAuthenticatedWatchHistory(binding, request) {
     // different document or journal caller is now waiting on that read.
     historyAuthDenials.set(binding, response.status);
     noteSessionIdentity({ ok: false, status: response.status, payload: null });
+    sessionInfoExpiresAt = 0;
     await removeSession(captureLocalWrite(), POPUP_SESSION_KEY).catch(() => {});
   }
   return response;
