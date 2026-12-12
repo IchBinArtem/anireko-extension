@@ -4817,3 +4817,131 @@ test('iframe route waits for replacement media across back and forward', async (
     await page.close();
   }
 });
+
+async function openFrameRouteFixture(page: Page) {
+  const url = siteBase + '/shadow-route-anime.html';
+  await page.goto(url);
+  const tabId = await extensionTabId(url);
+  const frame = page.frameLocator('iframe');
+  const video = frame.locator('#shadow-video');
+  await video.evaluate(media => {
+    media.insertAdjacentHTML('beforebegin',
+      '<button class="chip chip--episode" aria-expanded="false">Серия 5</button>');
+  });
+  const playback = async (position: number) => {
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: position, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: position, paused: true });
+  };
+  const state = () => storedTabState(tabId).then(tab => {
+    const player = tab?.player;
+    return player && { ...player, currentTime: player.currentTime == null ? null : Math.round(player.currentTime) };
+  });
+  const history = () => worker.evaluate(async () => {
+    const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
+    return Object.values(saved?.records || {}).map((row: any) =>
+      ({ episode: row.episode, position: Math.round(row.position) }));
+  });
+  await playback(80);
+  await expect.poll(history).toContainEqual({ episode: 5, position: 80 });
+  const publish = async (rate: number) => {
+    await video.evaluate((element, value) => { (element as HTMLVideoElement).playbackRate = value; }, rate);
+    await expect.poll(async () => (await state())?.playbackRate).toBe(rate);
+  };
+  return { video, playback, state, history, publish };
+}
+
+test('returning to the previous iframe episode with a new source releases the route selection', async () => {
+  const page = await context.newPage();
+  try {
+    const { video, playback, state, history, publish } = await openFrameRouteFixture(page);
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await publish(1.25);
+    await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
+
+    const loadEpisode = (episode: number, asset: string) => video.evaluate(async (element, input) => {
+      const media = element as HTMLVideoElement;
+      document.querySelector('.chip--episode')!.textContent = 'Серия ' + input.episode;
+      const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      media.src = '/episode.mp4?asset=' + input.asset;
+      await loaded;
+    }, { episode, asset });
+
+    await loadEpisode(10, 'route10');
+    await playback(42);
+    await expect.poll(history).toContainEqual({ episode: 10, position: 42 });
+    await loadEpisode(5, 'fresh-return-to-5');
+    await playback(140);
+    expect(await video.evaluate(() => location.search)).toBe('?episode=10');
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 140 });
+    await expect.poll(history).toContainEqual({ episode: 5, position: 140 });
+    expect(await history()).toContainEqual({ episode: 10, position: 42 });
+  } finally { await page.close(); }
+});
+
+for (const latePrevious of [false, true]) {
+  test(`iframe route source provenance ${latePrevious ? 'rejects a late previous route load' : 'admits a new source assigned with the new route'}`, async () => {
+    const page = await context.newPage();
+    let release!: () => void;
+    let requested!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { requested = resolve; });
+    try {
+      await page.route('**/episode.mp4?asset=previous-route', async route => {
+        requested();
+        await held;
+        await route.continue().catch(() => {});
+      });
+      const { video, playback, state, history, publish } = await openFrameRouteFixture(page);
+      await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+      await publish(1.25);
+      await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
+      await video.evaluate(element => { (element as HTMLVideoElement).src = '/episode.mp4?asset=previous-route'; });
+      await started;
+      await publish(1.5);
+      if (latePrevious) {
+        await video.evaluate(() => history.pushState({}, '', '?episode=11'));
+        await publish(1.75);
+        release();
+        await expect.poll(() => video.evaluate(element => (element as HTMLVideoElement).readyState)).toBeGreaterThan(0);
+        await playback(170);
+        await publish(2);
+        expect(await state()).toMatchObject({ episode: 11, currentTime: null });
+        expect((await history()).some(row => row.episode === 11)).toBe(false);
+      }
+      await video.evaluate(async (element, navigate) => {
+        if (navigate) history.pushState({}, '', '?episode=11');
+        const media = element as HTMLVideoElement;
+        const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+        media.src = '/episode.mp4?asset=current-route';
+        await loaded;
+      }, !latePrevious);
+      await playback(66);
+      await expect.poll(state).toMatchObject({ episode: 11, currentTime: 66 });
+      await expect.poll(history).toContainEqual({ episode: 11, position: 66 });
+      expect((await history()).some(row => row.episode === 10)).toBe(false);
+    } finally { release(); await page.close(); }
+  });
+}
+
+test('iframe route changes update registered shadow video without a playback event', async () => {
+  const page = await context.newPage();
+  try {
+    const { video, playback, state } = await openFrameRouteFixture(page);
+    await video.evaluate(media => {
+      const host = document.createElement('div');
+      media.before(host);
+      host.attachShadow({ mode: 'open' }).append(media);
+    });
+    await playback(80);
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 80 });
+    await video.evaluate(() => {
+      history.pushState({}, '', '?episode=10');
+      document.body.classList.add('route-observed');
+    });
+    await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
+    await video.evaluate(() => {
+      document.dispatchEvent(new CustomEvent('episodechange', { detail: { episode: 5 } }));
+    });
+    await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
+  } finally { await page.close(); }
+});

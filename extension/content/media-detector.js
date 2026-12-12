@@ -473,6 +473,12 @@
     return buttons.length === 1 ? recognitionApi.uniqueSelectedEpisode([buttons[0].textContent.trim()]) : null;
   }
 
+  function hasReplacementMedia(video, previous) {
+    return video.readyState >= 1 && (video.srcObject
+      ? video.srcObject !== previous.object
+      : video.currentSrc && video.currentSrc !== previous.source && (!video.src || video.src === video.currentSrc));
+  }
+
   function framePlaybackRoute(video, runtime, selection) {
     if (window === window.top) return null;
     const url = location.href.split('#', 1)[0];
@@ -483,34 +489,45 @@
       pending = runtime.pendingFrameRoute = { url, rejectedSources: new Set(), rejectedObjects: new WeakSet() };
     }
     if (!pending) {
-      if (runtime.frameRouteSelection?.url !== url) runtime.frameRouteSelection = null;
-      return runtime.frameRouteSelection;
+      const bound = runtime.frameRouteSelection;
+      if (bound?.url !== url) {
+        runtime.frameRouteSelection = null;
+        return null;
+      }
+      if (selection === bound.episode) bound.confirmedSelection = true;
+      // The old chip is untrusted on the old media. A loaded replacement can
+      // corroborate a chip change, including a return to the previous episode.
+      if (previous && selection != null && selection !== bound.episode
+        && (bound.confirmedSelection || selection !== bound.stale) && hasReplacementMedia(video, previous)) {
+        runtime.frameRouteSelection = null;
+        return null;
+      }
+      return bound;
     }
 
     if (pending.url !== url) {
-      // A load requested by the previous route can complete after another navigation.
-      for (const source of [pending.requestedSource, video.src, video.currentSrc]) {
-        if (source && source !== previous.source) pending.rejectedSources.add(source);
+      // The currently assigned source may already belong to this new route.
+      // Reject only a request we observed while the superseded route was current.
+      if (pending.requestedSource && pending.requestedSource !== previous.source) {
+        pending.rejectedSources.add(pending.requestedSource);
       }
-      for (const object of [pending.requestedObject, video.srcObject]) {
-        if (object && object !== previous.object) pending.rejectedObjects.add(object);
+      if (pending.requestedObject && pending.requestedObject !== previous.object) {
+        pending.rejectedObjects.add(pending.requestedObject);
       }
       pending.url = url;
     }
-    pending.requestedSource = video.src;
+    pending.requestedSource = video.src || video.currentSrc;
     pending.requestedObject = video.srcObject;
     const returned = url === previous.url && video.currentSrc === previous.source
       && video.srcObject === previous.object && video.src === previous.requestedSource;
-    const replaced = video.readyState >= 1 && (video.srcObject
-      ? video.srcObject !== previous.object && !pending.rejectedObjects.has(video.srcObject)
-      : video.currentSrc && video.currentSrc !== previous.source && !pending.rejectedSources.has(video.currentSrc)
-        && (!video.src || video.src === video.currentSrc));
+    const replaced = hasReplacementMedia(video, previous) && (video.srcObject
+      ? !pending.rejectedObjects.has(video.srcObject) : !pending.rejectedSources.has(video.currentSrc));
     if (!returned && !replaced) return { episode, pending: true };
 
     runtime.pendingFrameRoute = null;
     const resolved = returned ? previous.episode : episode;
     runtime.frameRouteSelection = resolved == null ? null : { url, episode: resolved,
-      stale: selection, previousEpisode: previous.episode };
+      stale: selection, previousEpisode: previous.episode, confirmedSelection: selection === resolved };
     return runtime.frameRouteSelection;
   }
 
@@ -667,6 +684,9 @@
     connectedVideos.add(video);
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
+    video.addEventListener('loadstart', () => {
+      if (videoRuntime.get(video)?.pendingFrameRoute) reportPlayerState(video, 'loadstart');
+    }, { passive: true });
     video.addEventListener('emptied', () => {
       const runtime = videoRuntimeOf(video);
       runtime.seekFrom = null;
@@ -751,7 +771,7 @@
       if (video) reportPlayerState(video, 'episode-change');
       return;
     }
-    const frameVideo = window !== window.top ? document.querySelector('video') : null;
+    const frameVideo = window !== window.top ? [...connectedVideos].find(video => video.isConnected) : null;
     const frameRuntime = frameVideo && videoRuntime.get(frameVideo);
     if (frameRuntime?.pendingFrameRoute || frameRuntime?.frameRouteSelection) {
       reportPlayerState(frameVideo, 'episode-change');
@@ -760,7 +780,7 @@
     const episode = readEpisode();
     if (episode === null || (episode === lastEpisode && !authoritative)) return;
     lastEpisode = episode;
-    const video = document.querySelector('video');
+    const video = frameVideo ?? document.querySelector('video');
     if (!video) {
       // Shadow-DOM/web-component players: the actual <video> lives in a
       // cross-origin frame that does not know the episode number. The top
@@ -819,6 +839,25 @@
   const kodikFrameEpisodes = new WeakMap();
   const observedKodikFrames = new WeakSet();
 
+  function observeKodikFrame(frame) {
+    if (observedKodikFrames.has(frame)) return;
+    observedKodikFrames.add(frame);
+    // An accessible initial about:blank followed by the declared load gives
+    // us evidence an opaque relay belongs to the first real document.
+    let initialSrc = frame.contentDocument?.URL === 'about:blank' ? frame.src : null;
+    frame.addEventListener('load', () => {
+      const known = kodikFrameEpisodes.get(frame);
+      const sameSource = known?.src === frame.src;
+      const sameDocument = known?.document && known.document === frame.contentDocument;
+      const firstOpaqueLoad = sameSource && initialSrc === frame.src
+        && known.document === null && frame.contentDocument === null;
+      initialSrc = null;
+      if (!known || (sameSource && (sameDocument || firstOpaqueLoad))) return;
+      kodikFrameEpisodes.delete(frame);
+      reportFrameVisibility();
+    });
+  }
+
   function reportEpisodeMessage(event) {
     if (window !== window.top || !event?.source) return;
     let payload = event.data;
@@ -847,17 +886,7 @@
         || event.origin !== new URL(src).origin) return;
       const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
       if (episode === null) return;
-      if (!observedKodikFrames.has(fromPlayerFrame)) {
-        observedKodikFrames.add(fromPlayerFrame);
-        fromPlayerFrame.addEventListener('load', () => {
-          const known = kodikFrameEpisodes.get(fromPlayerFrame);
-          if (!known || (known.document && known.document === fromPlayerFrame.contentDocument
-            && known.src === fromPlayerFrame.src)) return;
-          // An opaque document has no comparable identity across loads.
-          kodikFrameEpisodes.delete(fromPlayerFrame);
-          reportFrameVisibility();
-        });
-      }
+      observeKodikFrame(fromPlayerFrame);
       kodikFrameEpisodes.set(fromPlayerFrame, { src, document: fromPlayerFrame.contentDocument, episode });
       reportFrameVisibility();
       return;
@@ -989,9 +1018,10 @@
   }
 
   function episodeFromKodikFrame(frame) {
+    if (!frame.closest('#player_kodik')) return null;
+    observeKodikFrame(frame);
     const known = kodikFrameEpisodes.get(frame);
-    return known?.src === frame.src && known.document === frame.contentDocument
-      && frame.closest('#player_kodik') ? known.episode : null;
+    return known?.src === frame.src && known.document === frame.contentDocument ? known.episode : null;
   }
 
   function episodeFromFrameHost(frame) {
@@ -1056,7 +1086,9 @@
       reportFrameVisibility();
       return;
     }
-    document.querySelectorAll('video').forEach((video) => reportPlayerState(video, 'frame-navigation'));
+    for (const video of connectedVideos) {
+      if (video.isConnected) reportPlayerState(video, 'frame-navigation');
+    }
     reportEpisodeIfChanged();
     reportVoiceIfChanged();
   }
@@ -1168,6 +1200,8 @@
         reportFrameVisibility();
         return true;
       };
+      // A child parsed before startup will not appear in a later mutation.
+      if (activateNeutralFrame(false)) return;
       neutralActivationObserver = new MutationObserver((records) => {
         const addedMedia = records.some((record) => [...record.addedNodes].some((node) => (
           node.nodeType === Node.ELEMENT_NODE
