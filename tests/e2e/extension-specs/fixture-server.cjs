@@ -444,6 +444,7 @@ pages['/nested-video.html'] = ['text/html; charset=utf-8', `<!doctype html>
     <video id="nested-video" src="/episode.mp4" muted style="display:block;width:800px;height:450px"></video>
   </body></html>`];
 pages['/nested-video.html?replacement=1'] = pages['/nested-video.html'];
+pages['/nested-replacement.html'] = pages['/nested-video.html'];
 pages['/kodik-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(

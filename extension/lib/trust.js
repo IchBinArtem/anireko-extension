@@ -207,7 +207,9 @@
       return { ok: false, reason: 'stale_navigation' };
     }
     if (message.type === 'frame-visibility'
-      && (!Array.isArray(message.frames) || message.frames.length > 50
+      && ((message.visibilitySequence != null
+        && (!Number.isSafeInteger(message.visibilitySequence) || message.visibilitySequence < 1))
+        || !Array.isArray(message.frames) || message.frames.length > 50
         || message.frames.some((frame) => !frame || !httpOrigin(frame.src) || frame.src.length > 2000
           || typeof frame.visible !== 'boolean'
           || (frame.kodik != null && typeof frame.kodik !== 'boolean')

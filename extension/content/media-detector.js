@@ -10,6 +10,7 @@
   const observedShadowRoots = new WeakSet();
   let mediaObserver = null;
   let frameVisibilityTimer = null;
+  let frameVisibilitySequence = 0;
   let nextVideoId = 1;
   let lastEpisode = null;
   let eventEpisode = null;
@@ -527,23 +528,23 @@
         state.selection = null;
         return null;
       }
-      if (selection === bound.episode) bound.confirmedSelection = true;
+      const replacement = previous && hasReplacementMedia(video, previous);
+      if (!replacement && selection === bound.episode) bound.confirmedSelection = true;
       if (previous && video.readyState === 0) return { episode: bound.episode, pending: true };
-      if (previous && hasReplacementMedia(video, previous)) {
+      if (replacement) {
         // A playback sample cannot establish which episode a new source owns.
         // Keep the old source as the anchor until the episode UI confirms the replacement.
+        const sourceEpisode = video.srcObject ? null : recognitionApi.episodeFromPlayerUrl(video.currentSrc);
         if (selection != null && selection !== bound.episode
           && (bound.confirmedSelection || selection !== bound.stale)) {
-          if (video.seeking || !(video.currentTime > 0)) return { episode: bound.episode, pending: true };
+          if ((sourceEpisode != null && sourceEpisode !== selection) || video.seeking || !(video.currentTime > 0)) {
+            return { episode: bound.episode, pending: true };
+          }
           state.selection = null;
           return null;
         }
-        const confirmed = bound.confirmedMedia;
-        const confirmedByChip = selection === bound.episode && confirmed?.source === video.currentSrc
-          && confirmed.object === video.srcObject;
-        const confirmedBySource = !video.srcObject
-          && recognitionApi.episodeFromPlayerUrl(video.currentSrc) === bound.episode;
-        if ((!confirmedByChip && !confirmedBySource) || video.seeking || !(video.currentTime > 0)) {
+        const confirmedBySource = sourceEpisode === bound.episode;
+        if (!confirmedBySource || video.seeking || !(video.currentTime > 0)) {
           return { episode: bound.episode, pending: true };
         }
       }
@@ -658,7 +659,8 @@
       runtime.mediaGeneration = ++mediaGeneration;
       runtime.watchedEpisode = null;
     }
-    const unavailable = route?.pending === true || (dreamCast && (episode === null || video !== dreamCastProof?.video));
+    const unavailable = route?.pending === true || runtime.nativeMediaEmptied === true
+      || (dreamCast && (episode === null || video !== dreamCastProof?.video));
     const reportedEpisode = route?.pending ? episode : unavailable ? null : episode;
     const watched = !unavailable && !runtime.pendingEpisodePlayback && rawWatched;
     // Cheap pre-throttle BEFORE the episode scan: readEpisode() walks the DOM
@@ -1091,6 +1093,7 @@
     }
     safeSendMessage({
       type: 'frame-visibility',
+      visibilitySequence: ++frameVisibilitySequence,
       pageUrl: location.href,
       frames,
       observedAt: Date.now()
@@ -1227,12 +1230,11 @@
         for (const video of routedVideos) {
           const state = videoRuntime.get(video).frameRoute;
           const bound = state.selection;
-          if (selection === bound.episode) bound.confirmedSelection = true;
-          if (!state.media || !hasReplacementMedia(video, state.media)) continue;
-          if (selection === bound.episode) {
-            bound.confirmedMedia = { source: video.currentSrc, object: video.srcObject };
+          if (!state.media || !hasReplacementMedia(video, state.media)) {
+            if (selection === bound.episode) bound.confirmedSelection = true;
+          } else if (selection != null && selection !== bound.episode) {
+            reportPlayerState(video, 'episode-selection');
           }
-          reportPlayerState(video, 'episode-selection');
         }
       }
       // Shadow hosts may have been attached by any mutation batch — rescan

@@ -4769,14 +4769,16 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
     await new Promise(resolve => setImmediate(resolve));
     await vm.runInContext("tabQueues['7']", context);
   };
-  const topReport = episode => ({ type: 'frame-visibility', pageUrl: top,
+  let visibilitySequence = 0;
+  const topReport = episode => ({ type: 'frame-visibility', pageUrl: top, visibilitySequence: ++visibilitySequence,
     frames: [{ src: wrapper, visible: true, episode, kodik: true, rect: { width: 800, height: 450 } }] });
   const nativeProgress = (currentTime, mediaGeneration = 1) => ({ type: 'player-progress', frameUrl: video, playerInstanceId: 'native',
     currentTime, mediaGeneration, duration: 310, locallyVisible: true, playbackStarted: true, playing: true, paused: false, reason: 'timeupdate' });
   const state = async () => (await storage.session.get('tab:7'))['tab:7'];
 
   await send(0, 'top', top, 0, { type: 'page-observed', url: top });
-  await send(0, 'top', top, 1, topReport(7));
+  const oldVisibility = topReport(7);
+  await send(0, 'top', top, 1, oldVisibility);
   await send(1, 'wrapper', wrapper, 2, { type: 'frame-visibility', pageUrl: wrapper,
     frames: [{ src: video, visible: true, rect: { width: 800, height: 450 } }] });
   await send(2, 'old-video', video, 3, { type: 'frame-visibility', pageUrl: video, frames: [] });
@@ -4784,6 +4786,11 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
   assert.equal((await state()).player.currentTime, 155);
   assert.equal((await state()).player.episode, 7);
 
+  await send(2, 'old-video', video, 5, {
+    ...nativeProgress(0), reason: 'durationchange', duration: null, readyState: 0,
+    playbackStarted: false, playing: false, paused: true,
+  });
+  assert.equal((await state()).player.currentTime ?? null, null);
   await send(0, 'top', top, 6, topReport(8));
   assert.equal((await state()).player.episode, 8);
   assert.equal((await state()).player.currentTime ?? null, null);
@@ -4792,6 +4799,9 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
   await send(2, 'old-video', video, 8, nativeProgress(158));
   assert.equal((await state()).player.currentTime ?? null, null);
   await send(2, 'old-video', video, 9, nativeProgress(11, 2));
+  assert.equal((await state()).player.currentTime, 11);
+  await send(0, 'top', top, 10, oldVisibility);
+  assert.equal((await state()).player.episode, 8);
   assert.equal((await state()).player.currentTime, 11);
   await send(2, 'old-video', video, 10, nativeProgress(159));
   assert.equal((await state()).player.currentTime, 11);
@@ -4820,10 +4830,15 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
   await send(3, 'new-video', replacementUrl, 16, {
     ...replacementProgress(0, 2), reason: 'loadedmetadata', playbackStarted: false, playing: false, paused: true,
   });
-  await send(0, 'top', top, 17, topReport(9));
-  await send(3, 'new-video', replacementUrl, 18, replacementProgress(22, 2));
+  await send(3, 'new-video', replacementUrl, 17, replacementProgress(0, 2));
+  assert.equal((await state()).player?.currentTime ?? null, null);
+  await send(0, 'top', top, 18, topReport(8));
+  await send(3, 'new-video', replacementUrl, 19, replacementProgress(15, 2));
+  assert.equal((await state()).player?.currentTime ?? null, null);
+  await send(0, 'top', top, 20, topReport(9));
+  await send(3, 'new-video', replacementUrl, 21, { ...replacementProgress(600, 2), duration: 900 });
   assert.equal((await state()).player.episode, 9);
-  assert.equal((await state()).player.currentTime, 22);
+  assert.equal((await state()).player.currentTime, 600);
   await send(2, 'old-video', video, 19, nativeProgress(156));
   assert.equal((await state()).players['old-video:native'], undefined);
 
