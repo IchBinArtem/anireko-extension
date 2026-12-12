@@ -2582,14 +2582,21 @@ test('embedded player resumes the new episode on the same source without changin
     const originalPosition = await position(3);
     const source = await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc);
     expect(source).toBeTruthy();
-    await frame.locator('#shadow-video').evaluate(video => {
+    await frame.locator('#shadow-video').evaluate(async video => {
+      const media = video as HTMLVideoElement;
+      const finished = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
+      media.currentTime = 120;
       document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
-      video.dispatchEvent(new Event('seeked'));
+      await finished;
+      window.dispatchEvent(new Event('pagehide'));
     });
-    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 120, paused: true });
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    expect(await position(5)).toBeUndefined();
+    expect(await position(3)).toBe(originalPosition);
+    // A reset starts the next episode on the same source.
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 0, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(5);
     expect(await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc)).toBe(source);
-    await expect.poll(() => position(5)).toBeCloseTo(120, 1);
     expect(await position(3)).toBe(originalPosition);
 
     // A paused seek across the completion threshold must not mark the new
@@ -2626,7 +2633,7 @@ test('embedded player resumes the new episode on the same source without changin
   }
 });
 
-test('same-task episode selection before a seek saves the next episode', async () => {
+test('same-task episode selection before a seek waits for playback before saving', async () => {
   const page = await context.newPage();
   try {
     const url = `${siteBase}/shadow-anime.html`;
@@ -2661,7 +2668,12 @@ test('same-task episode selection before a seek saves the next episode', async (
       });
     });
 
-    await expect.poll(async () => (await positions())[1]).toBeCloseTo(120, 1);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    expect((await positions())[1]).toBeUndefined();
+    await video.evaluate(element => (element as HTMLVideoElement).play());
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(5);
+    await video.evaluate(element => (element as HTMLVideoElement).pause());
+    await expect.poll(async () => (await positions())[1]).toBeGreaterThan(120);
     expect((await positions())[0]).toBe(original);
   } finally {
     await page.close();
