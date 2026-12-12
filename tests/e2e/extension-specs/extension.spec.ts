@@ -164,6 +164,8 @@ async function storedTabState(tabId: number) {
   return worker.evaluate(async (key) => (await chrome.storage.session.get(key))[key], `tab:${tabId}`);
 }
 
+declare const stateByTab: Record<string, { player?: { episode: number; currentTime: number; reason: string } }>;
+
 async function waitForPlayerProgress(tabId: number, expectedProgress: number) {
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
@@ -2579,6 +2581,7 @@ test('embedded player resumes the new episode on the same source without changin
     }, episode);
     const position = async (episode: number) => (await storedEpisode(episode))?.position;
     await expect.poll(() => position(3)).toBeCloseTo(8, 0);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     const originalPosition = await position(3);
     const source = await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc);
     expect(source).toBeTruthy();
@@ -2588,12 +2591,16 @@ test('embedded player resumes the new episode on the same source without changin
       media.currentTime = 120;
       document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
       await finished;
+      document.querySelector('button.chip--episode')!.remove();
       window.dispatchEvent(new Event('pagehide'));
     });
     await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     expect(await position(5)).toBeUndefined();
     expect(await position(3)).toBe(originalPosition);
     // A reset starts the next episode on the same source.
+    await frame.locator('#shadow-video').evaluate(video => {
+      video.insertAdjacentHTML('beforebegin', '<button class="chip chip--episode" aria-expanded="false">Серия 5</button>');
+    });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 0, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(5);
     expect(await frame.locator('#shadow-video').evaluate(video => (video as HTMLVideoElement).currentSrc)).toBe(source);
@@ -2654,9 +2661,10 @@ test('same-task episode selection before a seek waits for playback before saving
     const positions = () => worker.evaluate(async () => {
       const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
       const records = Object.values(history?.records || {}) as { episode: number; position: number }[];
-      return [3, 5].map(episode => records.find(record => record.episode === episode)?.position);
+      return [3, 5, 7].map(episode => records.find(record => record.episode === episode)?.position);
     });
     await expect.poll(async () => (await positions())[0]).toBeCloseTo(8, 0);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     const original = (await positions())[0];
 
     await video.evaluate(element => {
@@ -2671,11 +2679,13 @@ test('same-task episode selection before a seek waits for playback before saving
     await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     expect((await positions())[1]).toBeUndefined();
     await video.evaluate(element => (element as HTMLVideoElement).play());
-    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(5);
+    const livePlayer = () => worker.evaluate(id => stateByTab[String(id)]?.player, tabId);
+    await expect.poll(async () => (await livePlayer())?.episode).toBe(5);
     await video.evaluate(element => (element as HTMLVideoElement).pause());
     await expect.poll(async () => (await positions())[1]).toBeGreaterThan(120);
     expect((await positions())[0]).toBe(original);
 
+    const savedFive = (await positions())[1];
     // Neither an already playing video nor a repeated seek emits another play.
     await video.evaluate(async element => {
       const media = element as HTMLVideoElement;
@@ -2687,13 +2697,26 @@ test('same-task episode selection before a seek waits for playback before saving
       document.querySelector('button.chip--episode')!.textContent = 'Серия 7';
       await seek(140);
       await seek(150);
+      media.pause();
+    });
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    const beforeAdvance = await positions();
+    expect(beforeAdvance[0]).toBe(original);
+    // Calling play before the switch can advance episode 5 by a fraction of a second.
+    expect(beforeAdvance[1]).toBeCloseTo(savedFive!, 0);
+    expect(beforeAdvance[2]).toBeUndefined();
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      await media.play();
+      media.currentTime = 155;
     });
     await expect.poll(async () => {
-      const player = (await storedTabState(tabId))?.player;
-      return player?.episode === 7 && player.currentTime > 150 && player.reason !== 'seeked';
+      const player = await livePlayer();
+      return player?.episode === 7 && player.currentTime > 155 && player.reason !== 'seeked';
     }).toBe(true);
     await video.evaluate(element => (element as HTMLVideoElement).pause());
     await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    await expect.poll(async () => (await positions())[2]).toBeGreaterThan(155);
     expect((await positions())[0]).toBe(original);
   } finally {
     await page.close();
