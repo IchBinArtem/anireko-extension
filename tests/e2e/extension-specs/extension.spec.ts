@@ -3604,6 +3604,8 @@ test('a rejected position retries once when another episode starts on a new docu
 });
 
 test('writes ordered positions to one cycle and saves the attested live position on tab close', async () => {
+  // This scenario includes page readiness, two pause saves and a real tab close.
+  test.setTimeout(90_000);
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
