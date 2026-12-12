@@ -2640,6 +2640,51 @@ test('embedded player resumes the new episode on the same source without changin
   }
 });
 
+for (const chip of ['removed', 'reverted']) {
+  for (const exit of ['pause', 'pagehide']) {
+    test(`episode chip ${chip} before seeked preserves the checkpoint on ${exit}`, async () => {
+      const page = await context.newPage();
+      try {
+        const url = `${siteBase}/shadow-anime.html`;
+        await page.goto(url);
+        const tabId = await extensionTabId(url);
+        const frame = page.frameLocator('iframe');
+        const video = frame.locator('#shadow-video');
+        await video.evaluate(media => {
+          media.insertAdjacentHTML('beforebegin', '<button class="chip chip--episode" aria-expanded="false">Серия 3</button>');
+        });
+        await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
+        await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
+        const history = () => worker.evaluate(async id => {
+          await (globalThis as any).AniRekoTestHooks.waitForTabWork(id);
+          const stored = (await chrome.storage.local.get('watch-history'))['watch-history'];
+          return Object.values(stored?.records || {}).map((row: any) => [row.episode, Math.round(row.position)]);
+        }, tabId);
+        await expect.poll(history).toEqual([[3, 8]]);
+        await video.evaluate(async (element, scenario) => {
+          const media = element as HTMLVideoElement;
+          const button = document.querySelector('button.chip--episode')!;
+          const finished = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
+          media.addEventListener('seeking', () => {
+            if (scenario.chip === 'removed') button.remove();
+            else button.textContent = 'Серия 3';
+          }, { once: true });
+          media.currentTime = 120;
+          button.textContent = 'Серия 5';
+          await finished;
+          if (scenario.exit === 'pause') media.dispatchEvent(new Event('pause'));
+          else window.dispatchEvent(new Event('pagehide'));
+        }, { chip, exit });
+        await page.close();
+        await expect.poll(async () => await storedTabState(tabId) ?? null).toBeNull();
+        expect(await history()).toEqual([[3, 8]]);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+}
+
 test('same-task episode selection before a seek waits for playback before saving', async () => {
   const page = await context.newPage();
   try {
@@ -2661,7 +2706,7 @@ test('same-task episode selection before a seek waits for playback before saving
     const positions = () => worker.evaluate(async () => {
       const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
       const records = Object.values(history?.records || {}) as { episode: number; position: number }[];
-      return [3, 5, 7].map(episode => records.find(record => record.episode === episode)?.position);
+      return [3, 5, 7, 9].map(episode => records.find(record => record.episode === episode)?.position);
     });
     await expect.poll(async () => (await positions())[0]).toBeCloseTo(8, 0);
     await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
@@ -2705,19 +2750,33 @@ test('same-task episode selection before a seek waits for playback before saving
     // Calling play before the switch can advance episode 5 by a fraction of a second.
     expect(beforeAdvance[1]).toBeCloseTo(savedFive!, 0);
     expect(beforeAdvance[2]).toBeUndefined();
-    await video.evaluate(async element => {
-      const media = element as HTMLVideoElement;
-      await media.play();
-      media.currentTime = 155;
-    });
+    await video.evaluate(element => (element as HTMLVideoElement).play());
     await expect.poll(async () => {
       const player = await livePlayer();
-      return player?.episode === 7 && player.currentTime > 155 && player.reason !== 'seeked';
+      return player?.episode === 7 && player.currentTime > 150 && player.reason !== 'seeked';
     }).toBe(true);
     await video.evaluate(element => (element as HTMLVideoElement).pause());
     await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
-    await expect.poll(async () => (await positions())[2]).toBeGreaterThan(155);
+    await expect.poll(async () => (await positions())[2]).toBeGreaterThan(150);
     expect((await positions())[0]).toBe(original);
+
+    // Let both jumps finish while playing, without a further seek or play event.
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      await media.play();
+      document.querySelector('button.chip--episode')!.textContent = 'Серия 9';
+      for (const position of [160, 170]) {
+        const done = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
+        media.currentTime = position;
+        await done;
+      }
+    });
+    await expect.poll(async () => {
+      const player = await livePlayer();
+      return player?.episode === 9 && player.currentTime > 170 && player.reason === 'timeupdate';
+    }).toBe(true);
+    await video.evaluate(element => (element as HTMLVideoElement).pause());
+    await expect.poll(async () => (await positions())[3]).toBeGreaterThan(170);
   } finally {
     await page.close();
   }

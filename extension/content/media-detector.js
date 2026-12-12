@@ -476,7 +476,11 @@
       runtime.deferredSeek = null;
     }
     if (changedOnSameSource && video.currentTime > 1) {
-      if (reason === 'seeking') runtime.deferredSeek = null;
+      // Quarantine before the destination timeupdate: the player can remove
+      // or revert its chip while the native seek is still in flight.
+      if (reason === 'seeking') {
+        runtime.deferredSeek = { episode, position: video.currentTime, source: video.srcObject };
+      }
       if (reason === 'seeked' && seek && !video.seeking && seekEpisode === selectedEpisode) {
         runtime.deferredSeek = { episode, position: video.currentTime, source: video.srcObject };
       }
