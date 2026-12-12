@@ -46,6 +46,32 @@ test('legacy import ignores another account’s completion marker', async () => 
   assert.deepEqual([...result.animeIds], [109]);
 });
 
+test('popup history eviction cannot recreate a snapshot invalidated by a later write', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const binding = context.captureLocalWrite();
+  const get = storage.local.get;
+  let release;
+  let reportRead;
+  const held = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { reportRead = resolve; });
+  storage.local.get = async keys => {
+    if (keys === null) {
+      reportRead();
+      await held;
+    }
+    return get(keys);
+  };
+  const save = context.savePopupHistory(binding, 18, 101, {});
+  await started;
+  try {
+    await context.removeLocal(binding, 'popup-history:18:101');
+  } finally {
+    release();
+    await save;
+  }
+  assert.equal((await get('popup-history:18:101'))['popup-history:18:101'], undefined);
+});
+
 test('playback account checks reuse the session while explicit checks force one refresh', async () => {
   let requests = 0;
   const { context, storage } = loadServiceWorker({

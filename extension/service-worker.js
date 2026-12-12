@@ -1371,27 +1371,35 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
 const POPUP_HISTORY_TTL_MS = 24 * 60 * 60_000;
 const POPUP_HISTORY_LIMIT = 100;
 const popupHistoryKey = (userId, animeId) => `popup-history:${userId}:${animeId}`;
-let popupHistoryWrite = Promise.resolve();
+let popupHistoryPrune = Promise.resolve();
+let popupHistorySaveRevision = 0;
 
-function savePopupHistory(binding, userId, animeId, snapshot) {
+async function savePopupHistory(binding, userId, animeId, snapshot) {
   const key = popupHistoryKey(userId, animeId);
-  const write = popupHistoryWrite.then(async () => {
+  const revision = ++popupHistorySaveRevision;
+  // Preserve the original ordering against history invalidation. Only the
+  // eviction pass waits behind other eviction passes.
+  const saved = setLocal(binding, { [key]: { fetchedAt: Date.now(), snapshot } });
+  const prune = popupHistoryPrune.then(async () => {
+    await saved;
     requireLocalWrite(binding);
+    if (revision !== popupHistorySaveRevision) return;
     const now = Date.now();
     const entries = Object.entries(await chrome.storage.local.get(null))
-      .filter(([name]) => name.startsWith('popup-history:') && name !== key);
+      .filter(([name]) => name.startsWith('popup-history:'));
     const keep = new Set(entries
       .filter(([, value]) => Number.isFinite(value?.fetchedAt)
         && value.fetchedAt <= now && now - value.fetchedAt < POPUP_HISTORY_TTL_MS)
       .sort(([, a], [, b]) => b.fetchedAt - a.fetchedAt)
-      .slice(0, POPUP_HISTORY_LIMIT - 1)
+      .slice(0, POPUP_HISTORY_LIMIT)
       .map(([name]) => name));
-    const prune = entries.filter(([name]) => !keep.has(name)).map(([name]) => name);
-    if (prune.length) await removeLocal(binding, prune);
-    await setLocal(binding, { [key]: { fetchedAt: now, snapshot } });
+    if (revision !== popupHistorySaveRevision) return;
+    const evicted = entries.filter(([name]) => !keep.has(name)).map(([name]) => name);
+    if (evicted.length) await removeLocal(binding, evicted);
   });
-  popupHistoryWrite = write.catch(() => {});
-  return write;
+  // Observe both rejections immediately, even while a prior eviction is active.
+  popupHistoryPrune = Promise.all([saved, prune]).catch(() => {});
+  return prune;
 }
 
 function watchRefreshCurrent(revision, userId, animeId, effectiveAnimeId) {

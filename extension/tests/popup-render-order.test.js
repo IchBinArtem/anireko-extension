@@ -18,7 +18,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   recognitionTitle = 'Current anime', catalogTitle = 'Current anime', year = null, manual = false,
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
-  preferenceReply = null, privacyRead = null } = {}) {
+  preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -38,7 +38,8 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
     recognition: { title: recognitionTitle, episode: 3 },
     match: { status: 'ok', exact: true, manual, animeId: 1, title: catalogTitle, year, slug: 'current-anime' },
     taste: { status: tasteStatus, userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: tastePercent, labelKey: 'likely' },
-    player: { player: 'html5', playbackStarted: true, playing: false, currentTime: 100,
+    resumeAtOpen,
+    player: { player: 'html5', playbackStarted: true, playing, currentTime: 100,
       duration: 1000, episode: 3, progress: .1 } };
   const calls = [];
   let popupReloads = 0;
@@ -206,14 +207,16 @@ test('preference revocation hides rendered account cards and fences held cycle r
   assert.equal(ui.get('watch-current').textContent, '', 'late account response is not published');
 });
 
-test('turning sync off leaves the toggle available and restores the local resume point', async () => {
-  const ui = popup({ account: authorized(18), projection: currentCycleHistory() });
+test('turning sync off during playback restores the browser resume point and leaves the toggle available', async () => {
+  const ui = popup({ account: authorized(18), projection: currentCycleHistory(), playing: true,
+    resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 1371, episode: 1, userId: 18 } });
   await ui.done;
   await tick();
   ui.publishLocal({ 'auto-mark': { oldValue: true, newValue: false } });
   await tick();
   assert.equal(ui.get('auto-mark').disabled, false);
   assert.equal(ui.get('auto-mark').checked, false);
+  assert.equal(ui.get('sync-status-text').textContent, 'syncStatusOff');
   assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
 });
 

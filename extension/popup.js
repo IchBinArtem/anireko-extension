@@ -390,6 +390,7 @@
   document.getElementById('resume-sync').disabled = true;
   let syncAccountActive = false;
   let currentUserId = null;
+  let showSyncDisabled = () => {};
 
   async function renderAccount() {
     const requestedEpoch = accountActivityEpoch;
@@ -407,6 +408,10 @@
       syncStatusAction.hidden = kind !== 'off';
       syncStatusAction.textContent = t(key === 'watchSaveAccountChanged' ? 'syncStatusSwitchAccount' : 'syncStatusEnable');
       syncStatus.hidden = false;
+    };
+    showSyncDisabled = () => {
+      chip.classList.remove('sync-on');
+      showSyncStatus('off', 'syncStatusOff');
     };
     // AniReko signs in through a modal; the site opens it for this marker.
     const loginHref = `${siteBase}/${siteLocale}${DEEP_LINK_SIGN_IN}`;
@@ -477,7 +482,7 @@
             return true;
           } finally {
             syncWriting = false;
-            for (const control of syncControls()) control.disabled = false;
+            for (const control of syncControls()) control.disabled = syncToggleUnavailable;
           }
         }
         syncStatusAction.addEventListener('click', async () => {
@@ -511,8 +516,7 @@
               syncAccountActive = false;
               syncButton.disabled = true;
               rememberSyncPromptAnswered();
-              chip.classList.remove('sync-on');
-              showSyncStatus('off', 'syncStatusOff');
+              showSyncDisabled();
               await renderResume(false, true);
               return;
             }
@@ -731,7 +735,10 @@
         || !Number.isFinite(permission.acceptedAt);
     }
     if (syncToggleUnavailable) autoMarkToggle.disabled = true;
-    else if (changes['auto-mark']?.newValue === false) void renderResume(false, true).catch(() => {});
+    else if (changes['auto-mark']?.newValue === false) {
+      showSyncDisabled();
+      void renderResume(false, true).catch(() => {});
+    }
     if (statsInitialized) renderStats(stored['watch-history']);
   });
 
@@ -1403,7 +1410,7 @@
         if (completed && completed.at > (resume?.at || 0)) resume = completed;
       }
     }
-    if (!playing) {
+    if (!playing || (localOnly && !syncAccountActive && !resume)) {
       const projection = !localOnly && syncAccountActive && !watchHistoryOffline ? watchProjection : null;
       let progress = !localOnly && syncAccountActive ? watchProjection?.cachedResumeProgress : null;
       if (confirmedAnimeId !== null && projection?.snapshot?.history_adopted === false) {

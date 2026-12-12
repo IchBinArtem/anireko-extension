@@ -7,13 +7,15 @@ const test = require('node:test');
 const root = path.join(__dirname, '..');
 const base = 'https://dreamerscast.com/home/release/621-test';
 
-function sensor(hasNavigation = true, { pageUrl = base, title = '', playerWidth = 800 } = {}) {
+function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = '', playerWidth = 800 } = {}) {
   const listeners = new Map(), navigation = new Map(), windowListeners = new Map(), sent = [];
+  const frameListeners = new Map();
   const frame = {
     src: 'https://player.example/embed', contentWindow: {},
     contentDocument: { URL: 'https://player.example/embed' },
     closest: () => null,
     getRootNode: () => document,
+    addEventListener(type, fn) { frameListeners.set(type, fn); },
     getBoundingClientRect: () => ({width:playerWidth,height:450}),
   };
   let label = 'Серия 1';
@@ -26,7 +28,8 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', playerWidth 
       return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {} };
     },
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type,list); },
-    querySelectorAll(selector) { if (selector === 'iframe' || selector === 'video, iframe') return [frame];
+    querySelectorAll(selector) { if (selector === 'main h1, article h1' && heading) return [{ textContent: heading, closest: () => null }];
+      if (selector === 'iframe' || selector === 'video, iframe') return [frame];
       if (selector === '#player video' || selector === 'video') return [video];
       if (selector === '#player .pjs-player-active-pl') return [{textContent:label}]; return []; },
     querySelector(selector) {
@@ -53,14 +56,27 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', playerWidth 
       windowListeners.get('extension-message')({ type: 'anireko-resume-hint', documentToken, position: 300 });
       return hints;
     },
-    relay(origin, episode) {
-      windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type: 'episodeChange', episode } });
+    relay(origin, episode, type = 'episodeChange') {
+      windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
     },
+    reloadFrame() { frameListeners.get('load')(); },
     episode(value) { for (const fn of listeners.get('anireko-dreamcast-prototype') || []) fn({detail:JSON.stringify({episode:value})}); },
     navigate(url) {context.location=new URL(url); if (hasNavigation) navigation.get('currententrychange')({isTrusted:true});
       else windowListeners.get('popstate')();},
     last() {return sent.filter(m => m.type === 'player-progress').at(-1);}};
 }
+
+test('relative iframe episode messages start at the declared episode and reset on frame load', () => {
+  const f = sensor();
+  f.frame.src += '?episode=3';
+  f.frame.contentDocument = null;
+  const episodes = () => f.sent.filter((message) => message.sourceKind === 'player-message').map(message => message.episode);
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  f.reloadFrame();
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  assert.deepEqual(episodes(), [4, 5, 4]);
+});
 
 test('resume hints reset on SPA navigation and stay suppressed after a hash-only change', () => {
   const f = sensor();
@@ -79,8 +95,9 @@ test('a generic episode URL with a small iframe does not start frame polling', (
   });
   assert.equal(unrelated.intervalStarts, 0);
   const anime = sensor(true, {
-    pageUrl: 'https://example.test/anime/release',
-    title: 'Anime Title',
+    pageUrl: 'https://example.test/release',
+    title: 'Streaming service',
+    heading: 'Anime Title',
   });
   assert.equal(anime.intervalStarts, 1);
 });

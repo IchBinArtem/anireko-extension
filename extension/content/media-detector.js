@@ -14,6 +14,7 @@
   let lastEpisode = null;
   let eventEpisode = null;
   const relayedEpisodes = new WeakMap();
+  const observedRelayFrames = new WeakSet();
   let lastVoice = '';
   let metadataSignature = '';
   let observedUrl = '';
@@ -721,8 +722,15 @@
     if (!['http:', 'https:'].includes(declaredUrl.protocol) || event.origin !== declaredUrl.origin) return;
     const sourceDocument = fromPlayerFrame.contentDocument;
     if (sourceDocument && sourceDocument.URL.split('#', 1)[0] !== declaredUrl.href.split('#', 1)[0]) return;
+    if (!observedRelayFrames.has(fromPlayerFrame)) {
+      observedRelayFrames.add(fromPlayerFrame);
+      fromPlayerFrame.addEventListener('load', () => relayedEpisodes.delete(fromPlayerFrame));
+    }
     const previous = relayedEpisodes.get(fromPlayerFrame);
-    const currentEpisode = previous?.src === src && previous.document === sourceDocument ? previous.episode : null;
+    const currentEpisode = previous?.src === src && previous.document === sourceDocument
+      ? previous.episode
+      : episodeFromFrameHost(fromPlayerFrame) ?? recognitionApi.episodeFromPlayerUrl(src)
+        ?? episodeFromPlayerAttributes();
     const episode = recognitionApi.episodeFromPlayerMessage(payload, currentEpisode);
     if (episode === null) return;
     relayedEpisodes.set(fromPlayerFrame, { src, document: sourceDocument, episode });
@@ -777,16 +785,20 @@
     return (hasAnimeSignal || isDreamCastRelease()) && hasPlayerElement();
   }
 
-  function reportTopMetadata() {
-    if (window !== window.top) return;
+  function topPageTitle() {
     const primaryHeadings = [...document.querySelectorAll('main h1, article h1')]
       .map((element) => element.textContent || '');
     const ogTitle = document.querySelector('meta[property="og:title"]')?.content || '';
-    const title = recognitionApi.choosePageTitle({
+    return recognitionApi.choosePageTitle({
       primaryHeadings,
       ogTitle,
       documentTitle: document.title
     });
+  }
+
+  function reportTopMetadata() {
+    if (window !== window.top) return;
+    const title = topPageTitle();
     if (!title || !likelyAnimePage(title)) return;
     const alternativeTitles = recognitionApi.currentTitleAlternatives(document, title);
     const signature = JSON.stringify([location.href, title, alternativeTitles]);
@@ -819,7 +831,7 @@
         }
       }));
     const ownsVideo = Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
-    const shouldPoll = window === window.top ? likelyAnimePage(document.title) : ownsVideo;
+    const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle()) : ownsVideo;
     if (!frameVisibilityTimer && shouldPoll) {
       frameVisibilityTimer = setInterval(reportFrameVisibility, 5000);
     } else if (frameVisibilityTimer && !shouldPoll) {
