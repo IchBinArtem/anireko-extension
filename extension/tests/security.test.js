@@ -146,6 +146,28 @@ test('top-frame player hints require bounded HTTP iframe geometry and episode', 
   }, sender, 'extension-id').reason, 'payload_invalid');
 });
 
+test('active wrapper frame visibility uses the browser origin when its sender URL is about:blank', () => {
+  const now = 1_800_000_000_000;
+  const trust = load('lib/trust.js', { Date: { now: () => now } }).AniRekoTrust;
+  const sender = {
+    id: 'extension-id', frameId: 4, documentId: 'wrapper-doc', documentLifecycle: 'active',
+    url: 'about:blank', origin: 'https://anime.example',
+    tab: { id: 7, url: 'https://anime.example/watch' },
+  };
+  const report = {
+    type: 'frame-visibility', observedAt: now, frames: [],
+    documentToken: '1234567890abcdef', documentUrl: 'https://anime.example/wrapper',
+  };
+  const validate = (message, source) => trust.validateSensorMessage(message, source, 'extension-id').ok;
+  assert.equal(validate(report, sender), true);
+  assert.equal(validate({ ...report, documentUrl: 'https://other.example/wrapper' }, sender), false);
+  assert.equal(validate({ ...report, type: 'player-progress' }, sender), false);
+  assert.equal(validate(report, { ...sender, frameId: 0 }), false);
+  assert.equal(validate(report, { ...sender, documentId: undefined }), false);
+  assert.equal(validate(report, { ...sender, documentLifecycle: 'cached' }), false);
+  assert.equal(validate(report, { ...sender, origin: 'null' }), false);
+});
+
 test('child frames may report only their own bounded iframe visibility', () => {
   const now = 1_800_000_000_000;
   const trust = load('lib/trust.js', { Date: { now: () => now } }).AniRekoTrust;
@@ -201,6 +223,13 @@ test('nested player visibility requires one unique visible chain from the top do
       ]),
     }, 'top', 'https://player.example/video?id=42', 'player') },
     { visible: true, episode: null },
+  );
+  assert.deepEqual(
+    { ...trust.resolveFrameContext({
+      ...reports,
+      top: { ...reports.top, frames: [{ ...reports.top.frames[0], kodik: true, episode: null }] },
+    }, 'top', 'https://player.example/video?id=42', 'player') },
+    { visible: true, episode: null, kodik: true },
   );
   const diamond = {
     top: report('https://anime.example/watch', [

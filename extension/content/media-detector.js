@@ -479,58 +479,82 @@
       : video.currentSrc && video.currentSrc !== previous.source && (!video.src || video.src === video.currentSrc));
   }
 
-  function framePlaybackRoute(video, runtime, selection) {
+  const frameMediaSlots = new WeakMap();
+  const maxPendingSources = 32;
+
+  function frameRouteState(video, runtime) {
     if (window === window.top) return null;
+    if (runtime.frameRoute) return runtime.frameRoute;
+    const parent = video.parentNode;
+    const slot = parent && frameMediaSlots.get(parent);
+    // Only a replacement in the same slot may keep the route binding. A
+    // different player (including another still-mounted video) starts fresh.
+    const sameNamedSlot = video.id && slot?.owner.id === video.id;
+    const sameAnonymousMedia = !video.id && slot && !slot.owner.id && slot.media
+      && (video.srcObject ? video.srcObject === slot.media.object
+        : video.src && video.src === slot.media.source);
+    if (slot && !slot.owner.isConnected && (sameNamedSlot || sameAnonymousMedia)) {
+      slot.owner = video;
+      return runtime.frameRoute = slot;
+    }
+    const route = runtime.frameRoute = { owner: video, media: null, pending: null, selection: null };
+    if (parent && (!slot || !slot.owner.isConnected)) frameMediaSlots.set(parent, route);
+    return route;
+  }
+
+  function framePlaybackRoute(video, state, selection) {
+    if (!state) return null;
     const url = location.href.split('#', 1)[0];
     const episode = recognitionApi.episodeFromPlayerUrl(url);
-    const previous = runtime.frameMediaRoute;
-    let pending = runtime.pendingFrameRoute;
-    if (!pending && previous && previous.url !== url && episode != null && episode !== previous.episode) {
-      pending = runtime.pendingFrameRoute = { url, rejectedSources: new Set(), rejectedObjects: new WeakSet() };
+    const previous = state.media;
+    if (!state.pending && previous && previous.url !== url && episode != null && episode !== previous.episode) {
+      state.pending = { sourceOwners: new Map(), objectOwners: new WeakMap() };
     }
+    const pending = state.pending;
     if (!pending) {
-      const bound = runtime.frameRouteSelection;
+      const bound = state.selection;
       if (bound?.url !== url) {
-        runtime.frameRouteSelection = null;
+        state.selection = null;
         return null;
       }
       if (selection === bound.episode) bound.confirmedSelection = true;
-      // The old chip is untrusted on the old media. A loaded replacement can
-      // corroborate a chip change, including a return to the previous episode.
-      if (previous && selection != null && selection !== bound.episode
-        && (bound.confirmedSelection || selection !== bound.stale) && hasReplacementMedia(video, previous)) {
-        runtime.frameRouteSelection = null;
-        return null;
+      if (previous && (video.readyState === 0 || hasReplacementMedia(video, previous))) {
+        // Metadata can precede the chip update. Keep the known source as the
+        // anchor until the new source has an eligible episode selection.
+        if (hasReplacementMedia(video, previous) && selection != null && selection !== bound.episode
+          && (bound.confirmedSelection || selection !== bound.stale)) {
+          state.selection = null;
+          return null;
+        }
+        return { episode: bound.episode, pending: true };
       }
       return bound;
     }
 
-    if (pending.url !== url) {
-      // The currently assigned source may already belong to this new route.
-      // Reject only a request we observed while the superseded route was current.
-      if (pending.requestedSource && pending.requestedSource !== previous.source) {
-        pending.rejectedSources.add(pending.requestedSource);
+    const requested = video.src || video.currentSrc;
+    if (video.srcObject) {
+      if (video.srcObject !== previous.object && !pending.objectOwners.has(video.srcObject)) {
+        pending.objectOwners.set(video.srcObject, url);
       }
-      if (pending.requestedObject && pending.requestedObject !== previous.object) {
-        pending.rejectedObjects.add(pending.requestedObject);
-      }
-      pending.url = url;
+    } else if (requested && requested !== previous.source && !pending.sourceOwners.has(requested)
+      && pending.sourceOwners.size < maxPendingSources) {
+      pending.sourceOwners.set(requested, url);
     }
-    pending.requestedSource = video.src || video.currentSrc;
-    pending.requestedObject = video.srcObject;
+    // A request belongs to the route where it was first observed. A return
+    // can admit that route's request without accepting it on an intervening route.
+    const sourceOwner = video.srcObject
+      ? pending.objectOwners.get(video.srcObject) : pending.sourceOwners.get(video.currentSrc);
     const returned = url === previous.url && video.currentSrc === previous.source
       && video.srcObject === previous.object && video.src === previous.requestedSource;
-    const replaced = hasReplacementMedia(video, previous) && (video.srcObject
-      ? !pending.rejectedObjects.has(video.srcObject) : !pending.rejectedSources.has(video.currentSrc));
+    const replaced = sourceOwner === url && hasReplacementMedia(video, previous);
     if (!returned && !replaced) return { episode, pending: true };
 
-    runtime.pendingFrameRoute = null;
+    state.pending = null;
     const resolved = returned ? previous.episode : episode;
-    runtime.frameRouteSelection = resolved == null ? null : { url, episode: resolved,
+    state.selection = resolved == null ? null : { url, episode: resolved,
       stale: selection, previousEpisode: previous.episode, confirmedSelection: selection === resolved };
-    return runtime.frameRouteSelection;
+    return state.selection;
   }
-
   function reportPlayerState(video, reason, seek = null, seekEpisode = null) {
     handleUrlChangeIfAny();
     const now = Date.now();
@@ -542,13 +566,15 @@
     // The embedded player updates its selected episode button while the
     // outer web component can retain the episode it was initialized with.
     const selection = selectedEmbeddedEpisode();
-    let route = framePlaybackRoute(video, runtime, selection);
+    const routeState = frameRouteState(video, runtime);
+    if (routeState && routeState.owner !== video) return;
+    let route = framePlaybackRoute(video, routeState, selection);
     if (route && !route.pending && selection != null && selection !== route.stale
       && selection !== route.previousEpisode && selection !== route.episode) {
-      runtime.frameRouteSelection = route = null;
+      routeState.selection = route = null;
     }
     const selectedEpisode = route ? null : selection;
-    const sameSource = runtime.reportedSource === video.currentSrc;
+    const sameSource = runtime.reportedSource === video.currentSrc && runtime.reportedObject === video.srcObject;
     const retainedSelection = sameSource ? runtime.reportedSelection : null;
     const episode = route ? route.episode : selectedEpisode ?? retainedSelection ?? readEpisode(true);
     const changedOnSameSource = selectedEpisode !== null && sameSource && runtime.reportedEpisode !== episode;
@@ -624,10 +650,11 @@
     runtime.lastReportAt = now;
     if (!route?.pending) {
       runtime.reportedSource = video.currentSrc;
+      runtime.reportedObject = video.srcObject;
       runtime.reportedEpisode = reportedEpisode;
       runtime.reportedSelection = route?.episode ?? selectedEpisode ?? retainedSelection;
-      if (window !== window.top && video.readyState >= 1 && (video.currentSrc || video.srcObject)) {
-        runtime.frameMediaRoute = { url: location.href.split('#', 1)[0], episode: reportedEpisode,
+      if (routeState && video.readyState >= 1 && (video.currentSrc || video.srcObject)) {
+        routeState.media = { url: location.href.split('#', 1)[0], episode: reportedEpisode,
           source: video.currentSrc, requestedSource: video.src, object: video.srcObject };
       }
     }
@@ -685,7 +712,10 @@
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
     video.addEventListener('loadstart', () => {
-      if (videoRuntime.get(video)?.pendingFrameRoute) reportPlayerState(video, 'loadstart');
+      const frameRoute = videoRuntime.get(video)?.frameRoute;
+      if (frameRoute?.pending || (frameRoute?.media && frameRoute.media.url !== location.href.split('#', 1)[0])) {
+        reportPlayerState(video, 'loadstart');
+      }
     }, { passive: true });
     video.addEventListener('emptied', () => {
       const runtime = videoRuntimeOf(video);
@@ -773,7 +803,7 @@
     }
     const frameVideo = window !== window.top ? [...connectedVideos].find(video => video.isConnected) : null;
     const frameRuntime = frameVideo && videoRuntime.get(frameVideo);
-    if (frameRuntime?.pendingFrameRoute || frameRuntime?.frameRouteSelection) {
+    if (frameRuntime?.frameRoute?.pending || frameRuntime?.frameRoute?.selection) {
       reportPlayerState(frameVideo, 'episode-change');
       return;
     }
@@ -859,7 +889,7 @@
   }
 
   function reportEpisodeMessage(event) {
-    if (window !== window.top || !event?.source) return;
+    if (!event?.source) return;
     let payload = event.data;
     if (typeof payload === 'string') {
       try {
@@ -882,8 +912,8 @@
     if (!fromPlayerFrame) return;
     if (kodikEpisode) {
       const src = fromPlayerFrame.src;
-      if (!fromPlayerFrame.closest('#player_kodik') || !URL.canParse(src)
-        || event.origin !== new URL(src).origin) return;
+      if (!URL.canParse(src) || event.origin !== new URL(src).origin
+        || !fromPlayerFrame.closest('#player_kodik')) return;
       const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
       if (episode === null) return;
       observeKodikFrame(fromPlayerFrame);
@@ -994,6 +1024,7 @@
       .slice(0, 50).map((frame) => ({
         src: frame.src,
         visible: isLocallyVisible(frame),
+        kodik: frame.closest('#player_kodik') ? true : undefined,
         episode: episodeFromKodikFrame(frame)
           ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
         rect: {
@@ -1102,10 +1133,18 @@
         reportPlayerState(video, 'player-close');
         connectedVideos.delete(video);
       }
+      const route = location.href.split('#', 1)[0];
+      const unconfirmed = isTop ? [] : [...connectedVideos].map(video => videoRuntime.get(video)?.frameRoute?.selection)
+        .filter(bound => bound?.url === route && !bound.confirmedSelection);
+      let chipChanged = false;
       let mediaAdded = false;
       let episodeUiAdded = false;
       let visibilityChanged = false;
       for (const record of records) {
+        if (unconfirmed.length && !chipChanged) {
+          const target = record.type === 'characterData' ? record.target.parentElement : record.target;
+          chipChanged = Boolean(target?.closest?.('button.chip--episode'));
+        }
         if (record.type === 'attributes') {
           if (isDreamCastRelease() && record.target?.closest?.('#player')
             && ['class','src'].includes(record.attributeName)) episodeUiAdded = true;
@@ -1123,9 +1162,19 @@
           }
         }
         for (const node of record.addedNodes) {
+          if (unconfirmed.length && !chipChanged) {
+            chipChanged = Boolean(node.matches?.('button.chip--episode') || node.querySelector?.('button.chip--episode'));
+          }
           const result = inspectAddedNode(node);
           mediaAdded ||= result.media;
           episodeUiAdded ||= result.episodeUi;
+        }
+      }
+      if (chipChanged) {
+        // Record the chip independently of the playback report throttle.
+        const selection = selectedEmbeddedEpisode();
+        for (const bound of unconfirmed) {
+          if (selection === bound.episode) bound.confirmedSelection = true;
         }
       }
       // Shadow hosts may have been attached by any mutation batch — rescan
@@ -1198,6 +1247,8 @@
         document.querySelectorAll('video').forEach(bindVideo);
         deepScanForMedia(true);
         reportFrameVisibility();
+        // The parent may commit its navigation after this wrapper starts.
+        if (hasNestedFrame && !hasVideo) setTimeout(reportFrameVisibility, 1000);
         return true;
       };
       // A child parsed before startup will not appear in a later mutation.

@@ -4354,14 +4354,19 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   }
   if (!stateMatchesLatestReceipt(tabId, current)) return;
   const detectedPlayer = activePlayer(current, { requireConfirmedVisibility: false });
-  const trustedPlayer = detectedPlayer && AniRekoTrust.playerVisibilityConfirmed(detectedPlayer)
+  // Before the Kodik relay arrives (including after a same-src reload),
+  // a series observation is unassigned, not a feature-length resume point.
+  const kodikEpisodePending = detectedPlayer?.episode == null && detectedPlayer?.frameId > 0
+    && current.match?.type !== 'MOVIE' && current.match?.totalEpisodes !== 1
+    && frameContext(current, detectedPlayer.frameUrl, detectedPlayer.documentId)?.kodik === true;
+  const trustedPlayer = !kodikEpisodePending && detectedPlayer && AniRekoTrust.playerVisibilityConfirmed(detectedPlayer)
     ? detectedPlayer
     : null;
   const dreamCastPage = isDreamCastReleaseUrl(current.pageUrl);
   current.player = trustedPlayer || (dreamCastPage ? null : activePlayerHint(current));
   // Keep the visible player on screen without attributing another frame's
   // episode or voice to it while the highest-ranked candidate is unconfirmed.
-  const visiblePlayer = !trustedPlayer && detectedPlayer && !dreamCastPage ? activePlayer(current) : null;
+  const visiblePlayer = !trustedPlayer && !kodikEpisodePending && detectedPlayer && !dreamCastPage ? activePlayer(current) : null;
   current.displayPlayer = visiblePlayer?.paused === true && visiblePlayer.playbackStarted === true
     ? visiblePlayer
     : null;

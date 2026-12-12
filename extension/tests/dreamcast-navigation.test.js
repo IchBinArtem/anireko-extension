@@ -72,9 +72,9 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
     relay(origin, episode, type = 'episodeChange') {
       windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
     },
-    kodik(episode) {
+    kodik(episode, origin = 'https://player.example') {
       frame.closest = selector => selector === '#player_kodik' ? frame : null;
-      windowListeners.get('message')({ origin: 'https://player.example', source: frame.contentWindow,
+      windowListeners.get('message')({ origin, source: frame.contentWindow,
         data: { key: 'kodik_player_current_episode', value: { episode } } });
     },
     frameEpisode() {

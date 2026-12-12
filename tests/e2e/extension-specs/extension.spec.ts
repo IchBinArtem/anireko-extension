@@ -2096,7 +2096,75 @@ test('associates the relayed Kodik episode with the visible nested video', async
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(7);
     popup = await openPopup(tabId);
     await expect(popup.locator('#playback-row')).toBeVisible();
+    await expect(popup.locator('#progress-time')).toHaveText(/2:\d{2}\s*\/\s*5:10/u);
     await expect(popup.locator('#episode')).toHaveText('Серия 7');
+  } finally { await popup?.close(); await page.close(); }
+});
+
+test('Kodik same-src reload does not expose an unlabeled resume after the next relay', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const url = siteBase + '/kodik-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    await expect.poll(async () => (await storedTabState(tabId))?.match?.animeId).toBe(4242);
+    const outer = page.locator('#outer-player');
+    const nested = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 155, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player)
+      .toMatchObject({ episode: 7, playing: true });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.currentTime ?? 0).toBeGreaterThanOrEqual(155);
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 160, paused: true });
+    await expect.poll(() => worker.evaluate(async () => {
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      return Object.values(history?.records || {}).some((row: any) =>
+        row.episode === 7 && row.lastLaunch?.position >= 160);
+    })).toBe(true);
+    const newWrapper = page.waitForEvent('framenavigated', frame => frame.url().endsWith('/kodik-wrapper.html'));
+    await outer.evaluate(element => { (element as HTMLIFrameElement).contentWindow!.location.reload(); });
+    await newWrapper;
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode ?? null).toBeNull();
+    await nested.locator('#nested-video').evaluate((_, origin) => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+    }, siteBase);
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(8);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 8');
+    const previousPosition = popup.locator('#last-launch-position:visible, #resume:visible');
+    await expect.poll(async () => (await previousPosition.allTextContents()).some(text => text.includes('Серия 7'))).toBe(true);
+    await expect(popup.locator('#playback-row')).toBeHidden();
+    expect(await popup.locator('#resume:visible').allTextContents()).not.toContainEqual(expect.stringMatching(/^2:35/u));
+    const history = await worker.evaluate(async () => {
+      const stored = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      return Object.values(stored?.records || {}).filter((row: any) => row.animeId === 4242)
+        .map((row: any) => ({ episode: row.episode, position: row.position }));
+    });
+    expect(history).toContainEqual({ episode: 7, position: 160 });
+    expect(history.some(row => row.episode === null || (row.episode === 8 && row.position > 0))).toBe(false);
+  } finally { await popup?.close(); await page.close(); }
+});
+
+test('Kodik preserves episode-less playback for an identified movie', async () => {
+  await fetch(apiBase + '/__test/cycle-history?movie=1');
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const url = siteBase + '/kodik-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    await expect.poll(async () => (await storedTabState(tabId))?.match?.type).toBe('MOVIE');
+    const nested = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+    await nested.locator('#nested-video').evaluate(() => {
+      // This movie never emits the series relay.
+      document.addEventListener('playing', event => event.stopPropagation(), { capture: true });
+    });
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 155, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player)
+      .toMatchObject({ episode: null, playing: true, frameVisible: true });
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#playback-row')).toBeVisible();
+    await expect(popup.locator('#progress-time')).toHaveText(/2:\d{2}\s*\/\s*5:10/u);
   } finally { await popup?.close(); await page.close(); }
 });
 
@@ -4943,5 +5011,180 @@ test('iframe route changes update registered shadow video without a playback eve
       document.dispatchEvent(new CustomEvent('episodechange', { detail: { episode: 5 } }));
     });
     await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
+  } finally { await page.close(); }
+});
+
+async function loadRouteFixtureSource(video: ReturnType<Page['locator']>, asset: string, episode?: number) {
+  await video.evaluate(async (element, input) => {
+    const media = element as HTMLVideoElement;
+    if (input.episode != null) document.querySelector('.chip--episode')!.textContent = 'Серия ' + input.episode;
+    const metadata = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+    media.src = '/episode.mp4?asset=' + input.asset;
+    await metadata;
+  }, { asset, episode });
+}
+
+test('loaded metadata before the previous chip still binds the replacement to that episode', async () => {
+  const page = await context.newPage();
+  try {
+    const { video, playback, state, history, publish } = await openFrameRouteFixture(page);
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await publish(1.25);
+    await loadRouteFixtureSource(video, 'metadata-first-route10', 10);
+    await playback(42);
+    await expect.poll(history).toContainEqual({ episode: 10, position: 42 });
+    await loadRouteFixtureSource(video, 'metadata-first-return');
+    await publish(1.5);
+    await video.evaluate(() => { document.querySelector('.chip--episode')!.textContent = 'Серия 5'; });
+    await playback(140);
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 140 });
+    await expect.poll(history).toContainEqual({ episode: 5, position: 140 });
+    expect(await history()).toContainEqual({ episode: 10, position: 42 });
+  } finally { await page.close(); }
+});
+
+test('returning to a pending iframe route admits its own request after an intervening route', async () => {
+  const page = await context.newPage();
+  let release!: () => void;
+  let observed!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const requested = new Promise<void>(resolve => { observed = resolve; });
+  try {
+    await page.route('**/episode.mp4?asset=returning-owner', async route => {
+      observed();
+      await held;
+      await route.continue().catch(() => {});
+    });
+    const { video, playback, state, history, publish } = await openFrameRouteFixture(page);
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await publish(1.25);
+    await video.evaluate(element => { (element as HTMLVideoElement).src = '/episode.mp4?asset=returning-owner'; });
+    await requested;
+    await publish(1.5);
+    await video.evaluate(() => history.pushState({}, '', '?episode=11'));
+    await publish(1.75);
+    await expect.poll(state).toMatchObject({ episode: 11, currentTime: null });
+    await video.evaluate(() => history.back());
+    await expect.poll(() => video.evaluate(() => location.search)).toBe('?episode=10');
+    await publish(2);
+    await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
+    release();
+    await expect.poll(() => video.evaluate(element => (element as HTMLVideoElement).readyState)).toBeGreaterThan(0);
+    await playback(66);
+    await expect.poll(state).toMatchObject({ episode: 10, currentTime: 66 });
+    await expect.poll(history).toContainEqual({ episode: 10, position: 66 });
+    expect((await history()).some(row => row.episode === 11)).toBe(false);
+  } finally { release(); await page.close(); }
+});
+
+test('remounting the same iframe player keeps route ownership despite its stale chip', async () => {
+  const page = await context.newPage();
+  try {
+    const { video, playback, state, history, publish } = await openFrameRouteFixture(page);
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await publish(1.25);
+    await loadRouteFixtureSource(video, 'remounted-route10');
+    await playback(42);
+    await expect.poll(history).toContainEqual({ episode: 10, position: 42 });
+    await video.evaluate(async element => {
+      const current = element as HTMLVideoElement;
+      const next = document.createElement('video');
+      next.id = current.id;
+      next.style.cssText = current.style.cssText;
+      next.muted = true;
+      const metadata = new Promise<void>(resolve => next.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      next.src = current.currentSrc;
+      current.replaceWith(next);
+      await metadata;
+    });
+    await video.evaluate(() => {
+      parent.postMessage({ eventType: 'selectEpisode', data: '5' }, '*');
+      document.dispatchEvent(new CustomEvent('episodechange', { detail: { episode: 5 } }));
+    });
+    await playback(72);
+    await expect.poll(state).toMatchObject({ episode: 10, currentTime: 72 });
+    await expect.poll(history).toContainEqual({ episode: 10, position: 72 });
+    expect(await history()).toContainEqual({ episode: 5, position: 80 });
+
+    // A different video slot must still use its own selection on this route.
+    await video.evaluate(element => {
+      const current = element as HTMLVideoElement;
+      const next = document.createElement('video');
+      next.id = 'other-video';
+      next.style.cssText = current.style.cssText;
+      next.muted = true;
+      next.src = '/episode.mp4?asset=different-player';
+      document.querySelector('.chip--episode')!.textContent = 'Серия 7';
+      current.replaceWith(next);
+    });
+    const frame = page.frameLocator('iframe');
+    await setSyntheticPlayback(frame, '#other-video', { currentTime: 92, paused: false });
+    await setSyntheticPlayback(frame, '#other-video', { currentTime: 92, paused: true });
+    await expect.poll(state).toMatchObject({ episode: 7, currentTime: 92 });
+    await expect.poll(history).toContainEqual({ episode: 7, position: 92 });
+    expect(await history()).toContainEqual({ episode: 10, position: 72 });
+  } finally { await page.close(); }
+});
+
+test('iframe loadstart records an unloaded srcObject under its requesting route', async () => {
+  const page = await context.newPage();
+  try {
+    const { video, playback, state, history } = await openFrameRouteFixture(page);
+    await video.evaluate(element => {
+      history.pushState({}, '', '?episode=10');
+      const media = element as HTMLVideoElement;
+      const stream = new MediaStream();
+      media.srcObject = stream;
+      // Model loadstart before metadata for an empty stream; the native
+      // metadata event will come only once its first track delivers frames.
+      media.dispatchEvent(new Event('loadstart'));
+      history.pushState({}, '', '?episode=11');
+      document.body.classList.add('observe-stream-route');
+    });
+    await expect.poll(state).toMatchObject({ episode: 11, currentTime: null });
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      const stream = media.srcObject as MediaStream;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 32;
+      const ctx = canvas.getContext('2d')!;
+      const metadata = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      const output = canvas.captureStream(10);
+      stream.addTrack(output.getVideoTracks()[0]);
+      const timer = setInterval(() => { ctx.fillRect(0, 0, 32, 32); }, 40);
+      try { await metadata; } finally { clearInterval(timer); }
+    });
+    await video.evaluate(element => element.dispatchEvent(new Event('pause')));
+    await expect.poll(async () => (await state())?.reason).toBe('pause');
+    await expect.poll(state).toMatchObject({ episode: 11, currentTime: null, frameRoutePending: true });
+    expect((await history()).some(row => row.episode === 11)).toBe(false);
+    await video.evaluate(element => { (element as HTMLVideoElement).srcObject = null; });
+    await loadRouteFixtureSource(video, 'after-late-track');
+    await playback(66);
+    await expect.poll(history).toContainEqual({ episode: 11, position: 66 });
+  } finally { await page.close(); }
+});
+
+test('a throttled iframe tick does not miss chip hydration before fresh media', async () => {
+  const page = await context.newPage();
+  try {
+    const { video, playback, state, history, publish } = await openFrameRouteFixture(page);
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await publish(1.25);
+    await loadRouteFixtureSource(video, 'before-hydration');
+    await playback(42);
+    await expect.poll(history).toContainEqual({ episode: 10, position: 42 });
+    await publish(1.5);
+    await video.evaluate(async element => {
+      document.querySelector('.chip--episode')!.textContent = 'Серия 10';
+      element.dispatchEvent(new Event('timeupdate'));
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      document.querySelector('.chip--episode')!.textContent = 'Серия 5';
+    });
+    await loadRouteFixtureSource(video, 'after-hydration');
+    await playback(140);
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 140 });
+    await expect.poll(history).toContainEqual({ episode: 5, position: 140 });
+    expect(await history()).toContainEqual({ episode: 10, position: 42 });
   } finally { await page.close(); }
 });

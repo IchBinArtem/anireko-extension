@@ -74,7 +74,7 @@
     const targetDocument = uniqueUrlMatch(reports, targetUrl, (report) => report.documentUrl);
     if (targetDocument?.documentId !== targetDocumentId) return null;
 
-    const queue = [{ report: root, episodes: [], path: new Set([root.documentId]) }];
+    const queue = [{ report: root, episodes: [], kodik: false, path: new Set([root.documentId]) }];
     const results = [];
     let traversed = 0;
     while (queue.length) {
@@ -94,7 +94,8 @@
           ? [...current.episodes, frame.episode]
           : current.episodes;
         if (child.documentId === targetDocumentId) {
-          results.push({ visible: frame.visible, episode: uniqueEpisode(episodes) });
+          results.push({ visible: frame.visible, episode: uniqueEpisode(episodes),
+            ...(current.kodik || frame.kodik === true ? { kodik: true } : {}) });
           if (results.length > 1) return null;
           continue;
         }
@@ -103,6 +104,7 @@
           queue.push({
             report: child,
             episodes,
+            kodik: current.kodik || frame.kodik === true,
             path: new Set([...current.path, child.documentId]),
           });
         }
@@ -157,7 +159,13 @@
     if (!sender?.tab?.id || sender.id !== runtimeId) {
       return { ok: false, reason: 'sender_invalid' };
     }
-    const senderOrigin = httpOrigin(sender.url || sender.origin);
+    // Chromium can retain the initial about:blank sender URL for a committed
+    // same-origin wrapper. Its active native document and origin still bind a
+    // visibility report to the normal origin and frame-chain checks below.
+    const committedFrameVisibility = message.type === 'frame-visibility'
+      && sender.url === 'about:blank' && Number(sender.frameId) > 0
+      && sender.documentLifecycle === 'active' && Boolean(sender.documentId);
+    const senderOrigin = httpOrigin(committedFrameVisibility ? sender.origin : sender.url || sender.origin);
     const topOrigin = httpOrigin(sender.tab.url);
     const documentOrigin = httpOrigin(message.documentUrl);
     if (!senderOrigin || !topOrigin || senderOrigin !== documentOrigin) {
@@ -185,6 +193,7 @@
       && (!Array.isArray(message.frames) || message.frames.length > 50
         || message.frames.some((frame) => !frame || !httpOrigin(frame.src) || frame.src.length > 2000
           || typeof frame.visible !== 'boolean'
+          || (frame.kodik != null && typeof frame.kodik !== 'boolean')
           || !Number.isFinite(frame.rect?.width) || frame.rect.width < 0 || frame.rect.width > 10000
           || !Number.isFinite(frame.rect?.height) || frame.rect.height < 0 || frame.rect.height > 10000
           || (frame.episode != null
