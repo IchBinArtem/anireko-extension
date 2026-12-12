@@ -465,14 +465,14 @@
     // Both orders of a chip change and currentTime assignment in one task
     // deliver seeking after the label has changed. Never export that jump.
     const pending = runtime.deferredSeek;
-    // A hidden or reverted chip is not proof that the old episode resumed.
-    // Keep the checkpoint through pause/pagehide, even across another seek.
+    // Keep the checkpoint if the label disappears, reverts or advances again.
+    // Only another seek with a changed selection can start a new candidate.
     if (pending && sameSource && pending.source === video.srcObject && video.currentTime > 1
-      && (selectedEpisode === null || selectedEpisode === runtime.reportedEpisode)) {
+      && pending.episode !== selectedEpisode && !(reason === 'seeking' && changedOnSameSource)) {
       if (reason === 'seeked') pending.position = video.currentTime;
       return;
     }
-    if (pending && (!changedOnSameSource || pending.episode !== episode || pending.source !== video.srcObject)) {
+    if (pending && (!sameSource || pending.source !== video.srcObject)) {
       runtime.deferredSeek = null;
     }
     if (changedOnSameSource && video.currentTime > 1) {

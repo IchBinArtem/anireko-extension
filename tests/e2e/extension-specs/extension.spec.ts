@@ -2640,7 +2640,7 @@ test('embedded player resumes the new episode on the same source without changin
   }
 });
 
-for (const chip of ['removed', 'reverted']) {
+for (const chip of ['removed', 'reverted', 'superseded']) {
   for (const exit of ['pause', 'pagehide']) {
     test(`episode chip ${chip} before seeked preserves the checkpoint on ${exit}`, async () => {
       const page = await context.newPage();
@@ -2667,11 +2667,12 @@ for (const chip of ['removed', 'reverted']) {
           const finished = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
           media.addEventListener('seeking', () => {
             if (scenario.chip === 'removed') button.remove();
-            else button.textContent = 'Серия 3';
+            else button.textContent = scenario.chip === 'superseded' ? 'Серия 7' : 'Серия 3';
           }, { once: true });
           media.currentTime = 120;
           button.textContent = 'Серия 5';
           await finished;
+          if (scenario.chip === 'superseded') button.remove();
           if (scenario.exit === 'pause') media.dispatchEvent(new Event('pause'));
           else window.dispatchEvent(new Event('pagehide'));
         }, { chip, exit });
