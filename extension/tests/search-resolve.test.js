@@ -6069,3 +6069,54 @@ test('switching tabs persists accumulated local activity once without contacting
   assert.equal(Object.values(snapshots[3].days)[0].watchedSeconds, 25);
   assert.deepEqual(calls, []);
 });
+
+test('history authorization denial after worker restart retires cached account resume', async () => {
+  for (const status of [401, 403, 503]) {
+    const { context, storage, chrome } = loadServiceWorker({
+      historyFetchImpl: async () => ({ status, ok: false, json: async () => ({}) }),
+      fetchImpl: async () => { throw new Error('unexpected_session_request'); },
+    });
+    const restore = context.activeSyncAccount;
+    const { state, send } = prepareController(context, chrome);
+    context.activeSyncAccount = restore;
+    await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+    await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+    await storage.local.set({ 'resume-bulk': { userId: 18, byAnime: {
+      101: { episode: 2, position_sec: 150, duration_sec: 900, voice: null, watched_at: new Date().toISOString() },
+    } } });
+    const { localWriteRevision } = (await context.handlePopupRequest({ type: 'popup-runtime-info' })).payload;
+    const result = await send({ type: 'popup-watch-history', tabId: 71, expectedRevision: localWriteRevision, refresh: true });
+    assert.equal(result.status, status);
+    assert.equal(result.payload?.cachedResumeProgress?.position_sec, status === 503 ? 150 : undefined);
+    const saved = await storage.session.get('popup-session-info-v1');
+    assert.equal(saved['popup-session-info-v1']?.user.id, status === 503 ? 18 : undefined);
+    const hints = [];
+    chrome.tabs.sendMessage = async (_id, message) => { hints.push(message); };
+    await context.maybeSendResumeHint(71, state, context.captureLocalWrite());
+    assert.equal(hints.some(message => message.type === 'anireko-resume-hint'), status === 503);
+  }
+});
+
+test('a late history denial cannot retire a renewed session for the same account', async () => {
+  let entered, finish;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { finish = resolve; });
+  const { context, storage, chrome } = loadServiceWorker({
+    historyFetchImpl: async () => { entered(); await held; return { status: 401, ok: false, json: async () => ({}) }; },
+    fetchImpl: async () => { throw new Error('unexpected_session_request'); },
+  });
+  const restore = context.activeSyncAccount;
+  const { send } = prepareController(context, chrome);
+  context.activeSyncAccount = restore;
+  await storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18 } });
+  await storage.session.set({ 'popup-session-info-v1': { user: { id: 18 }, fetchedAt: Date.now() } });
+  const { localWriteRevision } = (await context.handlePopupRequest({ type: 'popup-runtime-info' })).payload;
+  const pending = send({ type: 'popup-watch-history', tabId: 71, expectedRevision: localWriteRevision, refresh: true });
+  await started;
+  const renewed = { ok: true, payload: { success: true, user: { id: 18 } } };
+  context.noteSessionIdentity(renewed);
+  finish();
+  assert.equal((await pending).status, 503);
+  assert.equal(await context.currentSessionInfo(), renewed);
+  assert.equal((await storage.session.get('popup-session-info-v1'))['popup-session-info-v1'].user.id, 18);
+});

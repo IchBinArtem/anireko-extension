@@ -1352,7 +1352,17 @@ function validWatchHistorySnapshot(value, userId, animeId) {
     && (value.history_adopted !== false || value.foreground.cycle_id === null);
 }
 
-async function readWatchHistory(event, writeBinding, userId, refresh = false, documentOnly = false) {
+const HISTORY_AUTH_DENIED = Symbol('history_auth_denied');
+
+async function retireHistorySession(status, session, userId, binding) {
+  if (!localWriteCurrent(binding)
+    || sessionInfoCache !== session || sessionIdentityKey(session) !== 'user:' + userId) return false;
+  noteSessionIdentity({ ok: false, status, payload: null });
+  await removeSession(captureLocalWrite(), POPUP_SESSION_KEY).catch(() => {});
+  return true;
+}
+
+async function readWatchHistory(event, writeBinding, userId, refresh = false, documentOnly = false, reportAuthDenial = false) {
   const isCurrent = () => documentOnly ? watchDocumentCurrent(event, writeBinding)
     : progressEventCurrent(event, writeBinding);
   if (!isCurrent()) return null;
@@ -1374,9 +1384,15 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
           && validWatchHistorySnapshot(saved.snapshot, userId, entry.animeId);
         if (watchHistoryReads.get(event.liveState) !== entry
           || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return;
+        const session = sessionInfoCache;
         const response = reuse ? { ok: true, status: 200, payload: saved.snapshot } : await apiClient.request('history-read', {
           anime_id: entry.animeId, expected_user_id: userId,
         });
+        if ((response?.status === 401 || response?.status === 403)
+          && await retireHistorySession(response.status, session, userId, writeBinding)) {
+          entry.authDeniedStatus = response.status;
+          return;
+        }
         if (watchHistoryReads.get(event.liveState) !== entry
           || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return;
         if (response?.ok === true && response.status === 200
@@ -1393,6 +1409,7 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
     })();
   }
   await entry.pending;
+  if (reportAuthDenial && entry.authDeniedStatus) return { [HISTORY_AUTH_DENIED]: entry.authDeniedStatus };
   if (!isCurrent() || watchHistoryReads.get(event.liveState) !== entry
     || !watchHistoryBindingCurrent(entry, event, writeBinding, userId)) return null;
   return entry.snapshot;
@@ -4782,7 +4799,10 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         snapshot = savedView.snapshot;
       }
       if ((message.refresh === true && !receiptSnapshot) || !snapshot) {
-        snapshot = await readWatchHistory(event, writeBinding, userId, true, true);
+        snapshot = await readWatchHistory(event, writeBinding, userId, true, true, true);
+        if (snapshot?.[HISTORY_AUTH_DENIED]) {
+          return { ok: false, status: snapshot[HISTORY_AUTH_DENIED], payload: { error: 'history_auth_denied' } };
+        }
       } else if (!receiptSnapshot && (!Number.isFinite(savedView?.fetchedAt) || savedView.fetchedAt > Date.now()
         || Date.now() - savedView.fetchedAt >= POPUP_HISTORY_TTL_MS)) {
         readWatchHistory(event, writeBinding, userId, true, true).catch(() => {});

@@ -426,6 +426,7 @@
   autoMarkToggle.checked = false;
   document.getElementById('resume-sync').disabled = true;
   let syncAccountActive = false;
+  let watchHistoryAuthDenied = false;
   let currentUserId = null;
   let showSyncDisabled = () => {};
 
@@ -1204,6 +1205,32 @@
   const watchFeedback = document.getElementById('watch-feedback');
   const watchActions = document.getElementById('watch-actions');
   let watchCycleRenderVersion = 0;
+  async function retirePopupResumeAccount() {
+    if (!syncAccountActive) return;
+    syncAccountActive = false;
+    watchHistoryAuthDenied = true;
+    const epoch = ++accountActivityEpoch;
+    accountActivityCache = null;
+    watchProjection = null;
+    watchHistoryOffline = false;
+    watchCard.hidden = true;
+    watchActions.replaceChildren();
+    set('watch-completion', '');
+    set('watch-current', '');
+    set('watch-feedback', '');
+    const syncButton = document.getElementById('resume-sync');
+    syncButton.disabled = true;
+    syncButton.dataset.accountAllowed = '0';
+    autoMarkToggle.checked = false;
+    showSyncDisabled();
+    renderStats(stored['watch-history']);
+    await renderResume(false, true);
+    const runtime = await requestBackground('popup-runtime-info').catch(() => null);
+    if (accountActivityEpoch === epoch && typeof runtime?.payload?.localWriteRevision === 'string') {
+      localWriteRevision = runtime.payload.localWriteRevision;
+    }
+  }
+
   async function renderWatchCycle(refresh = false, historyReadFailed = false) {
     if (!matchConfirmed || !syncAccountActive) return;
     const renderVersion = ++watchCycleRenderVersion;
@@ -1227,6 +1254,10 @@
       const response = historyReadFailed ? { status: 503 }
         : await requestBackground('popup-watch-history', { tabId: tab?.id, refresh }).catch(() => ({ status: 0 }));
       if (!canPublish()) return;
+      if (response?.payload?.error === 'history_auth_denied') {
+        await retirePopupResumeAccount();
+        return;
+      }
       watchHistoryOffline = response?.status === 503 || response?.status === 0;
       if (watchHistoryOffline) cachedResumeProgress = response?.payload?.cachedResumeProgress;
       if (!response?.ok || !response.payload?.snapshot) throw new Error('history_unavailable');
@@ -1388,6 +1419,11 @@
     status.classList.toggle('sync-unsaved', unsaved);
   }
   chrome.storage.onChanged.addListener((changes, area) => {
+    const sessionChange = area === 'session' ? changes['popup-session-info-v1'] : null;
+    if (syncAccountActive && currentUserId === sessionChange?.oldValue?.user?.id
+      && currentUserId !== sessionChange.newValue?.user?.id) {
+      void retirePopupResumeAccount().catch(() => {});
+    }
     if ((area === 'local' && (changes['watch-recovery-v1'] || changes['watch-command-pending-v1'] || changes['watch-parked-v1']
       || changes['auto-mark'] || changes['sync-account']))
       || (area === 'session' && changes['popup-session-info-v1'])) {
@@ -1476,7 +1512,7 @@
         if (completed && completed.at > (resume?.at || 0)) resume = completed;
       }
     }
-    if (!playing || (localOnly && !syncAccountActive && !resume)) {
+    if (!playing || ((localOnly || watchHistoryAuthDenied) && !syncAccountActive && !resume)) {
       const projection = !localOnly && syncAccountActive && !watchHistoryOffline ? watchProjection : null;
       let progress = !localOnly && syncAccountActive ? watchProjection?.cachedResumeProgress : null;
       if (confirmedAnimeId !== null && projection?.snapshot?.history_adopted === false) {

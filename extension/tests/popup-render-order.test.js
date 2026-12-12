@@ -534,3 +534,16 @@ test('unavailable cycle history can display authorized cached account progress',
   assert.doesNotMatch(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
   assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'));
 });
+
+test('explicit history denial clears account resume already at open but keeps browser history', async () => {
+  const ui = popup({ account: authorized(18), playing: true,
+    resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 150, episode: 2,
+      userId: 18, voice: 'Account A voice' },
+    projection: { ok: false, status: 401, payload: { error: 'history_auth_denied' } },
+  });
+  await ui.done;
+  await tick();
+  assert.equal(ui.get('resume').textContent.includes('Account A voice'), false);
+  assert.match(ui.get('resume').textContent, /1:00/u);
+  assert.equal(ui.get('resume-sync').disabled, true);
+});

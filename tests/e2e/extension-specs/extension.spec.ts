@@ -443,6 +443,38 @@ test('popup renders local resume and calendar when account and history are unava
   } finally { await popup?.close(); await page.close(); }
 });
 
+
+test('history 401 retires a restored account and keeps the browser resume in the popup', async () => {
+  const { page, tabId } = await localPopupPage('TestUser', '', false);
+  let popup: Page | undefined;
+  try {
+    await worker.evaluate(async () => {
+      const hooks = (globalThis as any).AniRekoTestHooks;
+      hooks.resetVolatileCaches();
+      await chrome.storage.session.set({ 'popup-session-info-v1': {
+        user: { id: 18, name: 'TestUser' }, fetchedAt: Date.now(),
+      } });
+      await chrome.storage.local.set({ 'resume-bulk': { userId: 18, fetchedAt: Date.now(), byAnime: {
+        4242: { episode: 9, position_sec: 1500, duration_sec: 1800, voice: 'Account A voice',
+          watched_at: new Date().toISOString() },
+      } } });
+      await hooks.seedLocalHistory({ days: {}, records: { 'расхититель гробниц::7': {
+        animeId: 4242, episode: 7, position: 780, duration: 1440, watchedSeconds: 700,
+        lastWatchedAt: Date.now() - 60000,
+      } } });
+    });
+    const before = await popupReadGate('history', '&status=401');
+    popup = await openPopup(tabId);
+    await expect.poll(async () => (await popupReadGate('history')).reads).toBeGreaterThan(before.reads);
+    await expect.poll(() => worker.evaluate(async () =>
+      Boolean((await chrome.storage.session.get('popup-session-info-v1'))['popup-session-info-v1']))).toBe(false);
+    await expect(popup.locator('#resume')).toContainText('Серия 7 · 13:00');
+    await expect(popup.locator('#resume')).not.toContainText('Account A voice');
+    await expect(popup.locator('#resume-sync')).toBeDisabled();
+  } finally { await popup?.close(); await page.close(); }
+});
+
+
 for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as const) {
   test(`popup replaces a stale episode with completed site history (${scenario})`, async ({}, testInfo) => {
     const offline = scenario === '503' || scenario === 'disconnect';

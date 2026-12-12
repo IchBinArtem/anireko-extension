@@ -30,7 +30,7 @@ async function render({ match, records, animeFound = true, playing = false, live
     syncAccountActive,
     currentUserId,
     watchProjection,
-    watchHistoryOffline: historyStatus === 0 || historyStatus === 503,
+    watchHistoryAuthDenied: false, watchHistoryOffline: historyStatus === 0 || historyStatus === 503,
     recognition: { title: 'Naruto' },
     stored: { 'watch-history': { records } },
     dateLocale: 'en-US',
