@@ -490,30 +490,33 @@
     const changedOnSameSource = selectedEpisode !== null && sameSource && runtime.reportedEpisode !== episode;
     // Both orders of a chip change and currentTime assignment in one task
     // deliver seeking after the label has changed. Never export that jump.
-    const pending = runtime.deferredSeek;
-    // Keep the checkpoint if the label disappears, reverts or advances again.
-    // Only another seek with a changed selection can start a new candidate.
-    if (pending && sameSource && pending.source === video.srcObject && video.currentTime > 1
-      && pending.episode !== selectedEpisode && !(reason === 'seeking' && changedOnSameSource)) {
-      if (reason === 'seeked') pending.position = video.currentTime;
-      return;
-    }
-    if (pending && (!sameSource || pending.source !== video.srcObject)) {
+    if (!sameSource || runtime.deferredSeek?.source !== video.srcObject) {
       runtime.deferredSeek = null;
     }
-    if (changedOnSameSource && video.currentTime > 1) {
-      // Quarantine before the destination timeupdate: the player can remove
-      // or revert its chip while the native seek is still in flight.
-      if (reason === 'seeking') {
-        runtime.deferredSeek = { episode, position: video.currentTime, source: video.srcObject };
+    if (sameSource && (selectedEpisode !== null || retainedSelection != null) && video.currentTime > 1
+      && (reason === 'seeking' || runtime.seekFrom != null || video.seeking)) {
+      // The label may first change in the player's own seeking listener.
+      if (changedOnSameSource || runtime.deferredSeek) {
+        runtime.deferredSeek = { episode: null, position: video.currentTime, source: video.srcObject };
       }
-      if (reason === 'seeked' && seek && !video.seeking && seekEpisode === selectedEpisode) {
-        runtime.deferredSeek = { episode, position: video.currentTime, source: video.srcObject };
+      return;
+    }
+    if ((changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
+      if (reason === 'seeked' && seek) {
+        const moved = Math.abs(seek.to - seek.from) > 0.05;
+        runtime.deferredSeek = {
+          episode: moved && seekEpisode === selectedEpisode ? selectedEpisode : null,
+          position: video.currentTime,
+          source: video.srcObject
+        };
       }
       // Playback may already be running. Only a tick beyond the latest
       // completed seek can establish progress, never the destination tick.
-      if (reason !== 'timeupdate' || !runtime.deferredSeek || video.paused || video.seeking
+      const pending = runtime.deferredSeek;
+      if (reason !== 'timeupdate' || !pending || selectedEpisode === null || video.paused || video.seeking
+        || (selectedEpisode !== pending.episode && selectedEpisode !== runtime.reportedEpisode)
         || runtime.seekFrom != null || video.currentTime <= runtime.deferredSeek.position + 0.05) return;
+      runtime.lastReportAt = 0;
     }
     runtime.deferredSeek = null;
     if (!sameSource) runtime.pendingEpisodePlayback = null;

@@ -2849,7 +2849,7 @@ test('embedded player resumes the new episode on the same source without changin
   }
 });
 
-for (const chip of ['removed', 'reverted', 'superseded']) {
+for (const chip of ['removed', 'reverted', 'superseded', 'late']) {
   for (const exit of ['pause', 'pagehide']) {
     test(`episode chip ${chip} before seeked preserves the checkpoint on ${exit}`, async () => {
       const page = await context.newPage();
@@ -2875,13 +2875,14 @@ for (const chip of ['removed', 'reverted', 'superseded']) {
           const button = document.querySelector('button.chip--episode')!;
           const finished = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
           media.addEventListener('seeking', () => {
-            if (scenario.chip === 'removed') button.remove();
+            if (scenario.chip === 'late') button.textContent = 'Серия 5';
+            else if (scenario.chip === 'removed') button.remove();
             else button.textContent = scenario.chip === 'superseded' ? 'Серия 7' : 'Серия 3';
           }, { once: true });
           media.currentTime = 120;
-          button.textContent = 'Серия 5';
+          if (scenario.chip !== 'late') button.textContent = 'Серия 5';
           await finished;
-          if (scenario.chip === 'superseded') button.remove();
+          if (scenario.chip === 'superseded' || scenario.chip === 'late') button.remove();
           if (scenario.exit === 'pause') media.dispatchEvent(new Event('pause'));
           else window.dispatchEvent(new Event('pagehide'));
         }, { chip, exit });
@@ -2894,6 +2895,52 @@ for (const chip of ['removed', 'reverted', 'superseded']) {
     });
   }
 }
+
+test('a zero-distance seek cannot establish a new episode and a reverted chip recovers', async () => {
+  const page = await context.newPage();
+  try {
+    const url = `${siteBase}/shadow-anime.html`;
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const frame = page.frameLocator('iframe');
+    const video = frame.locator('#shadow-video');
+    await video.evaluate(media => {
+      media.insertAdjacentHTML('beforebegin', '<button class="chip chip--episode" aria-expanded="false">Серия 3</button>');
+    });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
+    const positions = () => worker.evaluate(async id => {
+      await (globalThis as any).AniRekoTestHooks.waitForTabWork(id);
+      const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      return Object.fromEntries(Object.values(history?.records || {}).map((row: any) => [row.episode, row.position]));
+    }, tabId);
+    await expect.poll(async () => (await positions())[3]).toBeCloseTo(8, 0);
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      const finished = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
+      document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
+      media.currentTime = media.currentTime;
+      await finished;
+      await media.play();
+    });
+    await expect.poll(() => video.evaluate(element => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(9);
+    await video.evaluate(element => (element as HTMLVideoElement).pause());
+    expect((await positions())[5]).toBeUndefined();
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 120, paused: true });
+    await video.evaluate(element => {
+      document.querySelector('button.chip--episode')!.textContent = 'Серия 3';
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect((await positions())[3]).toBeCloseTo(8, 0);
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 50, paused: false });
+    await expect.poll(() => worker.evaluate(id => stateByTab[String(id)]?.player?.currentTime, tabId)).toBeGreaterThan(50);
+    await video.evaluate(element => (element as HTMLVideoElement).pause());
+    await expect.poll(async () => (await positions())[3]).toBeGreaterThan(50);
+    expect((await positions())[5]).toBeUndefined();
+  } finally {
+    await page.close();
+  }
+});
 
 test('same-task episode selection before a seek waits for playback before saving', async () => {
   const page = await context.newPage();
