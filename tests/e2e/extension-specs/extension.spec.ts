@@ -236,9 +236,10 @@ async function setupExtension() {
     const stored = await chrome.storage.local.get('privacy-consent');
     return Number(stored['privacy-consent']?.acceptedAt || 0);
   })).toBeGreaterThan(0);
+  await setupPopup.close();
   const setupPage = await context.newPage();
   await setupPage.goto(`${siteBase}/anime.html`);
-  const setupTabId = await extensionTabId(`${siteBase}/*`);
+  const setupTabId = await extensionTabId(`${siteBase}/anime.html`);
   await expect.poll(async () => (await storedTabState(setupTabId))?.match?.status ?? null).toBe('ok');
   await setupPage.close();
 }
@@ -273,15 +274,16 @@ async function popupReadGate(kind: 'session' | 'history' | 'taste', query = '') 
   return gate;
 }
 
-async function localPopupPage(accountName = 'TestUser', cycleScenario = '', primePlayback = true) {
+async function localPopupPage(accountName = 'TestUser', cycleScenario = '', primePlayback = true, animePath = '/anime.html') {
   await worker.evaluate(async ({ name, scenario }) => {
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
     await fetch(base + '/__test/session?on=1&user=18&name=' + encodeURIComponent(name));
     await fetch(base + '/__test/cycle-history' + scenario);
   }, { name: accountName, scenario: cycleScenario });
   const page = await context.newPage();
-  await page.goto(`${siteBase}/anime.html`);
-  const tabId = await extensionTabId(`${siteBase}/*`);
+  const url = siteBase + animePath;
+  await page.goto(url);
+  const tabId = await extensionTabId(url);
   await waitForDetectorReady(tabId);
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
   if (primePlayback) {
@@ -1165,7 +1167,7 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
   try {
     await page.goto(`${siteBase}/anime.html`);
     await page.frameLocator('#main-player').locator('#episode-select').selectOption({ label: '1 серия' });
-    const tabId = await extensionTabId(`${siteBase}/*`);
+    const tabId = await extensionTabId(page.url());
     await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
     popup = await openPopup(tabId);
     await runCycleFixture(popup, tabId);
@@ -1185,7 +1187,12 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
     const original = await storedTabState(tabId);
     const originalRevision = await popup.evaluate(async () =>
       (await chrome.runtime.sendMessage({ type: 'popup-runtime-info' })).payload.localWriteRevision);
-    await popup.close(); popup = null;
+    // Keep an extension document available while Chromium restarts the
+    // worker. The observer never subscribes to popup reloads.
+    fs.writeFileSync(path.join(extensionPath, 'fixture-observer.html'), '<!doctype html><html><body>Read-only test observer</body></html>');
+    observer = popup;
+    popup = null;
+    await observer.goto(`chrome-extension://${extensionId}/fixture-observer.html`);
     let versionId: string | undefined;
     let stopped = false;
     session.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
@@ -1201,16 +1208,18 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
     // not extension reload or automatic wake-up behavior.
     await session.send('ServiceWorker.startWorker', { scopeURL: `chrome-extension://${extensionId}/` });
     // The old Playwright Worker handle does not follow a new execution context.
-    // Read through a real popup; require a changed runtime revision as proof.
-    popup = await openPopup(tabId);
-    const newRevision = await popup.evaluate(async () =>
-      (await chrome.runtime.sendMessage({ type: 'popup-runtime-info' })).payload.localWriteRevision);
-    expect(newRevision).not.toBe(originalRevision);
-    await popup.close(); popup = null;
-    // Read-only native extension storage observer, in the disposable fixture
-    // copy only. No popup reload subscription and no emulated Chrome APIs.
-    fs.writeFileSync(path.join(extensionPath, 'fixture-observer.html'), '<!doctype html><html><body>Read-only test observer</body></html>');
-    observer = await context.newPage();
+    // The production router accepts this request only from popup.html.
+    await observer.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&testOrigin=${encodeURIComponent(siteBase)}`);
+    await expect.poll(() => observer!.evaluate(async previous => {
+      try {
+        const reply = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' });
+        const revision = reply?.payload?.localWriteRevision;
+        return reply?.ok === true && typeof revision === 'string' && revision !== previous;
+      } catch {
+        // CDP starts the worker before its messaging listener is ready.
+        return false;
+      }
+    }, originalRevision)).toBe(true);
     await observer.goto(`chrome-extension://${extensionId}/fixture-observer.html`);
     const freshState = () => observer!.evaluate(async key =>
       (await chrome.storage.session.get(key))[key], `tab:${tabId}`);
@@ -1700,17 +1709,10 @@ test('toolbar popup opens at its natural width', async () => {
 });
 
 test('compact popup keeps a long recognized title and action usable at 360 and 390', async ({}, testInfo) => {
-  const { page, tabId } = await localPopupPage();
+  const { page, tabId } = await localPopupPage('TestUser', '', true, '/compact-anime.html');
   let popup: Page | null = null;
   const longTitle = 'Очень длинное название аниме, которое должно полностью помещаться без обрезки и освобождать место для основной кнопки';
   try {
-    await worker.evaluate(async ({ key, title }) => {
-      const stored = await chrome.storage.session.get(key);
-      const state = structuredClone(stored[key]);
-      state.recognition.title = title;
-      state.match.title = title;
-      await chrome.storage.session.set({ [key]: state });
-    }, { key: `tab:${tabId}`, title: longTitle });
     popup = await openPopup(tabId);
     await expect(popup.locator('#title')).toHaveText(longTitle);
     await fitPopup(popup, 850);
@@ -4273,6 +4275,9 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
       await voice.evaluate((element, label) => { element.textContent = label; }, name);
       await voice.click();
     }
+    // Keep real play/pause events and a stable media time while checking
+    // that returning to a voice saves the exact fixture position.
+    await player.locator('#main-video').evaluate(video => { (video as HTMLVideoElement).playbackRate = 0; });
     await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
     await expect.poll(async () => {
       const current = await storedTabState(tabId);

@@ -494,6 +494,12 @@ pages['/lazy-iframeCVH.html?episode=2'] = ['text/html; charset=utf-8', `<!doctyp
     </script>
   </body></html>`];
 
+const compactTitle = 'Очень длинное название аниме, которое должно полностью помещаться без обрезки и освобождать место для основной кнопки';
+pages['/compact-anime.html'] = [
+  pages['/anime.html'][0],
+  pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
+];
+
 const server = http.createServer((request, response) => {
   if (request.url.startsWith('/__test/cycle-history')) {
     cycleHistoryEnabled = true;
@@ -669,7 +675,10 @@ const server = http.createServer((request, response) => {
       release_status: 'ONGOING',
       exact_alias_match: true,
     };
-    const data = ['Hantsu x Torasshu', 'Hantsu x Trash', 'ハンツー×トラッシュ'].includes(query)
+    const data = /^очень длинное название аниме/iu.test(query)
+      ? [{ id: 4242, title: compactTitle, slug: 'tomb-raider', year: 2024,
+        type: 'TV', episodes: 12, release_status: 'FINISHED', exact_alias_match: true }]
+      : ['Hantsu x Torasshu', 'Hantsu x Trash', 'ハンツー×トラッシュ'].includes(query)
       ? [{ id: 11758, title: 'Охотник и корзина', subtitle: 'Hantsu x Trash', slug: 'hantsu-x-trash',
         type: 'OVA', episodes: 3, release_status: 'FINISHED', exact_alias_match: true }]
       : cycleMovie && /расхититель гробниц/iu.test(query)
