@@ -91,6 +91,103 @@ test('legacy history is never sent to a different account after import or from e
   }
 });
 
+test('legacy title confirmation reserves account A before account B can import it', async () => {
+  const { context, storage, requests, history, rebind } = popupImportFixture();
+  const record = { ...history.records[0], animeId: undefined };
+  history.records = { 'legacy title::1': record };
+  const state = { match: { status: 'ok', animeId: 101, exact: true, title: 'Legacy title' },
+    recognition: { title: 'Legacy title' }, player: { episode: 1, playbackStarted: false } };
+  context.popupTabState = async () => state;
+  context.popupTabExists = async () => true;
+  context.persistPopupTabState = async () => {};
+  context.verifyWatchDocument = async () => false;
+  await context.syncPopupCurrent({ tabId: 1, expectedUserId: 18, confirmLegacyHistory: true });
+  assert.equal(record.animeId, 101);
+  rebind(19);
+  const result = await context.syncStoredPositions(19, context.captureLocalWrite());
+  assert.equal(requests.length, 0);
+  assert.equal(result.blockSavedHistory, true);
+  assert.equal((await storage.local.get('legacy-progress-sync-v1'))['legacy-progress-sync-v1'].userId, 18);
+});
+
+test('a second account waits for the first manual legacy reservation to persist', async () => {
+  const { context, storage, requests, history, rebind } = popupImportFixture();
+  const record = { ...history.records[0], animeId: undefined };
+  history.records = { 'legacy title::1': record };
+  const state = { match: { status: 'ok', animeId: 101, exact: true, title: 'Legacy title' },
+    recognition: { title: 'Legacy title' }, player: { episode: 1, playbackStarted: false } };
+  context.verifyWatchDocument = async () => false;
+  const originalSet = storage.local.set;
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  storage.local.set = async items => {
+    if (items['legacy-progress-sync-v1']?.userId === 18) {
+      entered();
+      await held;
+    }
+    return originalSet(items);
+  };
+
+  const a = context.syncCurrentOrHistoryFromPopup(state, { confirmLegacyHistory: true });
+  await Promise.race([started, a.then(() => assert.fail('Manual confirmation did not reserve the legacy owner'))]);
+  assert.equal(record.animeId, undefined);
+  rebind(19);
+  const b = context.syncStoredPositions(19, context.captureLocalWrite());
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  await a;
+  assert.equal((await b).blockSavedHistory, true);
+  assert.equal(requests.length, 0);
+});
+
+test('a known replacement session cannot show an in-page resume hint from the old binding', async () => {
+  const { context, storage, chrome } = loadServiceWorker({});
+  const messages = [];
+  chrome.tabs.sendMessage = async (_tabId, message) => { messages.push(message); };
+  await storage.local.set({
+    'auto-mark': true, 'sync-account': { id: 18 },
+    'resume-bulk': { userId: 18, byAnime: { 101: { episode: 1, position_sec: 150,
+      duration_sec: 900, watched_at: new Date().toISOString(), voice: 'Account A voice' } } },
+  });
+  const session = id => ({ ok: true, payload: { success: true, user: { id } } });
+  context.noteSessionIdentity(session(18));
+  const state = { navigationToken: 'first-document', topDocumentId: 'native-doc',
+    match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' } };
+  vm.runInContext('stateByTab', context)[1] = state;
+  await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
+  assert.equal(messages[0]?.voice, 'Account A voice');
+  context.noteSessionIdentity(session(19));
+  assert.equal(messages[1]?.type, 'anireko-dismiss-resume-hint');
+  assert.equal(messages[1]?.documentToken, 'first-document');
+  assert.equal(state.resumeAtOpen, undefined);
+  const later = { ...state, navigationToken: 'second-document', resumeAtOpen: null };
+  vm.runInContext('stateByTab', context)[1] = later;
+  await context.maybeSendResumeHint(1, later, context.captureLocalWrite());
+  assert.equal(messages.filter(message => message.type === 'anireko-resume-hint').length, 1);
+  assert.equal(later.resumeAtOpen, null);
+
+  await storage.local.set({ 'watch-history': { records: { recent: {
+    animeId: 101, episode: 3, position: 240, duration: 900, lastWatchedAt: Date.now(), voice: 'Browser voice',
+  } } } });
+  const local = { ...later, navigationToken: 'third-document' };
+  vm.runInContext('stateByTab', context)[1] = local;
+  await context.maybeSendResumeHint(1, local, context.captureLocalWrite());
+  assert.equal(messages.at(-1)?.voice, 'Browser voice');
+  assert.equal(local.resumeAtOpen?.userId, null);
+});
+
+test('a restarted worker revokes an account hint stored for the previous session', async () => {
+  const { context, storage, chrome } = loadServiceWorker({});
+  const messages = [];
+  chrome.tabs.sendMessage = async (id, message) => { messages.push([id, message.type, message.documentToken]); };
+  await storage.session.set({ 'tab:31': { resumeAtOpen: { userId: 18, navigationToken: 'account-a-document' } },
+    'tab:32': { resumeAtOpen: { userId: null, navigationToken: 'browser-document' } } });
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(messages, [[31, 'anireko-dismiss-resume-hint', 'account-a-document']]);
+});
+
 test('partial legacy import preserves live success and never repeats committed batches', async () => {
   const fixture = popupImportFixture(51);
   const { context, history, requests, storage } = fixture;

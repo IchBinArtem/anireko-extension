@@ -22,11 +22,12 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
   const video = {tagName:'VIDEO', isConnected:true, src:'blob:one', currentSrc:'blob:one', readyState:4,
     currentTime:20, duration:1000, paused:false, ended:false, seeking:false, muted:false, volume:1,
     playbackRate:1, hidden:false, closest:() => ({}), getBoundingClientRect:() => ({width:800,height:450}), addEventListener() {}};
-  let hints = 0;
+  let hints = 0, dismissedHints = 0;
   const document = {documentElement:{ append() { hints++; } }, title, readyState:'complete',
     createElement() {
-      return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {} };
+      return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {}, remove() { dismissedHints++; } };
     },
+    removeEventListener() {},
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type,list); },
     querySelectorAll(selector) { if (selector === 'main h1, article h1' && heading) return [{ textContent: heading, closest: () => null }];
       if (selector === 'iframe' || selector === 'video, iframe') return [frame];
@@ -51,10 +52,15 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
   for (const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
   return {sent, video, frame, get intervalStarts() { return intervalStarts; }, setLabel(value) {label=value;},
-    showHint() {
+    showHint(accountBacked = false) {
       const { documentToken } = sent.find(message => message.documentToken);
-      windowListeners.get('extension-message')({ type: 'anireko-resume-hint', documentToken, position: 300 });
+      windowListeners.get('extension-message')({ type: 'anireko-resume-hint', documentToken, position: 300, accountBacked });
       return hints;
+    },
+    dismissHint() {
+      const { documentToken } = sent.find(message => message.documentToken);
+      windowListeners.get('extension-message')({ type: 'anireko-dismiss-resume-hint', documentToken });
+      return dismissedHints;
     },
     relay(origin, episode, type = 'episodeChange') {
       windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
@@ -94,6 +100,15 @@ test('resume hints reset on SPA navigation and stay suppressed after a hash-only
   assert.equal(f.showHint(), 1);
   f.navigate(`${base}?episode=2`);
   assert.equal(f.showHint(), 2);
+});
+
+test('account transition removes an account hint but keeps a browser-only hint', () => {
+  const account = sensor();
+  assert.equal(account.showHint(true), 1);
+  assert.equal(account.dismissHint(), 1);
+  const local = sensor();
+  assert.equal(local.showHint(), 1);
+  assert.equal(local.dismissHint(), 0);
 });
 
 test('a generic episode URL with a small iframe does not start frame polling', () => {

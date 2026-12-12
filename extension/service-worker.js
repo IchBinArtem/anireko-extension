@@ -231,7 +231,30 @@ function noteSessionIdentity(result) {
       state.taste = null;
     }
   }
+  if (previousKey !== nextKey) dismissForeignResumeHints(nextKey, captureLocalWrite());
   return result;
+}
+
+function dismissForeignResumeHints(userKey, binding) {
+  function dismiss(tabId, state) {
+    const hint = state?.resumeAtOpen;
+    if (!hint?.userId || userKey === 'user:' + hint.userId || !hint.navigationToken) return;
+    delete state.resumeAtOpen;
+    chrome.tabs.sendMessage(Number(tabId), { type: 'anireko-dismiss-resume-hint',
+      documentToken: hint.navigationToken }, { frameId: 0 }).catch(() => {});
+  }
+
+  for (const [tabId, state] of Object.entries(stateByTab)) dismiss(tabId, state);
+  // A worker restart can leave an earlier hint in a still-open document.
+  chrome.storage.session.get(null).then(stored => {
+    requireLocalWrite(binding);
+    if (sessionIdentityKey(sessionInfoCache) !== userKey) return;
+    for (const [key, state] of Object.entries(stored)) {
+      if (!/^tab:\d+$/u.test(key)) continue;
+      const tabId = key.slice(4);
+      if (!stateByTab[tabId]) dismiss(tabId, state);
+    }
+  }).catch(() => {});
 }
 
 async function currentSessionInfo(force = false, writeBinding = captureLocalWrite(), ttl = SESSION_INFO_TTL_MS) {
@@ -696,9 +719,12 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   requireLocalWrite(writeBinding);
   const consent = stored[PRIVACY_CONSENT_KEY];
   if (consent?.version !== PRIVACY_CONSENT_VERSION || !Number.isFinite(consent.acceptedAt)) return;
-  const accountId = stored['auto-mark'] === true ? stored[SYNC_ACCOUNT_KEY]?.id : null;
+  const boundId = stored['auto-mark'] === true ? stored[SYNC_ACCOUNT_KEY]?.id : null;
+  const accountStillCurrent = () => Number.isSafeInteger(boundId) && boundId > 0
+    && sessionIdentityKey(sessionInfoCache) === 'user:' + boundId && Date.now() < sessionInfoExpiresAt;
+  const accountId = accountStillCurrent() ? boundId : null;
   let projection = null;
-  if (Number.isSafeInteger(accountId) && accountId > 0) {
+  if (accountId !== null) {
     const key = popupHistoryKey(accountId, animeId);
     const snapshot = (await chrome.storage.local.get(key))[key]?.snapshot;
     requireLocalWrite(writeBinding);
@@ -710,7 +736,8 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     progress: AniRekoActivity.cachedResumeProgress(stored[RESUME_BULK_KEY], accountId, animeId),
   });
   const current = stateByTab[String(tabId)];
-  if (!best || current?.navigationToken !== token || current.topDocumentId !== documentId
+  if (!best || (best.source !== 'browser' && !accountStillCurrent())
+    || current?.navigationToken !== token || current.topDocumentId !== documentId
     || !confirmedAnimeMatch(current.match) || Number(current.match.animeId) !== animeId
     || current.resumeAtOpen?.navigationToken === token) return;
   current.resumeHintToken = token;
@@ -727,10 +754,13 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     at: best.at > 0 ? best.at : null, watched, lastLaunch,
     userId: best.source === 'browser' ? null : accountId };
   await setSession(writeBinding, { [`tab:${tabId}`]: current });
+  requireLocalWrite(writeBinding);
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || stateByTab[String(tabId)]?.player?.playing) return;
+  if (stored[RESUME_HINT_PREF_KEY] === false || stateByTab[String(tabId)] !== current
+    || current.navigationToken !== token || current.player?.playing
+    || (best.source !== 'browser' && !accountStillCurrent())) return;
   try {
-    await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
+    await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
       title: String(current.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
       watched, at: best.at > 0 ? best.at : null,
@@ -3704,7 +3734,9 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
     && Number.isFinite(livePlayer.currentTime)
     && Number.isFinite(livePlayer.duration)
     && livePlayer.duration >= 300;
-  if (!liveUsable && options.skipSavedHistory) return { writeFailed: false, confirmationRequired: false };
+  const noWrite = { writeFailed: false, confirmationRequired: false };
+  if (!liveUsable && options.skipSavedHistory) return noWrite;
+  let legacyAccountId = null;
   if (!liveUsable) {
     const legacyRecord = legacyCurrentHistoryRecord(state, history);
     if (legacyRecord && options.confirmLegacyHistory !== true) {
@@ -3714,10 +3746,16 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
         animeTitle: state.match.title || state.recognition?.title || '',
       };
     }
-    if (legacyRecord) await bindLegacyCurrentHistoryRecord(state, history, legacyRecord, writeBinding);
+    if (legacyRecord) {
+      const account = await activeSyncAccount(writeBinding);
+      if (!account) return noWrite;
+      legacyAccountId = account.userId;
+      const marker = await claimLegacyProgress(legacyAccountId, writeBinding, true);
+      if (marker.blocked) return noWrite;
+      await bindLegacyCurrentHistoryRecord(state, history, legacyRecord, writeBinding);
+    }
   }
   const player = liveUsable ? livePlayer : historyPlayerForManualSync(state, history);
-  const noWrite = { writeFailed: false, confirmationRequired: false };
   const failed = { writeFailed: true, confirmationRequired: false };
   if (!player || !confirmedAnimeMatch(state.match)) return noWrite;
   if (liveUsable && player.watched) await refreshCompletionMetadataForPlayback(state, writeBinding);
@@ -3731,8 +3769,13 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
   }
   const account = await activeSyncAccount(writeBinding);
   if (!account || !watchDocumentCurrent(event, writeBinding)
+    || (legacyAccountId !== null && account.userId !== legacyAccountId)
     || (liveUsable && !progressEventCurrent(event, writeBinding))) return noWrite;
   try {
+    if (!liveUsable && legacyAccountId === null) {
+      const marker = await claimLegacyProgress(account.userId, writeBinding, true);
+      if (marker.blocked) return noWrite;
+    }
     const snapshot = await readWatchHistory(event, writeBinding, account.userId, true, true);
     if (!snapshot) return { ...failed, historyReadFailed: true };
     if (snapshot.history_adopted && snapshot.foreground.cycle_id !== null) {
@@ -4518,19 +4561,37 @@ async function legacyProgressMarker(userId, binding) {
   return { previous, blocked: scopedMarker || Boolean(unusable) };
 }
 
+let legacyProgressClaim = Promise.resolve();
+function claimLegacyProgress(userId, binding, allowEmpty = false) {
+  // A confirmation and a bulk import may overlap across account epochs.
+  // Both consult the durable marker after the preceding claim has settled.
+  const claim = legacyProgressClaim.then(async () => {
+    const marker = await legacyProgressMarker(userId, binding);
+    if (marker.previous || marker.blocked) return marker;
+    const pendingPositions = collectProgressImport(await loadHistory(binding), Date.now())
+      .map(row => row.position);
+    if (!pendingPositions.length && !allowEmpty) return marker;
+    const previous = { userId, complete: pendingPositions.length === 0, animeIds: [],
+      ...(pendingPositions.length && { pendingPositions }) };
+    await setLocal(binding, { [LEGACY_PROGRESS_SYNC_KEY]: previous });
+    requireLocalWrite(binding);
+    return { previous, blocked: false };
+  });
+  legacyProgressClaim = claim.catch(() => {});
+  return claim;
+}
+
 async function syncStoredPositions(expectedUserId, binding) {
   const account = await activeSyncAccount(binding);
   if (!account || account.userId !== expectedUserId || !localWriteCurrent(binding)) return null;
-  const { previous, blocked } = await legacyProgressMarker(account.userId, binding);
+  const { previous, blocked } = await claimLegacyProgress(account.userId, binding);
   const completedIds = new Set(previous?.animeIds || []);
   const outcome = { imported: false, failed: false, blockSavedHistory: blocked, animeIds: new Set(completedIds) };
-  if (blocked || previous?.complete) return outcome;
+  if (blocked || !previous || previous.complete) return outcome;
 
-  const positions = previous?.pendingPositions ?? collectProgressImport(await loadHistory(binding), Date.now())
-    .map(row => row.position).filter(position => !completedIds.has(position.anime_id));
+  const positions = previous.pendingPositions;
   const pending = new Map(positions.map(position => [position.anime_id, position]));
   for (const animeId of pending.keys()) outcome.animeIds.add(animeId);
-  if (!positions.length && !previous) return outcome;
   const checkpoint = () => setLocal(binding, { [LEGACY_PROGRESS_SYNC_KEY]: {
     userId: account.userId, complete: pending.size === 0, animeIds: [...completedIds],
     ...(pending.size && { pendingPositions: [...pending.values()] }),
@@ -4550,7 +4611,7 @@ async function syncStoredPositions(expectedUserId, binding) {
   };
   try {
     // Keep the original account's pending positions even as local history changes.
-    if (!previous || !positions.length) await checkpoint();
+    if (!positions.length) await checkpoint();
     for (let index = 0; index < positions.length; index += 50) {
       const batch = positions.slice(index, index + 50);
       const checked = await request('preview', batch.map(({ anime_id, observed_at_ms }) => ({ anime_id, observed_at_ms })));

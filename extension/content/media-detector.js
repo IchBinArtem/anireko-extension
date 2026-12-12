@@ -37,6 +37,12 @@
       if (extensionContextAlive) sendResponse({ ok: true, documentUrl: location.href, documentToken });
       return;
     }
+    if (message?.type === 'anireko-dismiss-resume-hint') {
+      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
+        revokeResumeHint?.();
+      }
+      return;
+    }
     if (message?.type === 'anireko-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) showResumeHint(message);
       return;
@@ -51,6 +57,7 @@
   // the close button or as soon as a video starts. Closed shadow DOM keeps the
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
+  let revokeResumeHint = null;
   function showResumeHint(hint) {
     if (resumeHintShown || !document.documentElement) return;
     resumeHintShown = true;
@@ -135,11 +142,18 @@
     }
     root.append(style, card);
     let timer = null;
+    const dismiss = () => {
+      clearTimeout(timer);
+      document.removeEventListener('play', onPlay, true);
+      host.remove();
+      if (revokeResumeHint === dismiss) revokeResumeHint = null;
+    };
+    revokeResumeHint = hint.accountBacked === true ? dismiss : null;
     const remove = () => {
       clearTimeout(timer);
       document.removeEventListener('play', onPlay, true);
       card.classList.remove('shown');
-      setTimeout(() => host.remove(), 220);
+      setTimeout(dismiss, 220);
     };
     const onPlay = () => remove();
     const schedule = () => { clearTimeout(timer); timer = setTimeout(remove, 8000); };

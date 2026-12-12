@@ -138,6 +138,8 @@ const renderCycleResume = (watchProjection, options = {}) => render({ match: { s
   syncAccountActive: true, watchProjection, ...options });
 
 const workerSource = fs.readFileSync(path.join(__dirname, '..', 'service-worker.js'), 'utf8');
+const sessionIdentitySource = workerSource.slice(workerSource.indexOf('function sessionIdentityKey('),
+  workerSource.indexOf('function noteSessionIdentity('));
 const toastSource = workerSource.slice(workerSource.indexOf('function watchProjectionPending('),
   workerSource.indexOf('function confirmedAnimeMatch('));
 
@@ -158,11 +160,13 @@ async function pageToast({ snapshot, pending, records, bulk, userId, animeId }) 
     stateByTab: { 1: state }, confirmedAnimeMatch: match => match?.status === 'ok',
     popupHistoryKey: (id, anime) => `popup-history:${id}:${anime}`, watchLane: () => null,
     requireLocalWrite() {}, setSession: async () => {},
+    sessionInfoCache: { ok: true, payload: { success: true, user: { id: userId } } },
+    sessionInfoExpiresAt: Date.now() + 60_000,
     chrome: { storage: { local: { get: async keys => typeof keys === 'string' ? { [keys]: stored[keys] } : stored } },
       tabs: { sendMessage: async (_id, message) => { hint = message; } } },
   });
   assert.ok(toastSource.includes('async function maybeSendResumeHint'));
-  await vm.runInContext(`${toastSource}\nmaybeSendResumeHint(1, state)`, context);
+  await vm.runInContext(`${sessionIdentitySource}\n${toastSource}\nmaybeSendResumeHint(1, state)`, context);
   return hint;
 }
 
