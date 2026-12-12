@@ -52,7 +52,8 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
     }, days: {} } };
   const context = vm.createContext({
     URLSearchParams, navigator: { language: 'en' }, location: { search: '?tabId=1', reload() { popupReloads++; } },
-    window: { close() {} }, confirm: () => false, setTimeout: () => {},
+    window: { close() {} }, confirm: () => false,
+    setTimeout: (callback, delay) => { if (delay === 100) queueMicrotask(callback); },
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
@@ -67,8 +68,11 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
         onChanged: { addListener(listener) { sessionListeners.push(listener); } } },
       runtime: { sendMessage: async message => {
         calls.push(message);
-        if (message.type === 'popup-runtime-info') return { ok: true,
-          payload: { siteBase: 'https://anireko.com', localWriteRevision: runtimeRevision() } };
+        if (message.type === 'popup-runtime-info') {
+          const revision = runtimeRevision();
+          return revision ? { ok: true, payload: { siteBase: 'https://anireko.com', localWriteRevision: revision } }
+            : { ok: false, status: 503 };
+        }
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply() : syncReply;
@@ -210,9 +214,14 @@ test('preference revocation hides rendered account cards and fences held cycle r
 
 test('turning sync off during playback restores the browser resume point and leaves the toggle available', async () => {
   let revision = 'initial';
+  let closedBarrier = false;
   const ui = popup({ account: authorized(18), projection: currentCycleHistory(), playing: true,
     resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 1371, episode: 1, userId: 18 },
-    runtimeRevision: () => revision,
+    runtimeRevision: () => {
+      if (!closedBarrier) return revision;
+      closedBarrier = false;
+      return null;
+    },
     preferenceReply: message => ({
       ok: message.expectedRevision === revision,
       payload: { localWriteRevision: revision },
@@ -220,6 +229,7 @@ test('turning sync off during playback restores the browser resume point and lea
   await ui.done;
   await tick();
   revision = 'after-external-disable';
+  closedBarrier = true;
   ui.publishLocal({ 'auto-mark': { oldValue: true, newValue: false } });
   await tick();
   assert.equal(ui.get('auto-mark').disabled, false);

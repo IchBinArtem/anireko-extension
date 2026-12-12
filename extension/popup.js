@@ -745,13 +745,22 @@
       autoMarkToggle.disabled = statusAction.disabled = true;
       // Another popup can disable sync and rotate the write revision. Use the
       // same read-only handshake as initial popup startup before enabling writes.
-      void chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).then(response => {
-        if (epoch !== accountActivityEpoch || syncToggleUnavailable) return;
-        const freshRevision = response?.ok && response.payload?.localWriteRevision;
-        if (typeof freshRevision !== 'string' || !freshRevision) return;
-        if (revision === localWriteRevision) localWriteRevision = freshRevision;
-        autoMarkToggle.disabled = statusAction.disabled = false;
-      }).catch(() => {});
+      void (async () => {
+        const current = () => epoch === accountActivityEpoch && !syncToggleUnavailable;
+        // The storage event can arrive before the worker reopens its write barrier.
+        for (let attempt = 0; attempt < 20 && current(); attempt++) {
+          const response = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).catch(() => null);
+          if (!current()) return;
+          const freshRevision = response?.ok && response.payload?.localWriteRevision;
+          if (typeof freshRevision === 'string' && freshRevision) {
+            if (revision === localWriteRevision) localWriteRevision = freshRevision;
+            autoMarkToggle.disabled = statusAction.disabled = false;
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (current()) location.reload();
+      })();
     }
     if (statsInitialized) renderStats(stored['watch-history']);
   });
