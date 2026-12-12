@@ -38,6 +38,14 @@
   // viewing data, so it lives in this extension page's localStorage and is
   // applied synchronously before any await to avoid a layout flash.
   const LAYOUT_KEY = 'anireko-popup-layout';
+  const settingsRefreshKey = 'anireko-settings-player-refresh';
+  const settingsRefreshLifetime = 30_000;
+  let pendingSettingsRefresh = null;
+  try {
+    const saved = sessionStorage.getItem(settingsRefreshKey);
+    sessionStorage.removeItem(settingsRefreshKey);
+    if (saved) pendingSettingsRefresh = JSON.parse(saved);
+  } catch { /* settings can still be opened normally */ }
   const layout = (() => {
     try {
       const value = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}');
@@ -48,6 +56,7 @@
     const toggles = toggleIds.map(id => document.getElementById(id));
     const container = document.getElementById(containerId);
     let open = preference && typeof layout[preference] === 'boolean' ? layout[preference] : defaultOpen;
+    let toggled = false;
     const apply = () => {
       if (open) container.classList.remove('collapsed');
       else container.classList.add('collapsed');
@@ -63,9 +72,16 @@
       if (open) container.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
     };
     apply();
-    for (const toggle of toggles) toggle.addEventListener('click', () => setOpen(!open, true));
+    for (const toggle of toggles) toggle.addEventListener('click', () => {
+      toggled = true;
+      setOpen(!open, true);
+    });
     // Reveal without persisting: used when a panel holds something actionable.
-    return { reveal() { setOpen(true, false); }, isOpen() { return open; } };
+    return {
+      reveal() { setOpen(true, false); },
+      restore() { if (!toggled) { open = true; apply(); } },
+      isOpen() { return open; },
+    };
   }
   bindDisclosure(['activity-toggle'], 'stats-card', 'activity', false);
   const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', null, false);
@@ -231,15 +247,9 @@
   }
   const sessionStored = key ? await chrome.storage.session.get(key) : {};
   const state = sessionStored[key];
-  const settingsRefreshKey = 'anireko-settings-player-refresh';
-  const settingsRefreshContext = settingsRefreshPage && state?.navigationToken === detectorDocumentToken
+  const settingsRefreshContext = () => settingsRefreshPage && state?.navigationToken === detectorDocumentToken
     && state.pageUrl === tab.url && localWriteRevision
     ? JSON.stringify([tab.id, detectorDocumentToken, localWriteRevision, settingsRefreshPage]) : null;
-  try {
-    const savedSettingsContext = sessionStorage.getItem(settingsRefreshKey);
-    sessionStorage.removeItem(settingsRefreshKey);
-    if (settingsRefreshContext && savedSettingsContext === settingsRefreshContext) settingsDisclosure.reveal();
-  } catch { /* the popup can still refresh when session storage is disabled */ }
   const displayPlayer = (value) => value?.displayPlayer || value?.player;
   const displayVoice = (value) => value?.displayPlayer
     ? value.displayPlayer.voice
@@ -281,9 +291,10 @@
         // the next load of this popup for the same tab, document and account revision.
         try {
           sessionStorage.removeItem(settingsRefreshKey);
-          if (settingsRefreshContext && settingsDisclosure.isOpen()
+          const context = settingsRefreshContext();
+          if (context && settingsDisclosure.isOpen()
             && nextState.navigationToken === state.navigationToken && nextState.pageUrl === state.pageUrl) {
-            sessionStorage.setItem(settingsRefreshKey, settingsRefreshContext);
+            sessionStorage.setItem(settingsRefreshKey, JSON.stringify({ context, at: Date.now() }));
           }
         } catch { /* leave settings closed on the next load */ }
         location.reload();
@@ -462,6 +473,12 @@
       // a 401 account response must not strand clear behind the old account epoch.
       if (typeof payload?.localWriteRevision === 'string') {
         localWriteRevision = payload.localWriteRevision;
+        const context = settingsRefreshContext();
+        const age = Date.now() - pendingSettingsRefresh?.at;
+        if (context && pendingSettingsRefresh?.context === context && age >= 0 && age < settingsRefreshLifetime
+          && (response.status === 401 || (response.ok && payload.success))) {
+          settingsDisclosure.restore();
+        }
       }
       needsSignIn = response?.status === 401 || (response?.ok && payload && !payload.user);
       if (response?.ok && payload?.success && payload.user) {

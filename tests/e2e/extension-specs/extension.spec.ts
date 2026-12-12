@@ -1585,7 +1585,7 @@ test('keeps open settings during a player refresh and saves diagnostics once', a
       if (restoreDiagnostics && await persistedDiagnostics() === true) {
         await openSettings(popup);
         await expect(diagnostics).toBeChecked();
-        await diagnostics.click();
+        await Promise.all([popup.waitForEvent('domcontentloaded'), diagnostics.click()]);
         await expect.poll(persistedDiagnostics).toBe(false);
       }
     } finally {

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
+const { webcrypto } = require('node:crypto');
 require('../lib/activity.js');
 const activity = globalThis.AniRekoActivity;
 
@@ -19,7 +20,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
-  runtimeRevision = () => 'initial' } = {}) {
+  runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime' } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -35,7 +36,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
     if (!elements.has(id)) elements.set(id, element(id));
     return elements.get(id);
   };
-  const state = { navigationToken: staleDocument ? 'old' : 'current', pageUrl: 'https://example.test/anime',
+  const state = { navigationToken: staleDocument ? 'old' : 'current', pageUrl,
     recognition: { title: recognitionTitle, episode: 3 },
     match: { status: 'ok', exact: true, manual, animeId: 1, title: catalogTitle, year, slug: 'current-anime' },
     taste: { status: tasteStatus, userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: tastePercent, labelKey: 'likely' },
@@ -50,8 +51,15 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
     'sync-account': { id: 18 }, 'resume-bulk': cachedBulk, 'resume-sync-at': cooldownAt, 'watch-history': { records: {
       'current anime::3': { animeId: 1, episode: 3, position: 60, lastWatchedAt: 1 },
     }, days: {} } };
+  const sessionValues = popupSession ?? new Map();
   const context = vm.createContext({
     URLSearchParams, navigator: { language: 'en' }, location: { search: '?tabId=1', reload() { popupReloads++; } },
+    crypto: popupSession ? webcrypto : undefined, TextEncoder,
+    sessionStorage: {
+      getItem: key => sessionValues.get(key) ?? null,
+      setItem: (key, value) => sessionValues.set(key, value),
+      removeItem: key => sessionValues.delete(key),
+    },
     window: { close() {} }, confirm: () => false,
     setTimeout: (callback, delay) => { if (delay === 100) queueMicrotask(callback); },
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
@@ -91,8 +99,10 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
       if (change.newValue === undefined) delete stored[key]; else stored[key] = structuredClone(change.newValue);
     }
     for (const listener of sessionListeners) listener(changes, 'local');
+  }, publishPlayer(fields) {
+    for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, ...fields } } } }, 'session');
   }, publishProgress(progress) {
-    for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, progress } } } }, 'session');
+    this.publishPlayer({ progress });
   } };
 }
 
@@ -118,6 +128,44 @@ const authorized = id => ({ ok: true, payload: {
 const history = adopted => ({ ok: true, payload: {
   snapshot: { history_adopted: adopted, requested_anime_id: 1, readiness: 'ready',
     origins: [], foreground: { cycle_id: null } }, actions: [] } });
+
+test('player refresh restores settings once after the current account and route are confirmed', async () => {
+  const popupSession = new Map();
+  const account = authorized(18);
+  const initial = popup({ account, projection: history(true), popupSession });
+  await initial.done;
+  initial.get('settings-toggle').events.click();
+  initial.publishPlayer({ playing: true });
+  assert.equal(initial.popupReloads(), 1);
+  const [entry] = popupSession;
+  assert.ok(entry, 'the refresh uses the account revision returned after startup');
+  assert.doesNotMatch(entry[1], /example\.test/);
+
+  const requested = deferred();
+  const session = deferred();
+  const refreshed = popup({ account: () => { requested.resolve(); return session.promise; },
+    projection: history(true), popupSession, playing: true });
+  await requested.promise;
+  assert.equal(popupSession.size, 0, 'consume the marker before account I/O completes');
+  assert.equal(refreshed.get('settings-toggle').attributes['aria-expanded'], 'false');
+  session.resolve(account);
+  await refreshed.done;
+  assert.equal(refreshed.get('settings-toggle').attributes['aria-expanded'], 'true');
+
+  for (const options of [
+    { popupSession },
+    { popupSession: new Map([[entry[0], JSON.stringify({ ...JSON.parse(entry[1]), at: 0 })]]) },
+    { popupSession: new Map([entry]), staleDocument: true },
+    { popupSession: new Map([entry]), pageUrl: 'https://example.test/other-anime' },
+    { popupSession: new Map([entry]), account: { ok: true, payload: {
+      ...account.payload, user: { id: 19 }, localWriteRevision: 'changed-account',
+    } } },
+  ]) {
+    const reopened = popup({ account, projection: history(true), ...options });
+    await reopened.done;
+    assert.equal(reopened.get('settings-toggle').attributes['aria-expanded'], 'false');
+  }
+});
 
 test('diagnostics remains optional and available after onboarding even for a guest', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../popup.html'), 'utf8');
