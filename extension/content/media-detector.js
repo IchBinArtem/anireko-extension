@@ -347,18 +347,16 @@
     const selects = Array.from(document.querySelectorAll('select'));
     for (const select of selects) {
       const selected = select.selectedOptions?.[0]?.textContent || '';
-      if (recognitionApi.hasEpisodeMarker(selected)) {
-        return recognitionApi.parseEpisode([selected]);
-      }
+      const episode = recognitionApi.parseEpisode([selected]);
+      if (episode !== null) return episode;
     }
     const selectedLabels = document.querySelectorAll(
       '[class*="series"] .selected, [class*="episode"] .selected, ' +
       '[class*="series"] [class*="select-button"], [class*="episode"] [class*="select-button"]'
     );
     for (const label of selectedLabels) {
-      if (recognitionApi.hasEpisodeMarker(label.textContent || '')) {
-        return recognitionApi.parseEpisode([label.textContent]);
-      }
+      const episode = recognitionApi.parseEpisode([label.textContent]);
+      if (episode !== null) return episode;
     }
     // Some cross-origin HTML5 players expose the selected episode only in
     // their own document URL. This fallback is enabled exclusively while an

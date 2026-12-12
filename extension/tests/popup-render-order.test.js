@@ -448,6 +448,21 @@ function currentCycleHistory() {
   } } };
 }
 
+test('popup reports independent import and live outcomes without repeating Sync', async () => {
+  for (const [syncReply, label] of [
+    [{ ok: true, payload: { progressSynced: true, legacyImport: { imported: true, failed: true } } }, 'syncFailed'],
+    [{ ok: false, status: 409, payload: { error: 'conflict', legacyImport: { imported: true, failed: false } } }, 'watchSaveConflict'],
+    [{ ok: true, status: 200, payload: { writeFailed: true, writeStatus: 409, legacyImport: { imported: true, failed: false } } }, 'syncFailed'],
+    [{ ok: true, payload: { progressSynced: false, legacyImport: { imported: true, failed: false } } }, 'syncUpdated'],
+  ]) {
+    const ui = popup({ account: authorized(18), projection: currentCycleHistory(), syncReply });
+    await ui.done; await tick();
+    await ui.get('resume-sync').events.click();
+    assert.equal(ui.get('resume-sync').textContent, label);
+    assert.equal(ui.calls.filter(call => call.type === 'popup-sync-current').length, 1);
+  }
+});
+
 test('full popup restores current resume after every no-write Sync terminal path by a fresh read', async () => {
   for (const syncReply of [
     { ok: true, payload: { progressSynced: false, statusSynced: false, writeFailed: false } },

@@ -4,8 +4,8 @@
   const EPISODE_WORD = '(?:сери[яию]|сер\\.|эпизод(?:ы|а|у|е)?|episode|ep\\.?)';
   const EPISODE_MARKER = new RegExp(`(?<![a-zа-яё])${EPISODE_WORD}(?![a-zа-яё])`, 'iu');
   const EPISODE_PATTERNS = [
-    new RegExp(`(?<![a-zа-яё])${EPISODE_WORD}[\\s:#№-]*(\\d{1,4})(?!\\d)`, 'iu'),
-    new RegExp(`(?:^|[^\\d])(\\d{1,4})[\\s-]*${EPISODE_WORD}(?![a-zа-яё])`, 'iu')
+    new RegExp(`(?<![a-zа-яё])${EPISODE_WORD}[\\s:#№-]*(\\d{1,4})(?!\\d)`, 'giu'),
+    new RegExp(`(?:^|[^\\d])(\\d{1,4})[\\s-]*${EPISODE_WORD}(?![a-zа-яё])`, 'giu')
   ];
 
   function cleanText(value) {
@@ -23,8 +23,10 @@
     for (const raw of values) {
       const value = cleanText(raw);
       for (const pattern of EPISODE_PATTERNS) {
-        const match = value.match(pattern);
-        if (match) return Number(match[1]);
+        for (const match of value.matchAll(pattern)) {
+          const episode = Number(match[1]);
+          if (episode >= 1 && episode <= 5000) return episode;
+        }
       }
     }
     return null;

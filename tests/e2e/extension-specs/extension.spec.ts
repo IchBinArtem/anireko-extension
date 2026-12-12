@@ -451,7 +451,7 @@ for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as c
     let popup: Page | undefined;
     try {
       await worker.evaluate(async () => {
-        await chrome.storage.local.set({ 'legacy-progress-sync-v1:18': { animeIds: [4242] } });
+        await chrome.storage.local.set({ 'legacy-progress-sync-v1': { animeIds: [4242] } });
         await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: {
           'local::7': { animeId: 4242, episode: 7, position: 1423, duration: 1500,
             voice: 'AnimeVost', watchedSeconds: 700, lastWatchedAt: Date.parse('2026-11-08T12:00:00Z') },

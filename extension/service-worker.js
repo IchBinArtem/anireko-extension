@@ -4442,7 +4442,7 @@ async function unbindPopupAnime(message, writeBinding = captureLocalWrite()) {
   return { ok: true, status: 200, payload: { match: state.match } };
 }
 
-async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), checkedStoredIds) {
+async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), checkedStoredIds, blockSavedHistory) {
   const tabId = Number(message.tabId);
   const expectedUserId = Number(message.expectedUserId);
   const state = await popupTabState(tabId, writeBinding);
@@ -4457,10 +4457,11 @@ async function syncPopupCurrent(message, writeBinding = captureLocalWrite(), che
   if (!syncAccount || syncAccount.userId !== expectedUserId) {
     return { ok: false, status: 409, payload: { error: 'sync_account_mismatch' } };
   }
+  const savedHistoryBlocked = blockSavedHistory ?? (await legacyProgressMarker(expectedUserId, writeBinding)).blocked;
   const progressAt = Number(state.progressSync?.at || 0);
   const syncOutcome = await syncCurrentOrHistoryFromPopup(state, {
     confirmLegacyHistory: message.confirmLegacyHistory === true,
-    skipSavedHistory: checkedStoredIds?.has(Number(state.match.animeId)),
+    skipSavedHistory: savedHistoryBlocked || checkedStoredIds?.has(Number(state.match.animeId)),
   }, writeBinding);
   await persistPopupTabState(tabId, state, writeBinding);
   return {
@@ -4502,44 +4503,69 @@ function collectProgressImport(history, now) {
 }
 
 let localProgressSync = null;
+const LEGACY_PROGRESS_SYNC_KEY = 'legacy-progress-sync-v1';
+
+async function legacyProgressMarker(userId, binding) {
+  const local = await chrome.storage.local.get(null);
+  requireLocalWrite(binding);
+  const previous = local[LEGACY_PROGRESS_SYNC_KEY];
+  // Browser history has no account owner. Older global and per-account markers
+  // can only prove that migration already took place, so never export it again.
+  const scopedMarker = Object.entries(local).some(([key, value]) =>
+    key.startsWith(`${LEGACY_PROGRESS_SYNC_KEY}:`) && Array.isArray(value?.animeIds));
+  return { previous, blocked: scopedMarker || Boolean(previous && previous.userId !== userId) };
+}
 
 async function syncStoredPositions(expectedUserId, binding) {
   const account = await activeSyncAccount(binding);
   if (!account || account.userId !== expectedUserId || !localWriteCurrent(binding)) return null;
-  const key = `legacy-progress-sync-v1:${account.userId}`;
-  const previous = (await chrome.storage.local.get(key))[key];
-  if (Array.isArray(previous?.animeIds)) return { imported: false, animeIds: new Set(previous.animeIds) };
-  const positions = collectProgressImport(await loadHistory(binding), Date.now());
-  const outcome = { imported: false, animeIds: new Set() };
+  const { previous, blocked } = await legacyProgressMarker(account.userId, binding);
+  const completedIds = new Set(previous?.animeIds || []);
+  const outcome = { imported: false, failed: false, blockSavedHistory: blocked, animeIds: new Set(completedIds) };
+  if (blocked || previous?.complete) return outcome;
+
+  const startedAt = previous?.startedAt ?? Date.now();
+  const positions = collectProgressImport(await loadHistory(binding), startedAt)
+    .filter(row => !completedIds.has(row.position.anime_id));
+  for (const { position } of positions) outcome.animeIds.add(position.anime_id);
+  if (!positions.length && !previous) return outcome;
+  const checkpoint = (complete) => setLocal(binding, { [LEGACY_PROGRESS_SYNC_KEY]: {
+    userId: account.userId, startedAt, complete, animeIds: [...completedIds],
+  } });
   let busy = false;
-  for (let index = 0; index < positions.length; index += 50) {
-    const batch = positions.slice(index, index + 50).map(row => row.position);
-    const request = async (operation, rows) => {
-      requireLocalWrite(binding);
-      const response = await apiClient.request('progress-import', {
-        expectedUserId: account.userId, operation, positions: rows,
-      });
-      requireLocalWrite(binding);
-      const results = response.payload?.positions;
-      if (!response.ok || response.payload.user_id !== account.userId || !Array.isArray(results)
-        || results.length !== rows.length || !results.every((row, i) => row.anime_id === rows[i].anime_id)) {
-        throw new Error('progress_import_unavailable');
-      }
-      return results;
-    };
-    const checked = await request('preview', batch.map(({ anime_id, observed_at_ms }) => ({ anime_id, observed_at_ms })));
-    busy ||= checked.some(row => row.result === 'busy');
-    const ready = batch.flatMap((position, i) => checked[i].result === 'ready'
-      ? [{ ...position, server_revision: checked[i].server_revision ?? null }] : []);
-    if (ready.length) {
-      const results = await request('apply', ready);
-      busy ||= results.some(row => row.result === 'busy');
-      outcome.imported ||= results.some(row => row.result === 'imported');
+  const request = async (operation, rows) => {
+    requireLocalWrite(binding);
+    const response = await apiClient.request('progress-import', {
+      expectedUserId: account.userId, operation, positions: rows,
+    });
+    requireLocalWrite(binding);
+    const results = response.payload?.positions;
+    if (!response.ok || response.payload.user_id !== account.userId || !Array.isArray(results)
+      || results.length !== rows.length || !results.every((row, i) => row.anime_id === rows[i].anime_id)) {
+      throw new Error('progress_import_unavailable');
     }
-    for (const position of batch) outcome.animeIds.add(position.anime_id);
-  }
-  if (!busy && outcome.animeIds.size) {
-    await setLocal(binding, { [key]: { animeIds: [...outcome.animeIds] } });
+    return results;
+  };
+  try {
+    // Reserve the migration for this account before the first network write.
+    if (!previous) await checkpoint(false);
+    for (let index = 0; index < positions.length; index += 50) {
+      const batch = positions.slice(index, index + 50).map(row => row.position);
+      const checked = await request('preview', batch.map(({ anime_id, observed_at_ms }) => ({ anime_id, observed_at_ms })));
+      const ready = batch.flatMap((position, i) => checked[i].result === 'ready'
+        ? [{ ...position, server_revision: checked[i].server_revision ?? null }] : []);
+      const applied = ready.length ? await request('apply', ready) : [];
+      outcome.imported ||= applied.some(row => row.result === 'imported');
+      for (const row of [...checked.filter(row => row.result !== 'ready'), ...applied]) {
+        if (row.result === 'busy') busy = true;
+        else completedIds.add(row.anime_id);
+      }
+      await checkpoint(false);
+    }
+    if (!busy) await checkpoint(true);
+    outcome.failed = busy;
+  } catch {
+    outcome.failed = true;
   }
   return outcome;
 }
@@ -4547,12 +4573,14 @@ async function syncStoredPositions(expectedUserId, binding) {
 async function syncPopupPositions(message, binding) {
   if (localProgressSync) return { ok: false, status: 409 };
   localProgressSync = (async () => {
-    const stored = await syncStoredPositions(Number(message.expectedUserId), binding).catch(() => null);
+    const stored = await syncStoredPositions(Number(message.expectedUserId), binding)
+      .catch(() => ({ imported: false, failed: true, blockSavedHistory: true }));
     requireLocalWrite(binding);
-    const current = await syncPopupCurrent(message, binding, stored?.animeIds);
-    if (!stored?.imported) return current;
-    if (!current.ok) return { ok: true, status: 200, payload: { progressSynced: true } };
-    return { ...current, payload: { ...current.payload, progressSynced: true } };
+    const current = await syncPopupCurrent(message, binding, stored?.animeIds, stored?.blockSavedHistory);
+    if (!stored?.imported && !stored?.failed) return current;
+    return { ...current, payload: { ...current.payload, legacyImport: {
+      imported: stored.imported, failed: stored.failed,
+    } } };
   })();
   try { return await localProgressSync; } finally { localProgressSync = null; }
 }

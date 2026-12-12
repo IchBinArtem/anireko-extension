@@ -33,17 +33,101 @@ test('popup history prunes expired and oldest entries across concurrent writes',
   assert.equal(saved['unrelated-setting'], true);
 });
 
-test('legacy import ignores another account’s completion marker', async () => {
-  const { context, storage } = loadServiceWorker({});
+function legacyProgressHistory(count = 1) {
+  return { records: Object.fromEntries(Array.from({ length: count }, (_, index) => [index, {
+    animeId: index + 101, episode: 1, position: 80, duration: 310,
+    watchedSeconds: 100, lastWatchedAt: Date.now() - 1000 - index,
+  }])) };
+}
+
+function popupImportFixture(count = 1) {
+  let userId = 18;
+  let failSecondPreview = false;
+  const requests = [];
+  const { context, storage } = loadServiceWorker({ fetchImpl: async (url, init) => {
+    assert.match(String(url), /progress-import\.php$/);
+    const request = JSON.parse(init.body);
+    requests.push(request);
+    if (failSecondPreview && request.operation === 'preview' && request.positions[0].anime_id === 151) {
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    const result = request.operation === 'preview' ? 'ready' : 'imported';
+    return { ok: true, status: 200, json: async () => ({ user_id: userId,
+      positions: request.positions.map(({ anime_id }) => ({ anime_id, result })) }) };
+  } });
+  const history = legacyProgressHistory(count);
+  context.activeSyncAccount = async () => ({ userId });
+  context.loadHistory = async () => history;
+  return { context, storage, requests, history,
+    rebind(id) { userId = id; }, failPreview(value) { failSecondPreview = value; } };
+}
+
+test('legacy history is never sent to a different account after import or from existing migration markers', async () => {
+  for (const previous of [null, 'legacy-progress-sync-v1', 'legacy-progress-sync-v1:18']) {
+    const fixture = popupImportFixture();
+    const { context, storage, requests, history } = fixture;
+    const binding = context.captureLocalWrite();
+    await storage.local.set({ 'watch-history': history });
+    if (previous) await storage.local.set({ [previous]: { animeIds: [101] } });
+    else {
+      assert.equal((await context.syncStoredPositions(18, binding)).imported, true);
+      assert.equal(requests.length, 2);
+    }
+    fixture.rebind(19);
+    const count = requests.length;
+    const savedHistoryBlocks = [];
+    context.popupTabState = async () => ({ match: { status: 'ok', animeId: 101, exact: true } });
+    context.popupTabExists = async () => true;
+    context.persistPopupTabState = async () => {};
+    context.syncCurrentOrHistoryFromPopup = async (_state, options) => {
+      savedHistoryBlocks.push(options.skipSavedHistory);
+      return {};
+    };
+    await context.syncPopupPositions({ expectedUserId: 19 }, binding);
+    await context.syncPopupCurrent({ expectedUserId: 19, confirmLegacyHistory: true }, binding);
+    assert.equal(requests.length, count);
+    assert.deepEqual(savedHistoryBlocks, [true, true]);
+    assert.deepEqual((await storage.local.get('watch-history'))['watch-history'], history);
+  }
+});
+
+test('partial legacy import preserves live success and never repeats committed batches', async () => {
+  const fixture = popupImportFixture(51);
+  const { context, requests, storage } = fixture;
   const binding = context.captureLocalWrite();
-  await storage.local.set({
-    'legacy-progress-sync-v1': { animeIds: [101] },
-    'legacy-progress-sync-v1:18': { animeIds: [101] },
-    'legacy-progress-sync-v1:19': { animeIds: [109] },
-  });
-  context.activeSyncAccount = async () => ({ userId: 19 });
-  const result = await context.syncStoredPositions(19, binding);
-  assert.deepEqual([...result.animeIds], [109]);
+  context.syncPopupCurrent = async () => ({ ok: true, status: 200, payload: { progressSynced: true } });
+  fixture.failPreview(true);
+  const partial = await context.syncPopupPositions({ expectedUserId: 18 }, binding);
+  assert.equal(partial.payload.progressSynced, true);
+  assert.equal(partial.payload.legacyImport.imported, true);
+  assert.equal(partial.payload.legacyImport.failed, true);
+  assert.equal((await storage.local.get('legacy-progress-sync-v1'))['legacy-progress-sync-v1'].animeIds.length, 50);
+  assert.deepEqual(requests.map(row => [row.operation, row.positions.length]), [['preview', 50], ['apply', 50], ['preview', 1]]);
+  fixture.rebind(19);
+  await context.syncPopupPositions({ expectedUserId: 19 }, binding);
+  assert.equal(requests.length, 3);
+  fixture.rebind(18);
+  fixture.failPreview(false);
+  await context.syncPopupPositions({ expectedUserId: 18 }, binding);
+  assert.deepEqual(requests.slice(3).map(row => [row.operation, ...row.positions.map(item => item.anime_id)]),
+    [['preview', 151], ['apply', 151]]);
+});
+
+test('successful import does not turn a current conflict into success', async () => {
+  for (const current of [
+    { ok: false, status: 409, payload: { error: 'conflict' } },
+    { ok: true, status: 200, payload: { writeFailed: true, writeStatus: 409 } },
+  ]) {
+    const { context, requests } = popupImportFixture();
+    context.syncPopupCurrent = async () => current;
+    const result = await context.syncPopupPositions({ expectedUserId: 18 }, context.captureLocalWrite());
+    assert.equal(result.ok, current.ok);
+    assert.equal(result.status, current.status);
+    for (const [key, value] of Object.entries(current.payload)) assert.equal(result.payload[key], value);
+    assert.equal(result.payload.legacyImport.imported, true);
+    assert.equal(result.payload.legacyImport.failed, false);
+    assert.equal(requests.filter(row => row.operation === 'apply').length, 1);
+  }
 });
 
 test('popup history eviction cannot recreate a snapshot invalidated by a later write', async () => {
@@ -129,7 +213,7 @@ test('late cold history hydration cannot discard another tab’s locally saved p
   assert.equal(history.records['second tab::1']?.position, 42);
 });
 
-function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621-test') {
+function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621-test', selectedOptions = []) {
   const listeners=new Map(), sent=[];let selected='Серия 1', playerVideos=[];
   function video(src,inside) {const handlers=new Map();return {tagName:'VIDEO',isConnected:true,src,currentSrc:src,
     readyState:4,currentTime:100,duration:1000,paused:false,ended:false,seeking:false,muted:false,volume:1,
@@ -140,6 +224,7 @@ function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621
   const document={documentElement:{},title:'',readyState:'complete',
     addEventListener(type,fn){const list=listeners.get(type)||[];list.push(fn);listeners.set(type,list);},
     querySelectorAll(selector){if(selector==='#player video')return playerVideos;if(selector==='video')return [old,next];
+      if(selector==='select')return selectedOptions.map(textContent => ({ selectedOptions: [{ textContent }] }));
       if(selector==='#player .pjs-player-active-pl')return [{textContent:selected}];return [];},
     querySelector(selector){return selector==='#player video'?playerVideos[0]||null:selector==='video'?old:null;}};
   const window={addEventListener(){},navigation:{addEventListener(){}}};window.top=window;
@@ -150,9 +235,22 @@ function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621
   for(const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(extensionDir,file),'utf8'),context,{filename:file});
   return {old,next,url,sent,proof(n){for(const fn of listeners.get('anireko-dreamcast-prototype')||[])fn({detail:JSON.stringify({episode:n})});},
+    episode(detail){for(const fn of listeners.get('episodeChange')||[])fn({detail});},
     replace(){old.isConnected=false;next.inside=true;next.paused=true;playerVideos=[next];selected='Серия 2';},
     progress(){return sent.filter(m=>m.type==='player-progress');}};
 }
+
+test('player messages skip invalid episode labels and preserve valid episode evidence', () => {
+  const withValidLabel = dreamCastSensorFixture('https://player.example/watch', ['Episode 0', 'Серия 5000']);
+  withValidLabel.old.emit('play');
+  assert.equal(withValidLabel.progress().at(-1).episode, 5000);
+
+  const withPlayerUrl = dreamCastSensorFixture('https://player.example/watch?episode=7', ['Episode 5001']);
+  withPlayerUrl.old.emit('play');
+  assert.equal(withPlayerUrl.progress().at(-1).episode, 7);
+  withPlayerUrl.episode({ episodeNumber: 'Episode 9999', episode: 8 });
+  assert.equal(withPlayerUrl.progress().at(-1).episode, 8);
+});
 
 test('ordinary player reports a new media generation when the same element switches source', () => {
   const sensor = dreamCastSensorFixture('https://player.example/watch');
@@ -5788,7 +5886,8 @@ test('manual sync imports eligible local progress for the bound account without 
   assert.equal(calls.length, 0);
   account = 18;
   const result = await send(sync);
-  assert.equal(result.payload.progressSynced, true);
+  assert.equal(result.payload.legacyImport.imported, true);
+  assert.equal(result.payload.legacyImport.failed, false);
   assert.deepEqual(calls.map(call => call.operation), ['preview', 'apply']);
   assert.deepEqual(calls[0].positions, [
     { anime_id: 42, observed_at_ms: now - 1000 }, { anime_id: 51, observed_at_ms: now - 2000 },

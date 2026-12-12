@@ -1567,11 +1567,17 @@
         if (currentResponse?.payload?.localWriteRevision) localWriteRevision = currentResponse.payload.localWriteRevision;
         historyRefreshed = currentResponse?.payload?.historyRefreshed === true;
         historyReadFailed = currentResponse?.payload?.historyReadFailed === true;
+        const legacyImport = currentResponse?.payload?.legacyImport;
+        refreshLegacyBulk = legacyImport?.imported === true;
         if (!currentResponse?.ok) {
           syncButton.textContent = currentResponse?.payload?.error === 'anime_match_required'
             ? t('chooseAnimeBeforeSync')
             : currentResponse?.payload?.error === 'account_changed' ? t('watchSaveAccountChanged')
               : currentResponse?.payload?.error === 'conflict' ? t('watchSaveConflict') : t('syncFailed');
+          return;
+        }
+        if (legacyImport?.failed === true) {
+          syncButton.textContent = t('syncFailed');
           return;
         }
         if (currentResponse.payload?.confirmationRequired === true) {
@@ -1595,7 +1601,7 @@
             return;
           }
         }
-        const wroteData = currentResponse.payload?.progressSynced === true
+        const wroteData = legacyImport?.imported === true || currentResponse.payload?.progressSynced === true
           || currentResponse.payload?.statusSynced === true;
         if (currentResponse.payload?.writeFailed === true) {
           syncButton.textContent = t('syncFailed');
