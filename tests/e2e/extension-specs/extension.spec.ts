@@ -479,6 +479,9 @@ for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as c
         await popup.locator('#resume-sync').click();
         await expect(popup.locator('#resume-sync')).toBeDisabled();
       }
+      // Disabling the button only starts the refresh. The local resume may
+      // already be rendered before the history request reaches the server.
+      await expect.poll(async () => (await popupReadGate('history')).reads).toBe(2);
       if (offline) {
         await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
         await expect(popup.locator('#resume')).toContainText('Из этого браузера');
@@ -4189,7 +4192,10 @@ test('disabling account sync keeps anime and live progress visible on a new page
   await next.goto(`${siteBase}/anime.html`);
   const nextId = await extensionTabId(`${siteBase}/anime.html`);
   await waitForDetectorReady(nextId);
-  await setSyntheticPlayback(next.frameLocator('#main-player'), '#main-video', { currentTime: 160, paused: false });
+  const nextPlayer = next.frameLocator('#main-player');
+  // Keep the video playing while the popup opens without advancing fixture time.
+  await nextPlayer.locator('#main-video').evaluate(video => { (video as HTMLVideoElement).playbackRate = 0; });
+  await setSyntheticPlayback(nextPlayer, '#main-video', { currentTime: 160, paused: false });
   await waitForPlayerProgress(nextId, 160 / 310);
   const localPopup = await openPopup(nextId);
   await expect(localPopup.locator('#sync-status')).toContainText('выключена');
