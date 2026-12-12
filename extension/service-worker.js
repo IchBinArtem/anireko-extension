@@ -4513,7 +4513,9 @@ async function legacyProgressMarker(userId, binding) {
   // can only prove that migration already took place, so never export it again.
   const scopedMarker = Object.entries(local).some(([key, value]) =>
     key.startsWith(`${LEGACY_PROGRESS_SYNC_KEY}:`) && Array.isArray(value?.animeIds));
-  return { previous, blocked: scopedMarker || Boolean(previous && previous.userId !== userId) };
+  const unusable = previous && (previous.userId !== userId
+    || (previous.complete !== true && !Array.isArray(previous.pendingPositions)));
+  return { previous, blocked: scopedMarker || Boolean(unusable) };
 }
 
 async function syncStoredPositions(expectedUserId, binding) {

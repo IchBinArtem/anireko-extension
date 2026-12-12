@@ -117,6 +117,16 @@ test('partial legacy import preserves live success and never repeats committed b
   assert.equal(requests.at(-1).positions[0].position_sec, 80);
 });
 
+test('an incomplete legacy marker with no saved batch cannot re-collect browser history', async () => {
+  const { context, storage, requests } = popupImportFixture();
+  await storage.local.set({
+    'legacy-progress-sync-v1': { userId: 18, startedAt: Date.now() - 2000, complete: false, animeIds: [42] },
+  });
+  const result = await context.syncStoredPositions(18, context.captureLocalWrite());
+  assert.equal(result.blockSavedHistory, true);
+  assert.equal(requests.length, 0);
+});
+
 test('successful import does not turn a current conflict into success', async () => {
   for (const current of [
     { ok: false, status: 409, payload: { error: 'conflict' } },
