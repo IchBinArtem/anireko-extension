@@ -4771,8 +4771,8 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
   };
   const topReport = episode => ({ type: 'frame-visibility', pageUrl: top,
     frames: [{ src: wrapper, visible: true, episode, kodik: true, rect: { width: 800, height: 450 } }] });
-  const nativeProgress = currentTime => ({ type: 'player-progress', frameUrl: video, playerInstanceId: 'native',
-    currentTime, duration: 310, locallyVisible: true, playbackStarted: true, playing: true, paused: false, reason: 'timeupdate' });
+  const nativeProgress = (currentTime, mediaGeneration = 1) => ({ type: 'player-progress', frameUrl: video, playerInstanceId: 'native',
+    currentTime, mediaGeneration, duration: 310, locallyVisible: true, playbackStarted: true, playing: true, paused: false, reason: 'timeupdate' });
   const state = async () => (await storage.session.get('tab:7'))['tab:7'];
 
   await send(0, 'top', top, 0, { type: 'page-observed', url: top });
@@ -4788,7 +4788,13 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
   assert.equal((await state()).player.episode, 8);
   assert.equal((await state()).player.currentTime ?? null, null);
   await send(2, 'old-video', video, 5, nativeProgress(156));
+  await send(2, 'old-video', video, 7, nativeProgress(157));
+  await send(2, 'old-video', video, 8, nativeProgress(158));
   assert.equal((await state()).player.currentTime ?? null, null);
+  await send(2, 'old-video', video, 9, nativeProgress(11, 2));
+  assert.equal((await state()).player.currentTime, 11);
+  await send(2, 'old-video', video, 10, nativeProgress(159));
+  assert.equal((await state()).player.currentTime, 11);
 
   const nativeLookups = [];
   chrome.tabs.sendMessage = async (_, message, target) => {
@@ -4796,12 +4802,24 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
     nativeLookups.push(target.documentId);
     throw new Error('Could not establish connection. Receiving end does not exist.');
   };
-  await send(3, 'new-video', video, 7, { type: 'frame-visibility', pageUrl: video, frames: [] });
+  await send(3, 'new-video', video, 11, { type: 'frame-visibility', pageUrl: video, frames: [] });
   assert.deepEqual(nativeLookups, ['old-video']);
-  await send(3, 'new-video', video, 8, nativeProgress(31));
+  await send(3, 'new-video', video, 12, nativeProgress(31));
   assert.equal((await state()).player.documentId, 'new-video');
   assert.equal((await state()).player.episode, 8);
   assert.equal((await state()).player.currentTime, 31);
+  await send(0, 'top', top, 13, topReport(null));
+  await send(0, 'top', top, 14, topReport(8));
+  await send(3, 'new-video', video, 15, nativeProgress(32));
+  assert.equal((await state()).player.currentTime, 32);
+
+  await send(3, 'new-video', video, 16, {
+    ...nativeProgress(0, 2), reason: 'loadedmetadata', playbackStarted: false, playing: false, paused: true,
+  });
+  await send(0, 'top', top, 17, topReport(9));
+  await send(3, 'new-video', video, 18, nativeProgress(22, 2));
+  assert.equal((await state()).player.episode, 9);
+  assert.equal((await state()).player.currentTime, 22);
 });
 
 test('ordinary retry never publishes a revoked old alias, even temporarily', async () => {

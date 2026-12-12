@@ -2285,6 +2285,71 @@ test('Kodik preserves episode-less playback for an identified movie', async () =
   } finally { await popup?.close(); await page.close(); }
 });
 
+test('a Kodik relay holds repeated old-generation samples until the same video really reloads', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const url = siteBase + '/kodik-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const nested = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+    const video = nested.locator('#nested-video');
+    const player = async () => (await storedTabState(tabId))?.player;
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 155, paused: false });
+    await expect.poll(player).toMatchObject({ episode: 7, frameVisible: true, playing: true });
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 160, paused: true });
+    await expect.poll(async () => Math.round((await player())?.currentTime ?? -1)).toBe(160);
+    const original = await player();
+    const relayNext = () => video.evaluate((_, origin) => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+    }, siteBase);
+    await relayNext();
+    await expect.poll(async () => (await player())?.episode).toBe(8);
+    await video.evaluate(media => {
+      const element = media as HTMLVideoElement;
+      element.playbackRate = 1.25;
+      element.dispatchEvent(new Event('pause'));
+      element.dispatchEvent(new Event('pause'));
+    });
+    const readHistory = () => worker.evaluate(async () => {
+      const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      return Object.values(saved?.records || {}).filter((row: any) => row.animeId === 4242)
+        .map((row: any) => [row.episode, Math.round(row.position)]);
+    });
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    expect((await player())?.currentTime ?? null).toBeNull();
+    expect(await readHistory()).toEqual([[7, 160]]);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 8');
+    await expect(popup.locator('#playback-row')).toBeHidden();
+    await popup.close();
+    popup = undefined;
+
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      media.dataset.kodikManualRelay = 'true';
+      media.load();
+      await loaded;
+    });
+
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 31, paused: false });
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 31, paused: true });
+    await expect.poll(async () => {
+      const current = await player();
+      return [current?.episode, Math.round(current?.currentTime ?? -1)];
+    }).toEqual([8, 31]);
+    expect(await player()).toMatchObject({ documentId: original.documentId, playerInstanceId: original.playerInstanceId });
+    expect((await player())?.mediaGeneration).toBeGreaterThan(original.mediaGeneration);
+    const history = await readHistory();
+    expect(history).toHaveLength(2);
+    expect(history).toEqual(expect.arrayContaining([[7, 160], [8, 31]]));
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 8');
+    await expect(popup.locator('#progress-time')).toContainText('0:31');
+  } finally { await popup?.close(); await page.close(); }
+});
+
 test('Kodik saves the previous position before a relayed episode switch', async () => {
   await fetch(apiBase + '/__test/session?on=1&user=18');
   await worker.evaluate(async () => {
@@ -5184,6 +5249,12 @@ test('same-episode iframe source replacement resumes at the new playback time', 
     await loadRouteFixtureSource(video, 'other-quality');
     await expect.poll(state).toMatchObject({ episode: 10, currentTime: null });
     await playback(173);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    expect(await state()).toMatchObject({ episode: 10, currentTime: null });
+    expect(await history()).toContainEqual({ episode: 10, position: 42 });
+    await video.evaluate(() => {
+      document.querySelector('.chip--episode')!.textContent = 'Серия 10';
+    });
     await expect.poll(state).toMatchObject({ episode: 10, currentTime: 173 });
     const saved = await history();
     expect(saved).toHaveLength(2);
@@ -5191,6 +5262,38 @@ test('same-episode iframe source replacement resumes at the new playback time', 
     popup = await openPopup(tabId);
     await expect(popup.locator('#episode')).toHaveText('Серия 10');
     await expect(popup.locator('#progress-time')).toContainText('2:53');
+  } finally { await popup?.close(); await page.close(); }
+});
+
+test('a delayed episode chip confirms replacement media after its first positive pause', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const { video, playback, state, history, publish, tabId } = await openFrameRouteFixture(page);
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await publish(1.25);
+    await loadRouteFixtureSource(video, 'late-chip-original', 10);
+    await playback(42);
+    await expect.poll(history).toContainEqual({ episode: 10, position: 42 });
+    await loadRouteFixtureSource(video, 'late-chip-next-episode');
+    await playback(153);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    expect(await state()).toMatchObject({ episode: 10, currentTime: null });
+    expect(await history()).toContainEqual({ episode: 10, position: 42 });
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#playback-row')).toBeHidden();
+    await popup.close();
+    popup = undefined;
+    await video.evaluate(() => {
+      document.querySelector('.chip--episode')!.textContent = 'Серия 5';
+    });
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 153 });
+    const saved = await history();
+    expect(saved).toHaveLength(2);
+    expect(saved).toEqual(expect.arrayContaining([{ episode: 5, position: 153 }, { episode: 10, position: 42 }]));
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 5');
+    await expect(popup.locator('#progress-time')).toContainText('2:33');
   } finally { await popup?.close(); await page.close(); }
 });
 

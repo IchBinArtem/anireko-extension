@@ -4294,14 +4294,21 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
             await flushTabProgress(tabId, writeBinding, false);
             if (!stateMatchesLatestReceipt(tabId, current)) return;
           }
-          if (kodikFrame && player.episode != null) {
-            // A relay can arrive from a reloaded wrapper before the new video
-            // reports. Its episode must not inherit the previous clock.
+          const clockEpisode = player.kodikPlaybackEpisode
+            ?? (player.playbackStarted || player.currentTime > 0 ? player.episode : null);
+          if (kodikFrame && Number.isInteger(clockEpisode) && nextEpisode !== clockEpisode) {
+            // A visibility report can change the label, but cannot move the
+            // preceding video's clock into the next episode.
             Object.assign(player, {
               currentTime: null, duration: null, progress: null, playing: false,
               paused: true, ended: false, watched: false, playbackStarted: false,
-              lastAdvancedAt: null, resumeSession: null, kodikEpisodeChangedAt: message.observedAt,
+              lastAdvancedAt: null, resumeSession: null, kodikPlaybackEpisode: clockEpisode,
             });
+            // A missing chain can recover with the same label and media.
+            if (Number.isInteger(nextEpisode)) {
+              player.kodikEpisodeChangedAt = message.observedAt;
+              player.kodikRetiredGeneration = player.mediaGeneration ?? 0;
+            }
           }
         }
         player.episode = nextEpisode;
@@ -4320,7 +4327,12 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const playerKey = `${frameKey}:${message.playerInstanceId || 'video'}`;
     current.players ||= {};
     const previous = current.players[playerKey];
-    if (message.observedAt <= previous?.kodikEpisodeChangedAt) return;
+    if (previous?.kodikEpisodeChangedAt) {
+      const retired = previous.kodikRetiredGeneration ?? previous.mediaGeneration ?? 0;
+      if (message.observedAt <= previous.kodikEpisodeChangedAt || !Number.isSafeInteger(message.mediaGeneration)
+        || message.mediaGeneration <= retired || message.mediaGeneration < previous.mediaGeneration
+        || ((previous.mediaGeneration ?? 0) === retired && !(message.currentTime > 0))) return;
+    }
     const routeRevision = !messageContext.topFrame && Number.isSafeInteger(message.frameRouteRevision)
       ? message.frameRouteRevision : null;
     if (routeRevision !== null && routeRevision < (previous?.frameRouteRevision ?? 0)) return;
@@ -4367,6 +4379,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       documentId: sender.documentId || null,
       frameVisible: resolvedFrame?.visible ?? null,
       kodikFrame: resolvedFrame?.kodik === true || previous?.kodikFrame === true,
+      kodikPlaybackEpisode: resolvedFrame?.kodik === true && resolvedFrame.visible === true
+        && Number.isInteger(episodeResolution.episode) && message.currentTime > 0
+        ? episodeResolution.episode : sameMedia ? previous?.kodikPlaybackEpisode ?? null : null,
       playbackStarted: !frameRoutePending && Boolean((sameMedia && !previous?.frameRoutePending && previous?.playbackStarted) || message.playbackStarted),
       lastAdvancedAt: sameMedia && !frameRoutePending && !previous?.frameRoutePending
         ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null

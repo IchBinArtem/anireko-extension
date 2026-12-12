@@ -479,7 +479,9 @@ pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
 pages['/kodik-video.html'] = [
   pages['/nested-video.html'][0],
   pages['/nested-video.html'][1].replace('</body>', `<script>
-    document.querySelector('video').addEventListener('playing', () => {
+    const video = document.querySelector('video');
+    video.addEventListener('playing', () => {
+      if (video.dataset.kodikManualRelay === 'true') return;
       parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 7 } }, 'http://127.0.0.2:4178');
     });
   </script></body>`),

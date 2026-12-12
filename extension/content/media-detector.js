@@ -512,7 +512,7 @@
     return route;
   }
 
-  function framePlaybackRoute(video, state, selection, reason) {
+  function framePlaybackRoute(video, state, selection) {
     if (!state) return null;
     const url = location.href.split('#', 1)[0];
     const episode = recognitionApi.episodeFromPlayerUrl(url);
@@ -530,16 +530,17 @@
       if (selection === bound.episode) bound.confirmedSelection = true;
       if (previous && video.readyState === 0) return { episode: bound.episode, pending: true };
       if (previous && hasReplacementMedia(video, previous)) {
-        // Metadata can precede the chip update. A different eligible chip
-        // takes precedence until the replacement has reported playback.
+        // A playback sample cannot establish which episode a new source owns.
+        // Keep the old source as the anchor until the episode UI confirms the replacement.
         if (selection != null && selection !== bound.episode
           && (bound.confirmedSelection || selection !== bound.stale)) {
+          if (video.seeking || !(video.currentTime > 0)) return { episode: bound.episode, pending: true };
           state.selection = null;
           return null;
         }
-        const playbackSample = !video.seeking && video.currentTime > 0
-          && (reason === 'pause' || (reason === 'timeupdate' && !video.paused));
-        if (selection !== bound.episode || !playbackSample) {
+        const confirmed = bound.confirmedMedia;
+        if (selection !== bound.episode || !confirmed || confirmed.source !== video.currentSrc
+          || confirmed.object !== video.srcObject || video.seeking || !(video.currentTime > 0)) {
           return { episode: bound.episode, pending: true };
         }
       }
@@ -583,7 +584,7 @@
     const selection = selectedEmbeddedEpisode();
     const routeState = frameRouteState(video, runtime);
     if (window !== window.top && (!routeState || routeState.owner !== video)) return;
-    let route = framePlaybackRoute(video, routeState, selection, reason);
+    let route = framePlaybackRoute(video, routeState, selection);
     if (route && !route.pending && selection != null && selection !== route.stale
       && selection !== route.previousEpisode && selection !== route.episode) {
       routeState.selection = route = null;
@@ -642,7 +643,12 @@
       // lost, but must not supersede an already valid replacement.
       if (video !== current && (video !== dreamCastLastValidVideo || episode !== null)) return;
     }
-    if (runtime.src !== video.src || runtime.currentSrc !== video.currentSrc || runtime.srcObject !== video.srcObject || !runtime.mediaGeneration) {
+    const sourceChanged = runtime.currentSrc !== video.currentSrc || runtime.srcObject !== video.srcObject;
+    const mediaChanged = window === window.top
+      ? runtime.src !== video.src || sourceChanged
+      : video.readyState >= 1 && (sourceChanged || runtime.nativeReloadReady);
+    if (!runtime.mediaGeneration || mediaChanged) {
+      runtime.nativeReloadReady = false;
       runtime.src = video.src;
       runtime.currentSrc = video.currentSrc;
       runtime.srcObject = video.srcObject;
@@ -732,8 +738,9 @@
         reportPlayerState(video, 'loadstart');
       }
     }, { passive: true });
-    video.addEventListener('emptied', () => {
+    video.addEventListener('emptied', (event) => {
       const runtime = videoRuntimeOf(video);
+      if (window !== window.top && event?.isTrusted) runtime.nativeMediaEmptied = true;
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
       runtime.deferredSeek = null;
@@ -746,7 +753,12 @@
       runtime.sampleRate = video.paused ? 0 : video.playbackRate;
     };
     for (const event of ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange']) {
-      video.addEventListener(event, () => {
+      video.addEventListener(event, (mediaEvent) => {
+        if (window !== window.top && event === 'loadedmetadata' && mediaEvent?.isTrusted) {
+          const runtime = videoRuntimeOf(video);
+          runtime.nativeReloadReady = runtime.nativeMediaEmptied === true;
+          runtime.nativeMediaEmptied = false;
+        }
         if (['play', 'pause', 'ratechange'].includes(event) && !video.seeking && videoRuntimeOf(video).seekFrom == null) sampleClock();
         reportPlayerState(video, event);
       }, { passive: true });
@@ -1149,14 +1161,16 @@
         connectedVideos.delete(video);
       }
       const route = location.href.split('#', 1)[0];
-      const unconfirmed = isTop ? [] : [...connectedVideos].map(video => videoRuntime.get(video)?.frameRoute?.selection)
-        .filter(bound => bound?.url === route && !bound.confirmedSelection);
+      const routedVideos = isTop ? [] : [...connectedVideos].filter(video => {
+        const state = videoRuntime.get(video)?.frameRoute;
+        return state?.owner === video && state.selection?.url === route;
+      });
       let chipChanged = false;
       let mediaAdded = false;
       let episodeUiAdded = false;
       let visibilityChanged = false;
       for (const record of records) {
-        if (unconfirmed.length && !chipChanged) {
+        if (routedVideos.length && !chipChanged && record.type !== 'attributes') {
           const target = record.type === 'characterData' ? record.target.parentElement : record.target;
           chipChanged = Boolean(target?.closest?.('button.chip--episode'));
         }
@@ -1177,7 +1191,7 @@
           }
         }
         for (const node of record.addedNodes) {
-          if (unconfirmed.length && !chipChanged) {
+          if (routedVideos.length && !chipChanged) {
             chipChanged = Boolean(node.matches?.('button.chip--episode') || node.querySelector?.('button.chip--episode'));
           }
           const result = inspectAddedNode(node);
@@ -1188,8 +1202,15 @@
       if (chipChanged) {
         // Record the chip independently of the playback report throttle.
         const selection = selectedEmbeddedEpisode();
-        for (const bound of unconfirmed) {
+        for (const video of routedVideos) {
+          const state = videoRuntime.get(video).frameRoute;
+          const bound = state.selection;
           if (selection === bound.episode) bound.confirmedSelection = true;
+          if (!state.media || !hasReplacementMedia(video, state.media)) continue;
+          if (selection === bound.episode) {
+            bound.confirmedMedia = { source: video.currentSrc, object: video.srcObject };
+          }
+          reportPlayerState(video, 'episode-selection');
         }
       }
       // Shadow hosts may have been attached by any mutation batch — rescan
