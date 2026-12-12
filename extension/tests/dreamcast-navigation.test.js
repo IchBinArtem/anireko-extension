@@ -71,6 +71,14 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
     relay(origin, episode, type = 'episodeChange') {
       windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
     },
+    kodik(episode) {
+      frame.closest = selector => selector === '#player_kodik' ? frame : null;
+      windowListeners.get('message')({ origin: 'https://player.example', source: frame.contentWindow,
+        data: { key: 'kodik_player_current_episode', value: { episode } } });
+    },
+    frameEpisode() {
+      return sent.filter(message => message.type === 'frame-visibility').at(-1)?.frames[0]?.episode ?? null;
+    },
     reloadFrame() { frameListeners.get('load')?.(); },
     episode(value) { for (const fn of listeners.get('anireko-dreamcast-prototype') || []) fn({detail:JSON.stringify({episode:value})}); },
     navigate(url) {context.location=new URL(url); if (hasNavigation) navigation.get('currententrychange')({isTrusted:true});
@@ -307,4 +315,26 @@ test('SPA navigation dismisses a browser hint without making it account-revocabl
   local.navigate(`${base}?episode=2`);
   assert.equal(local.dismissHint(18), 1);
   assert.equal(local.showHint(), 2);
+});
+
+test('Kodik does not reuse an episode across a same-src reload', () => {
+  const accessible = sensor();
+  accessible.kodik(6);
+  assert.equal(accessible.frameEpisode(), 6);
+  accessible.reloadFrame();
+  assert.equal(accessible.frameEpisode(), 6, 'a load for the already observed document preserves its signal');
+  accessible.frame.contentDocument = { URL: accessible.frame.src };
+  accessible.reloadFrame();
+  assert.equal(accessible.frameEpisode(), null);
+  accessible.kodik(8);
+  assert.equal(accessible.frameEpisode(), 8);
+
+  const opaque = sensor();
+  opaque.frame.contentDocument = null;
+  opaque.kodik(9);
+  assert.equal(opaque.frameEpisode(), 9);
+  opaque.reloadFrame();
+  assert.equal(opaque.frameEpisode(), null, 'two opaque documents cannot be treated as the same document');
+  opaque.kodik(10);
+  assert.equal(opaque.frameEpisode(), 10);
 });

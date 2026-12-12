@@ -446,6 +446,7 @@ function applyEpisodeSignal(state, signal) {
   const target = playerEntryForEpisodeSignal(state, signal);
   if (!target) return false;
   const [, player] = target;
+  if (player.frameRouteEpisode && signal.episode !== player.episode) return true;
   if (signal.authoritative || player.episode == null) {
     player.episode = signal.episode;
     player.episodeAuthoritative = Boolean(signal.authoritative);
@@ -464,7 +465,7 @@ function queueEpisodeSignal(state, signal) {
 
 async function flushBeforeEpisodeSignal(state, signal, binding) {
   const player = playerEntryForEpisodeSignal(state, signal)?.[1];
-  if (player && player === state.player && player.episode !== signal.episode
+  if (player && !player.frameRouteEpisode && player === state.player && player.episode !== signal.episode
     && (signal.authoritative || player.episode == null)) {
     await flushTabProgress(state.tabId, binding, false);
   }
@@ -3565,6 +3566,12 @@ function activePlayer(state, { requireConfirmedVisibility = true } = {}) {
       && player.frameUrl === receipt.url && player.playerInstanceId === receipt.playerId
       && player.playerSequence === receipt.sequence && player.mediaGeneration === receipt.mediaGeneration);
   }
+  // A verified route report retires older documents of the same native iframe.
+  // Their last playable sample can otherwise outrank metadata-only progress.
+  const routed = players.filter(player => player.frameRouteEpisode && player.frameVisible === true
+    && player.frameId > 0 && player.documentId);
+  players = players.filter(player => !routed.some(route => route.frameId === player.frameId
+    && route.documentId !== player.documentId && route.observedAt >= player.observedAt));
   // Rank only visible candidates so a rejected frame cannot mask a paused player.
   if (requireConfirmedVisibility) {
     players = players.filter(AniRekoTrust.playerVisibilityConfirmed);
@@ -4239,7 +4246,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     for (const player of Object.values(current.players || {})) {
       const resolvedFrame = frameContext(current, player.frameUrl, player.documentId);
       player.frameVisible = resolvedFrame?.visible ?? null;
-      if (player.episodeAuthoritative !== true
+      if (!player.frameRouteEpisode && player.episodeAuthoritative !== true
         && (player.episode == null || player.episodeSignalKind === 'iframe-chain')) {
         if (player === current.player && player.episode !== (resolvedFrame?.episode ?? null)) {
           await flushTabProgress(tabId, writeBinding, false);
@@ -4260,6 +4267,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const playerKey = `${frameKey}:${message.playerInstanceId || 'video'}`;
     current.players ||= {};
     const previous = current.players[playerKey];
+    const routeRevision = !messageContext.topFrame && Number.isSafeInteger(message.frameRouteRevision)
+      ? message.frameRouteRevision : null;
+    if (routeRevision !== null && routeRevision < (previous?.frameRouteRevision ?? 0)) return;
     const dreamCast = messageContext.topFrame && isDreamCastReleaseUrl(message.frameUrl);
     if (dreamCast && (!Number.isSafeInteger(message.mediaGeneration) || message.mediaGeneration < 1
       || !Number.isSafeInteger(message.playerSequence) || message.playerSequence < 1
@@ -4274,13 +4284,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const messageAuthoritative = message.episodeAuthoritative === true;
     const documentVoice = current.pendingVoiceByDocument?.[messageContext.documentId] || null;
     const resolvedFrame = frameContext(current, message.frameUrl, messageContext.documentId);
-    const episodeResolution = AniRekoTrust.resolvePlayerEpisode(
-      message.episode,
-      messageAuthoritative,
-      previous,
-      resolvedFrame?.episode,
-      frameNavigated,
-    );
+    const routeEpisode = AniRekoRecognition.episodeFromPlayerUrl(message.frameUrl);
+    const frameRouteEpisode = routeRevision !== null && message.frameRouteEpisode === true
+      && normalizedUrl(messageContext.documentUrl) === normalizedUrl(message.frameUrl)
+      && routeEpisode === message.episode;
+    const frameRoutePending = frameRouteEpisode && message.frameRoutePending === true;
+    const episodeResolution = frameRouteEpisode
+      ? { episode: routeEpisode, authoritative: false, signalKind: 'frame-route' }
+      : AniRekoTrust.resolvePlayerEpisode(message.episode, messageAuthoritative, previous, resolvedFrame?.episode, frameNavigated);
     const sameMedia = previous?.mediaGeneration === message.mediaGeneration
       && (!dreamCast || previous?.episode === episodeResolution.episode);
     if (previous && current.player === previous && (message.reason === 'player-close'
@@ -4291,6 +4302,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.players[playerKey] = {
       ...previous,
       ...message,
+      frameRouteRevision: routeRevision,
+      frameRouteEpisode,
+      frameRoutePending,
       episode: episodeResolution.episode,
       episodeAuthoritative: episodeResolution.authoritative,
       episodeSignalKind: episodeResolution.signalKind,
@@ -4298,8 +4312,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       frameId: sender.frameId ?? 0,
       documentId: sender.documentId || null,
       frameVisible: resolvedFrame?.visible ?? null,
-      playbackStarted: Boolean((sameMedia && previous?.playbackStarted) || message.playbackStarted),
-      lastAdvancedAt: sameMedia ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null
+      playbackStarted: !frameRoutePending && Boolean((sameMedia && !previous?.frameRoutePending && previous?.playbackStarted) || message.playbackStarted),
+      lastAdvancedAt: sameMedia && !frameRoutePending && !previous?.frameRoutePending
+        ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null
     };
     const entries = Object.entries(current.players)
       .sort(([, left], [, right]) => right.observedAt - left.observedAt)

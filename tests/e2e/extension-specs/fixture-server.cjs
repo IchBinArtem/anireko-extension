@@ -495,6 +495,10 @@ pages['/lazy-iframeCVH.html?episode=2'] = ['text/html; charset=utf-8', `<!doctyp
   </body></html>`];
 
 const compactTitle = 'Очень длинное название аниме, которое должно полностью помещаться без обрезки и освобождать место для основной кнопки';
+pages['/shadow-player.html?episode=5'] = pages['/shadow-player.html'];
+pages['/shadow-route-anime.html'] = [pages['/shadow-anime.html'][0],
+  pages['/shadow-anime.html'][1].replace('/shadow-player.html', '/shadow-player.html?episode=5')];
+
 pages['/compact-anime.html'] = [
   pages['/anime.html'][0],
   pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
@@ -1058,8 +1062,9 @@ const server = http.createServer((request, response) => {
     }));
     return;
   }
-  if (request.url === '/episode.mp4' || request.url === '/ad.mp4') {
-    const file = path.join(__dirname, request.url.slice(1));
+  const mediaPath = request.url.split('?')[0];
+  if (mediaPath === '/episode.mp4' || mediaPath === '/ad.mp4') {
+    const file = path.join(__dirname, mediaPath.slice(1));
     const size = fs.statSync(file).size;
     const range = request.headers.range;
     if (range) {

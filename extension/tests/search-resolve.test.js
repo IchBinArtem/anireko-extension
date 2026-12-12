@@ -6281,3 +6281,38 @@ test('a late tab writer cannot restore foreign resume after the first observed i
   assert.equal(saved.player.episode, 3);
   assert.equal(saved.resumeAtOpen, undefined);
 });
+
+test('episode signals cannot relabel a route-bound iframe sample', () => {
+  const { context } = loadServiceWorker({});
+  const player = { player: 'html5', frameUrl: 'https://player.test/watch?episode=10',
+    documentId: 'native-player', frameVisible: true, locallyVisible: true,
+    playbackStarted: true, playing: true, currentTime: 42, duration: 310,
+    episode: 10, frameRouteEpisode: true, observedAt: Date.now() };
+  const state = { player, players: { active: player } };
+  const signals = [
+    { topFrame: true, sourceKind: 'player-message', sourceFrameUrl: 'https://player.test/watch?episode=5' },
+    { topFrame: false, sourceKind: 'document-event', documentId: 'native-player' },
+  ];
+  for (const signal of signals) {
+    assert.equal(context.applyEpisodeSignal(state, { ...signal, episode: 5, authoritative: true }), true);
+    assert.equal(player.episode, 10);
+    assert.equal(player.currentTime, 42);
+  }
+  player.frameRouteEpisode = false;
+  assert.equal(context.applyEpisodeSignal(state, { ...signals[1], episode: 11, authoritative: true }), true);
+  assert.equal(player.episode, 11);
+});
+
+test('a route-bound iframe is selected over playable state from its retired document', () => {
+  const { context } = loadServiceWorker({});
+  const old = { frameId: 7, documentId: 'old', locallyVisible: true,
+    playbackStarted: true, playing: true, currentTime: 280, duration: 310, episode: 5, observedAt: Date.now() - 10 };
+  const pending = { frameId: 7, documentId: 'current', locallyVisible: true, frameVisible: true,
+    playbackStarted: false, playing: false, currentTime: null, duration: null, episode: 10,
+    frameRouteEpisode: true, frameRoutePending: true, observedAt: Date.now() };
+  const other = { ...old, frameId: 8, documentId: 'other', playing: false, frameVisible: false };
+  const state = { players: { old, pending, other } };
+  assert.equal(context.activePlayer(state, { requireConfirmedVisibility: false }), pending);
+  pending.frameVisible = null;
+  assert.equal(context.activePlayer(state, { requireConfirmedVisibility: false }), old);
+});

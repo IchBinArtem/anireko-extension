@@ -4688,3 +4688,123 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
     await restoredPage.close();
   }
 });
+
+test('iframe route waits for replacement media across back and forward', async ({}, testInfo) => {
+  const page = await context.newPage();
+  const observations: Record<string, any> = {};
+  try {
+    const url = siteBase + '/shadow-route-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const frame = page.frameLocator('iframe');
+    const video = frame.locator('#shadow-video');
+    await video.evaluate(media => {
+      media.insertAdjacentHTML('beforebegin',
+        '<button class="chip chip--episode" aria-expanded="false">Серия 5</button>');
+    });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 280, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 280, paused: true });
+    const row = () => storedTabState(tabId).then(state => state?.player);
+    const historyRows = () => worker.evaluate(async () => {
+      const current = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      return Object.values(current?.records || {}).map((entry: any) =>
+        ({ episode: entry.episode, position: Math.round(entry.position) }));
+    });
+    await expect.poll(async () => (await row())?.episode).toBe(5);
+    await expect.poll(historyRows).toContainEqual({ episode: 5, position: 280 });
+    const snapshot = async (label: string, withPopup = false) => {
+      const media = await video.evaluate(element => {
+        const video = element as HTMLVideoElement;
+        return { url: location.href, source: video.currentSrc, time: Math.round(video.currentTime),
+          paused: video.paused, label: document.querySelector('.chip--episode')?.textContent };
+      });
+      const stored = await row();
+      const workerState = { route: stored?.frameUrl, episode: stored?.episode,
+        time: stored?.currentTime == null ? null : Math.round(stored.currentTime),
+        rate: stored?.playbackRate, reason: stored?.reason };
+      const entry: any = { media, state: workerState, history: await historyRows() };
+      if (withPopup) {
+        const popup = await openPopup(tabId);
+        try {
+          await expect(popup.locator('#title')).toContainText('Расхититель');
+          entry.popup = {
+            episode: await popup.locator('#episode').textContent(),
+            progress: await popup.locator('#progress-time').isVisible()
+              ? await popup.locator('#progress-time').textContent() : null,
+            resume: await popup.locator('#resume').isVisible()
+              ? await popup.locator('#resume').textContent() : null,
+          };
+        } finally { await popup.close(); }
+      }
+      observations[label] = entry;
+      return entry;
+    };
+    const rate = async (value: number) => {
+      await video.evaluate((element, value) => { (element as HTMLVideoElement).playbackRate = value; }, value);
+      await expect.poll(async () => (await row())?.playbackRate).toBe(value);
+    };
+    const before = await snapshot('before');
+    await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+    await rate(1.25);
+    const forward = await snapshot('forward-old-chip', true);
+    expect(forward.state).toMatchObject({ episode: 10, time: null });
+    expect(forward.popup).toMatchObject({ episode: 'Серия 10', progress: null });
+    await video.evaluate(() => history.back());
+    await expect.poll(() => video.evaluate(() => location.search)).toBe('?episode=5');
+    await rate(1.5);
+    await snapshot('back-original-route');
+    await video.evaluate(() => history.forward());
+    await expect.poll(() => video.evaluate(() => location.search)).toBe('?episode=10');
+    await rate(1.75);
+    await snapshot('forward-again-old-chip', true);
+    // The route and chip now both say 10, but the original video is still paused at 280.
+    await video.evaluate(() => { document.querySelector('.chip--episode')!.textContent = 'Серия 10'; });
+    await video.evaluate(element => new Promise<void>(resolve => {
+      const media = element as HTMLVideoElement;
+      media.addEventListener('ratechange', () => resolve(), { once: true });
+      media.playbackRate = 2;
+    }));
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    await snapshot('forward-new-chip-same-source', true);
+    await video.evaluate(() => {
+      window.parent.postMessage({ eventType: 'selectEpisode', data: '5' }, '*');
+      document.dispatchEvent(new CustomEvent('episodechange', { detail: { episode: 5 } }));
+    });
+    await rate(2.25);
+    await snapshot('pending-after-stale-signals');
+    // Flush page history while the original media is still mounted.
+    await video.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    const old = await snapshot('after-old-media-pagehide');
+    expect(old.media.source).toBe(before.media.source);
+    expect(old.media.time).toBe(280);
+
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      const next = new URL(media.currentSrc);
+      next.searchParams.set('episode-media', '10');
+      const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      media.src = next.href;
+      await loaded;
+    });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 42, paused: false });
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 42, paused: true });
+    await expect.poll(historyRows).toContainEqual({ episode: 10, position: 42 });
+    await snapshot('replacement-loaded', true);
+    await video.evaluate(() => {
+      window.parent.postMessage({ eventType: 'selectEpisode', data: '5' }, '*');
+      document.dispatchEvent(new CustomEvent('episodechange', { detail: { episode: 5 } }));
+    });
+    await rate(2.5);
+    await snapshot('replacement-after-stale-signals', true);
+    expect(observations['back-original-route'].state).toMatchObject({ episode: 5, time: 280 });
+    expect.soft(observations['forward-again-old-chip'].state).toMatchObject({ episode: 10, time: null });
+    expect(observations['pending-after-stale-signals'].state).toMatchObject({ episode: 10, time: null });
+    expect(observations['after-old-media-pagehide'].history.some((record: any) => record.episode === 10)).toBe(false);
+    expect(observations['replacement-after-stale-signals'].state).toMatchObject({ episode: 10, time: 42 });
+    expect(observations['replacement-after-stale-signals'].history).toContainEqual({ episode: 5, position: 280 });
+  } finally {
+    await testInfo.attach('route-observations', { body: JSON.stringify(observations, null, 2), contentType: 'application/json' });
+    await page.close();
+  }
+});

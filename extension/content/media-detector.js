@@ -473,6 +473,47 @@
     return buttons.length === 1 ? recognitionApi.uniqueSelectedEpisode([buttons[0].textContent.trim()]) : null;
   }
 
+  function framePlaybackRoute(video, runtime, selection) {
+    if (window === window.top) return null;
+    const url = location.href.split('#', 1)[0];
+    const episode = recognitionApi.episodeFromPlayerUrl(url);
+    const previous = runtime.frameMediaRoute;
+    let pending = runtime.pendingFrameRoute;
+    if (!pending && previous && previous.url !== url && episode != null && episode !== previous.episode) {
+      pending = runtime.pendingFrameRoute = { url, rejectedSources: new Set(), rejectedObjects: new WeakSet() };
+    }
+    if (!pending) {
+      if (runtime.frameRouteSelection?.url !== url) runtime.frameRouteSelection = null;
+      return runtime.frameRouteSelection;
+    }
+
+    if (pending.url !== url) {
+      // A load requested by the previous route can complete after another navigation.
+      for (const source of [pending.requestedSource, video.src, video.currentSrc]) {
+        if (source && source !== previous.source) pending.rejectedSources.add(source);
+      }
+      for (const object of [pending.requestedObject, video.srcObject]) {
+        if (object && object !== previous.object) pending.rejectedObjects.add(object);
+      }
+      pending.url = url;
+    }
+    pending.requestedSource = video.src;
+    pending.requestedObject = video.srcObject;
+    const returned = url === previous.url && video.currentSrc === previous.source
+      && video.srcObject === previous.object && video.src === previous.requestedSource;
+    const replaced = video.readyState >= 1 && (video.srcObject
+      ? video.srcObject !== previous.object && !pending.rejectedObjects.has(video.srcObject)
+      : video.currentSrc && video.currentSrc !== previous.source && !pending.rejectedSources.has(video.currentSrc)
+        && (!video.src || video.src === video.currentSrc));
+    if (!returned && !replaced) return { episode, pending: true };
+
+    runtime.pendingFrameRoute = null;
+    const resolved = returned ? previous.episode : episode;
+    runtime.frameRouteSelection = resolved == null ? null : { url, episode: resolved,
+      stale: selection, previousEpisode: previous.episode };
+    return runtime.frameRouteSelection;
+  }
+
   function reportPlayerState(video, reason, seek = null, seekEpisode = null) {
     handleUrlChangeIfAny();
     const now = Date.now();
@@ -483,10 +524,16 @@
     if (!dreamCast && reason === 'timeupdate' && !rawWatched && !runtime.deferredSeek && now - runtime.lastReportAt < 5000) return;
     // The embedded player updates its selected episode button while the
     // outer web component can retain the episode it was initialized with.
-    const selectedEpisode = selectedEmbeddedEpisode();
+    const selection = selectedEmbeddedEpisode();
+    let route = framePlaybackRoute(video, runtime, selection);
+    if (route && !route.pending && selection != null && selection !== route.stale
+      && selection !== route.previousEpisode && selection !== route.episode) {
+      runtime.frameRouteSelection = route = null;
+    }
+    const selectedEpisode = route ? null : selection;
     const sameSource = runtime.reportedSource === video.currentSrc;
     const retainedSelection = sameSource ? runtime.reportedSelection : null;
-    const episode = selectedEpisode ?? retainedSelection ?? readEpisode(true);
+    const episode = route ? route.episode : selectedEpisode ?? retainedSelection ?? readEpisode(true);
     const changedOnSameSource = selectedEpisode !== null && sameSource && runtime.reportedEpisode !== episode;
     // Both orders of a chip change and currentTime assignment in one task
     // deliver seeking after the label has changed. Never export that jump.
@@ -501,7 +548,7 @@
       }
       return;
     }
-    if ((changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
+    if (!route && (changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
       if (reason === 'seeked' && seek) {
         const moved = Math.abs(seek.to - seek.from) > 0.05;
         runtime.deferredSeek = {
@@ -542,23 +589,29 @@
       runtime.mediaGeneration = ++mediaGeneration;
       runtime.watchedEpisode = null;
     }
-    const unavailable = dreamCast && (episode === null || video !== dreamCastProof?.video);
-    const reportedEpisode = unavailable ? null : episode;
+    const unavailable = route?.pending === true || (dreamCast && (episode === null || video !== dreamCastProof?.video));
+    const reportedEpisode = route?.pending ? episode : unavailable ? null : episode;
     const watched = !unavailable && !runtime.pendingEpisodePlayback && rawWatched;
     // Cheap pre-throttle BEFORE the episode scan: readEpisode() walks the DOM
     // (incl. shadow roots) and must not run on every discarded tick.
-    if (!changedOnSameSource && reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
+    if (!route?.pending && !changedOnSameSource && reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
       && !(unavailable && runtime.dreamCastUnavailable !== true)) return;
     const episodeKey = reportedEpisode === null ? 'unknown' : String(reportedEpisode);
     // The 80% transition is reported immediately; everything else (including
     // post-80% progress) keeps flowing under the regular 5s throttle.
     const watchedTransition = watched && runtime.watchedEpisode !== episodeKey;
-    if (!changedOnSameSource && reason === 'timeupdate' && !watchedTransition && now - runtime.lastReportAt < 5000
+    if (!route?.pending && !changedOnSameSource && reason === 'timeupdate' && !watchedTransition && now - runtime.lastReportAt < 5000
       && !(unavailable && runtime.dreamCastUnavailable !== true)) return;
     runtime.lastReportAt = now;
-    runtime.reportedSource = video.currentSrc;
-    runtime.reportedEpisode = reportedEpisode;
-    runtime.reportedSelection = selectedEpisode ?? retainedSelection;
+    if (!route?.pending) {
+      runtime.reportedSource = video.currentSrc;
+      runtime.reportedEpisode = reportedEpisode;
+      runtime.reportedSelection = route?.episode ?? selectedEpisode ?? retainedSelection;
+      if (window !== window.top && video.readyState >= 1 && (video.currentSrc || video.srcObject)) {
+        runtime.frameMediaRoute = { url: location.href.split('#', 1)[0], episode: reportedEpisode,
+          source: video.currentSrc, requestedSource: video.src, object: video.srcObject };
+      }
+    }
     runtime.dreamCastUnavailable = unavailable;
     if (dreamCast) dreamCastLastValidVideo = unavailable ? null : video;
     if (watched) runtime.watchedEpisode = episodeKey;
@@ -569,6 +622,9 @@
       player: playerKind(),
       frameUrl: location.href,
       episode: reportedEpisode,
+      frameRouteRevision: window !== window.top ? resumeRoute : undefined,
+      frameRouteEpisode: route ? true : undefined,
+      frameRoutePending: route?.pending === true ? true : undefined,
       playerSequence: dreamCast ? ++dreamCastSequence : undefined,
       mediaGeneration: runtime.mediaGeneration,
       episodeAuthoritative: dreamCast ? true : undefined,
@@ -580,7 +636,7 @@
       playing: !unavailable && !video.paused && !video.ended,
       paused: unavailable || video.paused,
       ended: !unavailable && video.ended,
-      seeking: video.seeking,
+      seeking: !unavailable && video.seeking,
       muted: video.muted,
       volume: video.volume,
       playbackRate: Number.isFinite(video.playbackRate) ? video.playbackRate : 1,
@@ -681,6 +737,12 @@
       if (video) reportPlayerState(video, 'episode-change');
       return;
     }
+    const frameVideo = window !== window.top ? document.querySelector('video') : null;
+    const frameRuntime = frameVideo && videoRuntime.get(frameVideo);
+    if (frameRuntime?.pendingFrameRoute || frameRuntime?.frameRouteSelection) {
+      reportPlayerState(frameVideo, 'episode-change');
+      return;
+    }
     const episode = readEpisode();
     if (episode === null || (episode === lastEpisode && !authoritative)) return;
     lastEpisode = episode;
@@ -725,6 +787,7 @@
       readyState: video.readyState,
       locallyVisible: isLocallyVisible(video),
       reason: 'episode-change',
+      frameRouteRevision: window !== window.top ? resumeRoute : undefined,
       episodeAuthoritative: authoritative,
       observedAt: Date.now()
     }).catch(() => {});
@@ -740,6 +803,7 @@
   }
 
   const kodikFrameEpisodes = new WeakMap();
+  const observedKodikFrames = new WeakSet();
 
   function reportEpisodeMessage(event) {
     if (window !== window.top || !event?.source) return;
@@ -769,7 +833,18 @@
         || event.origin !== new URL(src).origin) return;
       const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
       if (episode === null) return;
-      kodikFrameEpisodes.set(fromPlayerFrame, { src, episode });
+      if (!observedKodikFrames.has(fromPlayerFrame)) {
+        observedKodikFrames.add(fromPlayerFrame);
+        fromPlayerFrame.addEventListener('load', () => {
+          const known = kodikFrameEpisodes.get(fromPlayerFrame);
+          if (!known || (known.document && known.document === fromPlayerFrame.contentDocument
+            && known.src === fromPlayerFrame.src)) return;
+          // An opaque document has no comparable identity across loads.
+          kodikFrameEpisodes.delete(fromPlayerFrame);
+          reportFrameVisibility();
+        });
+      }
+      kodikFrameEpisodes.set(fromPlayerFrame, { src, document: fromPlayerFrame.contentDocument, episode });
       reportFrameVisibility();
       return;
     }
@@ -901,7 +976,8 @@
 
   function episodeFromKodikFrame(frame) {
     const known = kodikFrameEpisodes.get(frame);
-    return known?.src === frame.src && frame.closest('#player_kodik') ? known.episode : null;
+    return known?.src === frame.src && known.document === frame.contentDocument
+      && frame.closest('#player_kodik') ? known.episode : null;
   }
 
   function episodeFromFrameHost(frame) {
