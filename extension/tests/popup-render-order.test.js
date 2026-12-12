@@ -18,7 +18,8 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
   recognitionTitle = 'Current anime', catalogTitle = 'Current anime', year = null, manual = false,
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
-  preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null } = {}) {
+  preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
+  runtimeRevision = () => 'initial' } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -67,7 +68,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
       runtime: { sendMessage: async message => {
         calls.push(message);
         if (message.type === 'popup-runtime-info') return { ok: true,
-          payload: { siteBase: 'https://anireko.com', localWriteRevision: 'initial' } };
+          payload: { siteBase: 'https://anireko.com', localWriteRevision: runtimeRevision() } };
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply() : syncReply;
@@ -208,16 +209,25 @@ test('preference revocation hides rendered account cards and fences held cycle r
 });
 
 test('turning sync off during playback restores the browser resume point and leaves the toggle available', async () => {
+  let revision = 'initial';
   const ui = popup({ account: authorized(18), projection: currentCycleHistory(), playing: true,
-    resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 1371, episode: 1, userId: 18 } });
+    resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 1371, episode: 1, userId: 18 },
+    runtimeRevision: () => revision,
+    preferenceReply: message => ({
+      ok: message.expectedRevision === revision,
+      payload: { localWriteRevision: revision },
+    }) });
   await ui.done;
   await tick();
+  revision = 'after-external-disable';
   ui.publishLocal({ 'auto-mark': { oldValue: true, newValue: false } });
   await tick();
   assert.equal(ui.get('auto-mark').disabled, false);
   assert.equal(ui.get('auto-mark').checked, false);
   assert.equal(ui.get('sync-status-text').textContent, 'syncStatusOff');
   assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+  await ui.get('sync-status-action').events.click();
+  assert.equal(ui.popupReloads(), 1);
 });
 
 test('preference change clears an already displayed account cycle and endpoint', async () => {

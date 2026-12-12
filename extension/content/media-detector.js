@@ -14,7 +14,6 @@
   let lastEpisode = null;
   let eventEpisode = null;
   const relayedEpisodes = new WeakMap();
-  const observedRelayFrames = new WeakSet();
   let lastVoice = '';
   let metadataSignature = '';
   let observedUrl = '';
@@ -722,18 +721,14 @@
     if (!['http:', 'https:'].includes(declaredUrl.protocol) || event.origin !== declaredUrl.origin) return;
     const sourceDocument = fromPlayerFrame.contentDocument;
     if (sourceDocument && sourceDocument.URL.split('#', 1)[0] !== declaredUrl.href.split('#', 1)[0]) return;
-    if (!observedRelayFrames.has(fromPlayerFrame)) {
-      observedRelayFrames.add(fromPlayerFrame);
-      fromPlayerFrame.addEventListener('load', () => relayedEpisodes.delete(fromPlayerFrame));
-    }
-    const previous = relayedEpisodes.get(fromPlayerFrame);
-    const currentEpisode = previous?.src === src && previous.document === sourceDocument
-      ? previous.episode
-      : episodeFromFrameHost(fromPlayerFrame) ?? recognitionApi.episodeFromPlayerUrl(src)
-        ?? episodeFromPlayerAttributes();
+    // Opaque frames can report an explicit episode. Relative messages need
+    // a baseline tied to a document we can identify across messages.
+    const currentEpisode = sourceDocument
+      ? relayedEpisodes.get(sourceDocument) ?? recognitionApi.episodeFromPlayerUrl(sourceDocument.URL)
+      : null;
     const episode = recognitionApi.episodeFromPlayerMessage(payload, currentEpisode);
     if (episode === null) return;
-    relayedEpisodes.set(fromPlayerFrame, { src, document: sourceDocument, episode });
+    if (sourceDocument) relayedEpisodes.set(sourceDocument, episode);
     safeSendMessage({
       type: 'episode-observed',
       episode,

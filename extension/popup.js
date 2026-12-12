@@ -411,6 +411,7 @@
     };
     showSyncDisabled = () => {
       chip.classList.remove('sync-on');
+      chip.title = t('syncStatusOff');
       showSyncStatus('off', 'syncStatusOff');
     };
     // AniReko signs in through a modal; the site opens it for this marker.
@@ -738,6 +739,19 @@
     else if (changes['auto-mark']?.newValue === false) {
       showSyncDisabled();
       void renderResume(false, true).catch(() => {});
+      const epoch = accountActivityEpoch;
+      const revision = localWriteRevision;
+      const statusAction = document.getElementById('sync-status-action');
+      autoMarkToggle.disabled = statusAction.disabled = true;
+      // Another popup can disable sync and rotate the write revision. Use the
+      // same read-only handshake as initial popup startup before enabling writes.
+      void chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).then(response => {
+        if (epoch !== accountActivityEpoch || syncToggleUnavailable) return;
+        const freshRevision = response?.ok && response.payload?.localWriteRevision;
+        if (typeof freshRevision !== 'string' || !freshRevision) return;
+        if (revision === localWriteRevision) localWriteRevision = freshRevision;
+        autoMarkToggle.disabled = statusAction.disabled = false;
+      }).catch(() => {});
     }
     if (statsInitialized) renderStats(stored['watch-history']);
   });

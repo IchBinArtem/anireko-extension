@@ -59,23 +59,32 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
     relay(origin, episode, type = 'episodeChange') {
       windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
     },
-    reloadFrame() { frameListeners.get('load')(); },
+    reloadFrame() { frameListeners.get('load')?.(); },
     episode(value) { for (const fn of listeners.get('anireko-dreamcast-prototype') || []) fn({detail:JSON.stringify({episode:value})}); },
     navigate(url) {context.location=new URL(url); if (hasNavigation) navigation.get('currententrychange')({isTrusted:true});
       else windowListeners.get('popstate')();},
     last() {return sent.filter(m => m.type === 'player-progress').at(-1);}};
 }
 
-test('relative iframe episode messages start at the declared episode and reset on frame load', () => {
+test('a same-document load preserves an explicit iframe episode, but a new document starts fresh', () => {
   const f = sensor();
-  f.frame.src += '?episode=3';
-  f.frame.contentDocument = null;
   const episodes = () => f.sent.filter((message) => message.sourceKind === 'player-message').map(message => message.episode);
-  f.relay('https://player.example', undefined, 'nextEpisode');
-  f.relay('https://player.example', undefined, 'nextEpisode');
+  f.relay('https://player.example', 6);
   f.reloadFrame();
   f.relay('https://player.example', undefined, 'nextEpisode');
-  assert.deepEqual(episodes(), [4, 5, 4]);
+  f.frame.contentDocument = { URL: f.frame.src };
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  f.relay('https://player.example', 2);
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  assert.deepEqual(episodes(), [6, 7, 2, 3]);
+});
+
+test('opaque iframe messages can set an absolute episode but cannot reuse an unverified baseline', () => {
+  const f = sensor();
+  f.frame.contentDocument = null;
+  f.relay('https://player.example', 6);
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  assert.deepEqual(f.sent.filter(message => message.sourceKind === 'player-message').map(message => message.episode), [6]);
 });
 
 test('resume hints reset on SPA navigation and stay suppressed after a hash-only change', () => {
