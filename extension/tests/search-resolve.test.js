@@ -6265,3 +6265,19 @@ test('persisted foreign hint scrub cannot overwrite a tab write during its read'
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual((await get(key))[key], newer);
 });
+
+test('a late tab writer cannot restore foreign resume after the first observed identity', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const key = 'tab:31';
+  const state = { navigationToken: 'doc', resumeAtOpen: { userId: 18, navigationToken: 'doc' } };
+  await storage.session.set({ [key]: structuredClone(state) });
+  const heldState = structuredClone(state);
+  const oldBinding = context.captureLocalWrite();
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  await new Promise(resolve => setImmediate(resolve));
+  heldState.player = { episode: 3 };
+  await context.setSession(oldBinding, { [key]: heldState });
+  const saved = (await storage.session.get(key))[key];
+  assert.equal(saved.player.episode, 3);
+  assert.equal(saved.resumeAtOpen, undefined);
+});

@@ -109,6 +109,13 @@ function invalidateResumeScrubReads(keys) {
 
 function setSession(binding, items) {
   requireLocalWrite(binding);
+  if (sessionInfoCache?.ok || sessionInfoCache?.status === 401 || sessionInfoCache?.status === 403) {
+    const userKey = sessionIdentityKey(sessionInfoCache);
+    for (const [key, state] of Object.entries(items)) {
+      const owner = state?.resumeAtOpen?.userId;
+      if (/^tab:\d+$/u.test(key) && owner && userKey !== 'user:' + owner) delete state.resumeAtOpen;
+    }
+  }
   invalidateResumeScrubReads(Object.keys(items));
   return binding.barrier.write(binding.token, () => chrome.storage.session.set(items));
 }
@@ -246,7 +253,7 @@ function noteSessionIdentity(result) {
   return result;
 }
 
-function dismissForeignResumeHints(userKey, binding) {
+function dismissForeignResumeHints(userKey, binding, expectedSession = userKey) {
   const dismissed = new Set();
   const foreign = hint => Boolean(hint?.userId && userKey !== 'user:' + hint.userId);
   async function scrubPersistedHint(key, tabId) {
@@ -257,7 +264,7 @@ function dismissForeignResumeHints(userKey, binding) {
         read.changed = false;
         const state = (await chrome.storage.session.get(key))[key];
         requireLocalWrite(binding);
-        if (sessionIdentityKey(sessionInfoCache) !== userKey || resumeScrubReads.get(key) !== read) return;
+        if (sessionIdentityKey(sessionInfoCache) !== expectedSession || resumeScrubReads.get(key) !== read) return;
         if (read.changed) continue;
         dismiss(tabId, stateByTab[tabId]);
         if (foreign(state?.resumeAtOpen)) {
@@ -286,7 +293,7 @@ function dismissForeignResumeHints(userKey, binding) {
   // A worker restart can leave an earlier hint in a still-open document.
   chrome.storage.session.get(null).then(stored => {
     requireLocalWrite(binding);
-    if (sessionIdentityKey(sessionInfoCache) !== userKey) return;
+    if (sessionIdentityKey(sessionInfoCache) !== expectedSession) return;
     for (const [tabId, state] of Object.entries(stateByTab)) dismiss(tabId, state);
     for (const [key, state] of Object.entries(stored)) {
       if (!/^tab:\d+$/u.test(key)) continue;
@@ -4988,15 +4995,18 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           if (keys.length) await chrome.storage.session.remove(keys);
         }
         if (clearResume) await chrome.storage.local.remove('resume-sync-at');
-        // Enabling sync just confirmed this account. Keep that session for
-        // the popup reload; the preference change still rotates write authority.
-        if (message.operation !== 'enable-sync') {
+        // A read already in flight belongs to the old write binding.
+        sessionInfoInFlight = null;
+        // Preference changes rotate write authority without changing who is signed in.
+        if (message.operation === 'accept-consent' || message.operation === 'decline-consent') {
           await chrome.storage.session.remove(POPUP_SESSION_KEY);
           sessionInfoCache = null;
           sessionInfoExpiresAt = 0;
-          sessionInfoInFlight = null;
         }
       });
+      if (message.operation === 'disable-sync') {
+        dismissForeignResumeHints('guest', captureLocalWrite(), sessionIdentityKey(sessionInfoCache));
+      }
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
     case 'popup-report-recognition-miss':

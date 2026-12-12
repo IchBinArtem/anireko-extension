@@ -483,6 +483,42 @@ test('insecure HTTP accepts the current resume route and discards a delayed SPA 
   } finally { await page.close(); }
 });
 
+test('disabling sync keeps both popups signed in and allows local writes and re-enabling', async () => {
+  const { page, tabId } = await localPopupPage('TestUser', '', false);
+  let first: Page | undefined, second: Page | undefined;
+  try {
+    first = await openPopup(tabId);
+    second = await openPopup(tabId);
+    const setting = (popup: Page) => popup.locator('#auto-mark');
+    for (const popup of [first, second]) {
+      await expect(popup.locator('#account-chip-name')).toHaveText('TestUser');
+      await popup.locator('#settings-toggle').click();
+      await expect(setting(popup)).toBeChecked();
+    }
+
+    await setting(first).uncheck();
+    for (const popup of [first, second]) {
+      await expect(setting(popup)).not.toBeChecked();
+      await expect(setting(popup)).toBeEnabled();
+      await expect(popup.locator('#account-chip-name')).toHaveText('TestUser');
+      await expect(popup.locator('#header-login')).toBeHidden();
+    }
+
+    const hints = first.locator('#resume-hint-setting');
+    await hints.uncheck();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
+    await hints.check();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(true);
+    await setting(second).check();
+    await expect.poll(() => worker.evaluate(async () => {
+      const current = await chrome.storage.local.get(['auto-mark', 'sync-account']);
+      return { enabled: current['auto-mark'], userId: current['sync-account']?.id };
+    })).toEqual({ enabled: true, userId: 18 });
+  } finally { await first?.close(); await second?.close(); await page.close(); }
+});
+
 test('history 401 retires a restored account and keeps the browser resume in the popup', async () => {
   const { page, tabId } = await localPopupPage('TestUser', '', false);
   let popup: Page | undefined;

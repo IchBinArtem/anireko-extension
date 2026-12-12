@@ -467,6 +467,7 @@
     login.href = loginHref;
     headerLogin.href = loginHref;
     let needsSignIn = false;
+    let revisionReceived = false;
     try {
       // Startup detector awaits precede our preference listener. Reconcile the
       // small permission snapshot before account I/O; later changes use epoch.
@@ -491,6 +492,7 @@
       // This background-owned capability also covers local controls for guests;
       // a 401 account response must not strand clear behind the old account epoch.
       if (typeof payload?.localWriteRevision === 'string') {
+        revisionReceived = true;
         localWriteRevision = payload.localWriteRevision;
         const context = settingsRefreshContext();
         const age = Date.now() - pendingSettingsRefresh?.at;
@@ -591,7 +593,16 @@
         });
         return;
       }
-    } catch { /* offline / API error — treat as not connected */ }
+    } catch { /* offline / API error: keep account controls inactive */ }
+    finally {
+      if (!revisionReceived) {
+        const previousRevision = localWriteRevision;
+        const runtime = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' }).catch(() => null);
+        if (localWriteRevision === previousRevision && typeof runtime?.payload?.localWriteRevision === 'string') {
+          localWriteRevision = runtime.payload.localWriteRevision;
+        }
+      }
+    }
     setSyncPrompt(null);
     label.textContent = t('authorizationViaSite');
     login.hidden = !needsSignIn;

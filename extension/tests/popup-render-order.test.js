@@ -587,3 +587,38 @@ test('stale history revision clears account UI and refreshes the local control r
   assert.equal(revisions.length, 2);
   assert.equal(revisions[1].expectedRevision, undefined);
 });
+
+test('a second startup session transition refreshes the unbound local revision', async () => {
+  const reads = [deferred(), deferred()];
+  const started = [deferred(), deferred()];
+  let sessions = 0, runtime = 0;
+  const ui = popup({ account: () => {
+    const n = sessions++;
+    started[n].resolve();
+    return reads[n].promise;
+  }, runtimeRevision: () => ++runtime === 1 ? 'before' : 'latest',
+  preferenceReply: message => ({ ok: message.expectedRevision === 'latest', payload: { localWriteRevision: 'latest' } }) });
+  for (let i = 0; i < 2; i++) {
+    await started[i].promise;
+    ui.publishSession({ 'popup-session-info-v1': { oldValue: { user: { id: 18 + i } } } });
+    reads[i].resolve(authorized(18 + i));
+  }
+  await ui.done;
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('resume-sync').disabled, true);
+  await ui.get('resume-hint-setting').events.change();
+  const write = ui.calls.find(call => call.operation === 'set-resume-hint');
+  assert.equal(write.expectedRevision, 'latest');
+  assert.equal(ui.calls.filter(call => call.type === 'popup-runtime-info').at(-1).expectedRevision, undefined);
+});
+
+test('failed startup account read leaves revision-bound browser settings available', async () => {
+  let runtime = 0;
+  const ui = popup({ account: () => { throw new Error('port_closed'); },
+    runtimeRevision: () => ++runtime === 1 ? 'before' : 'latest',
+    preferenceReply: message => ({ ok: message.expectedRevision === 'latest', payload: { localWriteRevision: 'latest' } }) });
+  await ui.done;
+  assert.equal(ui.get('auto-mark').disabled, true);
+  await ui.get('resume-hint-setting').events.change();
+  assert.equal(ui.calls.find(call => call.operation === 'set-resume-hint').expectedRevision, 'latest');
+});
