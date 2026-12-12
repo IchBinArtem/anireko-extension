@@ -480,19 +480,47 @@
     const dreamCast = isDreamCastRelease() || (initialDreamCastDocument && dreamCastNavigatedAway);
     if (dreamCast && !video.closest('#player') && !videoIds.has(video)) return;
     const rawWatched = progressApi.isWatched(video.currentTime, video.duration);
-    if (!dreamCast && reason === 'timeupdate' && !rawWatched && now - runtime.lastReportAt < 5000) return;
+    if (!dreamCast && reason === 'timeupdate' && !rawWatched && !runtime.deferredSeek && now - runtime.lastReportAt < 5000) return;
     // The embedded player updates its selected episode button while the
     // outer web component can retain the episode it was initialized with.
     const selectedEpisode = selectedEmbeddedEpisode();
     const sameSource = runtime.reportedSource === video.currentSrc;
     const retainedSelection = sameSource ? runtime.reportedSelection : null;
     const episode = selectedEpisode ?? retainedSelection ?? readEpisode(true);
-    // A completed seek can establish the resumed position on a reused source.
-    // A changed label alone must not attach the old position to the new episode.
-    const resumedAfterSeek = reason === 'seeked' && seek && !video.seeking && seekEpisode === selectedEpisode
-      && Math.abs(seek.to - seek.from) > 0.05;
     const changedOnSameSource = selectedEpisode !== null && sameSource && runtime.reportedEpisode !== episode;
-    if (changedOnSameSource && video.currentTime > 1 && !resumedAfterSeek) return;
+    // Both orders of a chip change and currentTime assignment in one task
+    // deliver seeking after the label has changed. Never export that jump.
+    if (!sameSource || runtime.deferredSeek?.source !== video.srcObject) {
+      runtime.deferredSeek = null;
+    }
+    if (sameSource && (selectedEpisode !== null || retainedSelection != null) && video.currentTime > 1
+      && (reason === 'seeking' || runtime.seekFrom != null || video.seeking)) {
+      // The label may first change in the player's own seeking listener.
+      if (changedOnSameSource || runtime.deferredSeek) {
+        runtime.deferredSeek = { episode: null, position: video.currentTime, source: video.srcObject };
+      }
+      return;
+    }
+    if ((changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
+      if (reason === 'seeked' && seek) {
+        // A no-op seek can be ahead of the last playing timeupdate.
+        const delta = seek.to - seek.from;
+        const moved = delta < -0.05 || delta > runtime.seekDrift + 0.05;
+        runtime.deferredSeek = {
+          episode: moved && seekEpisode === selectedEpisode ? selectedEpisode : null,
+          position: video.currentTime,
+          source: video.srcObject
+        };
+      }
+      // Playback may already be running. Only a tick beyond the latest
+      // completed seek can establish progress, never the destination tick.
+      const pending = runtime.deferredSeek;
+      if (reason !== 'timeupdate' || !pending || selectedEpisode === null || video.paused || video.seeking
+        || (selectedEpisode !== pending.episode && selectedEpisode !== runtime.reportedEpisode)
+        || runtime.seekFrom != null || video.currentTime <= runtime.deferredSeek.position + 0.05) return;
+      runtime.lastReportAt = 0;
+    }
+    runtime.deferredSeek = null;
     if (!sameSource) runtime.pendingEpisodePlayback = null;
     if (changedOnSameSource) runtime.pendingEpisodePlayback = { position: video.currentTime };
     if (runtime.pendingEpisodePlayback && reason === 'seeked') {
@@ -521,13 +549,13 @@
     const watched = !unavailable && !runtime.pendingEpisodePlayback && rawWatched;
     // Cheap pre-throttle BEFORE the episode scan: readEpisode() walks the DOM
     // (incl. shadow roots) and must not run on every discarded tick.
-    if (reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
+    if (!changedOnSameSource && reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
       && !(unavailable && runtime.dreamCastUnavailable !== true)) return;
     const episodeKey = reportedEpisode === null ? 'unknown' : String(reportedEpisode);
     // The 80% transition is reported immediately; everything else (including
     // post-80% progress) keeps flowing under the regular 5s throttle.
     const watchedTransition = watched && runtime.watchedEpisode !== episodeKey;
-    if (reason === 'timeupdate' && !watchedTransition && now - runtime.lastReportAt < 5000
+    if (!changedOnSameSource && reason === 'timeupdate' && !watchedTransition && now - runtime.lastReportAt < 5000
       && !(unavailable && runtime.dreamCastUnavailable !== true)) return;
     runtime.lastReportAt = now;
     runtime.reportedSource = video.currentSrc;
@@ -583,21 +611,34 @@
     connectedVideos.add(video);
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
-    ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange'].forEach((eventName) => {
-      video.addEventListener(eventName, () => reportPlayerState(video, eventName), { passive: true });
-    });
     video.addEventListener('emptied', () => {
       const runtime = videoRuntimeOf(video);
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
+      runtime.deferredSeek = null;
       runtime.lastMediaTime = null;
     }, { passive: true });
+    const sampleClock = () => {
+      const runtime = videoRuntimeOf(video);
+      runtime.lastMediaTime = video.currentTime;
+      runtime.sampleAt = Date.now();
+      runtime.sampleRate = video.paused ? 0 : video.playbackRate;
+    };
+    for (const event of ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange']) {
+      video.addEventListener(event, () => {
+        if (['play', 'pause', 'ratechange'].includes(event) && !video.seeking && videoRuntimeOf(video).seekFrom == null) sampleClock();
+        reportPlayerState(video, event);
+      }, { passive: true });
+    }
     // Seek tracking: remember where playback was BEFORE the jump so the
     // background can log the skipped segment (from → to).
     video.addEventListener('seeking', () => {
       const runtime = videoRuntimeOf(video);
       if (runtime.seekFrom == null) {
         runtime.seekFrom = runtime.lastMediaTime ?? 0;
+        const rate = Math.max(0, runtime.sampleRate, video.paused ? 0 : video.playbackRate);
+        runtime.seekDrift = runtime.lastMediaTime == null ? Infinity
+          : Math.max(0, Date.now() - runtime.sampleAt) / 1000 * rate;
         runtime.seekEpisode = selectedEmbeddedEpisode();
       }
       reportPlayerState(video, 'seeking');
@@ -608,11 +649,11 @@
       const seekEpisode = runtime.seekEpisode ?? null;
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
-      runtime.lastMediaTime = video.currentTime;
+      sampleClock();
       reportPlayerState(video, 'seeked', from === null ? null : { from, to: video.currentTime }, seekEpisode);
     }, { passive: true });
     video.addEventListener('timeupdate', () => {
-      if (!video.seeking) videoRuntimeOf(video).lastMediaTime = video.currentTime;
+      if (!video.seeking && videoRuntimeOf(video).seekFrom == null) sampleClock();
       reportPlayerState(video, 'timeupdate');
     }, { passive: true });
     reportPlayerState(video, 'discovered');
