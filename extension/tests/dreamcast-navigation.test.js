@@ -7,33 +7,99 @@ const test = require('node:test');
 const root = path.join(__dirname, '..');
 const base = 'https://dreamerscast.com/home/release/621-test';
 
-function sensor(hasNavigation = true) {
+function sensor(hasNavigation = true, { pageUrl = base, title = '', playerWidth = 800 } = {}) {
   const listeners = new Map(), navigation = new Map(), windowListeners = new Map(), sent = [];
+  const frame = {
+    src: 'https://player.example/embed', contentWindow: {},
+    contentDocument: { URL: 'https://player.example/embed' },
+    closest: () => null,
+    getRootNode: () => document,
+    getBoundingClientRect: () => ({width:playerWidth,height:450}),
+  };
   let label = 'Серия 1';
   const video = {tagName:'VIDEO', isConnected:true, src:'blob:one', currentSrc:'blob:one', readyState:4,
     currentTime:20, duration:1000, paused:false, ended:false, seeking:false, muted:false, volume:1,
     playbackRate:1, hidden:false, closest:() => ({}), getBoundingClientRect:() => ({width:800,height:450}), addEventListener() {}};
-  const document = {documentElement:{}, title:'', readyState:'complete',
+  let hints = 0;
+  const document = {documentElement:{ append() { hints++; } }, title, readyState:'complete',
+    createElement() {
+      return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {} };
+    },
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type,list); },
-    querySelectorAll(selector) { if (selector === '#player video' || selector === 'video') return [video];
+    querySelectorAll(selector) { if (selector === 'iframe' || selector === 'video, iframe') return [frame];
+      if (selector === '#player video' || selector === 'video') return [video];
       if (selector === '#player .pjs-player-active-pl') return [{textContent:label}]; return []; },
-    querySelector(selector) { return selector === '#player video' || selector === 'video' ? video : null; }};
+    querySelector(selector) {
+      if (selector.startsWith('video, iframe,')) return frame;
+      return selector === '#player video' || selector === 'video' ? video : null;
+    }};
   const window = {addEventListener(type, fn) { windowListeners.set(type, fn); }};
   if (hasNavigation) window.navigation={addEventListener(type, fn) { navigation.set(type,fn); }};
   window.top = window;
-  const context = vm.createContext({document,window,location:new URL(base),
-    chrome:{runtime:{id:'extension',onMessage:{addListener() {}},sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
+  let intervalStarts = 0;
+  const context = vm.createContext({document,window,location:new URL(pageUrl),
+    chrome:{i18n:{getMessage: key => key},runtime:{id:'extension',
+      onMessage:{addListener(fn) { windowListeners.set('extension-message', fn); }},
+      sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
     getComputedStyle:() => ({display:'block',visibility:'visible',opacity:'1'}),
     MutationObserver:class {observe() {} disconnect() {}}, Element:class {}, Node:{ELEMENT_NODE:1},
-    setTimeout() {}, setInterval() {return 1;}, clearInterval() {}, queueMicrotask(fn) {fn();}, URL});
+    setTimeout() {}, clearTimeout() {}, requestAnimationFrame() {},
+    setInterval() {return ++intervalStarts;}, clearInterval() {}, queueMicrotask(fn) {fn();}, URL});
   for (const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
-  return {sent, video, setLabel(value) {label=value;},
+  return {sent, video, frame, get intervalStarts() { return intervalStarts; }, setLabel(value) {label=value;},
+    showHint() {
+      const { documentToken } = sent.find(message => message.documentToken);
+      windowListeners.get('extension-message')({ type: 'anireko-resume-hint', documentToken, position: 300 });
+      return hints;
+    },
+    relay(origin, episode) {
+      windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type: 'episodeChange', episode } });
+    },
     episode(value) { for (const fn of listeners.get('anireko-dreamcast-prototype') || []) fn({detail:JSON.stringify({episode:value})}); },
     navigate(url) {context.location=new URL(url); if (hasNavigation) navigation.get('currententrychange')({isTrusted:true});
       else windowListeners.get('popstate')();},
     last() {return sent.filter(m => m.type === 'player-progress').at(-1);}};
 }
+
+test('resume hints reset on SPA navigation and stay suppressed after a hash-only change', () => {
+  const f = sensor();
+  assert.equal(f.showHint(), 1);
+  f.navigate(`${base}#chapter`);
+  assert.equal(f.showHint(), 1);
+  f.navigate(`${base}?episode=2`);
+  assert.equal(f.showHint(), 2);
+});
+
+test('a generic episode URL with a small iframe does not start frame polling', () => {
+  const unrelated = sensor(true, {
+    pageUrl: 'https://news.example/episode-9',
+    title: 'Local news',
+    playerWidth: 180,
+  });
+  assert.equal(unrelated.intervalStarts, 0);
+  const anime = sensor(true, {
+    pageUrl: 'https://example.test/anime/release',
+    title: 'Anime Title',
+  });
+  assert.equal(anime.intervalStarts, 1);
+});
+
+test('non-Kodik relay checks the frame origin and document without changing the top episode', () => {
+  const f = sensor();
+  f.episode(1);
+  const relays = () => f.sent.filter((message) => message.sourceKind === 'player-message');
+  f.relay('https://other.example', 5);
+  assert.equal(relays().length, 0);
+  f.frame.contentDocument = { URL: 'https://player.example/other' };
+  f.relay('https://player.example', 5);
+  assert.equal(relays().length, 0);
+  f.frame.contentDocument = { URL: f.frame.src };
+  f.relay('https://player.example', 5);
+  assert.equal(relays().at(-1)?.episode, 5);
+  f.navigate(`${base}#chapter`);
+  assert.equal(f.last().episode, 1);
+});
 
 test('isolated detector preserves valid proof only across fragment navigation', () => {
   const f=sensor(); f.episode(1); assert.equal(f.last().episode,1);

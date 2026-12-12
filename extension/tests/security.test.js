@@ -4,6 +4,35 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 
+const publicSecretPatterns = {
+  cookie: /\b(?:cookie|unlock)\s*=\s*["']?[\w%+/.-]{8,}/iu,
+  bearer: /\bBearer\s+[\w./+-]{16,}/iu,
+  credential: /\b(?:password|passwd|api[_-]?key|client_secret|refresh_token)["']?\s*[:=]\s*["'][^"'\r\n]{8,}["']/iu,
+  privateKey: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/u,
+  providerToken: /\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AIza[A-Za-z0-9_-]{35}|sk-[A-Za-z0-9_-]{24,})\b/u,
+  stagingHeaders: /staging\.anireko\.com[^\r\n]*\b(?:Cookie|Authorization)\s*:/iu,
+};
+
+function assertNoPublicSecrets(relative, text) {
+  // Repeated hex characters are deterministic test fixtures, not credentials.
+  const content = text.replace(/\b([a-f0-9])\1{63}\b/giu, '');
+  for (const [type, pattern] of Object.entries(publicSecretPatterns)) {
+    assert.ok(!pattern.test(content), `${relative}: possible ${type} secret`);
+  }
+}
+
+test('public scan rejects a staged access cookie without printing its value', () => {
+  const fakeHeader = ['Cookie: unlock', 'example-test-value'].join('=');
+  assert.throws(() => assertNoPublicSecrets('public.js', fakeHeader), /public\.js: possible cookie secret/u);
+});
+
+test('popup layout drops the legacy account prompt and is removed with local data', () => {
+  const popup = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
+  assert.match(popup, /delete layout\.syncPromptDetail;\s*saveLayout\(\)/u);
+  assert.doesNotMatch(popup, /layout\.syncPromptDetail\s*=(?!=)/u);
+  assert.match(popup, /requestBackground\('popup-delete-local-data'\)[\s\S]*?localStorage\.removeItem\(LAYOUT_KEY\)/u);
+});
+
 function load(file, extras = {}) {
   const context = vm.createContext({ console, URL, ...extras });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
@@ -357,8 +386,8 @@ test('public API contract and client action allowlist stay aligned', () => {
   assert.ok(popup.includes("DEEP_LINK_TASTE_DETAILS = '#match-why'"));
   assert.deepEqual(Object.keys(contract.actions).sort(), [
     'diagnostic', 'history-command', 'history-initialize', 'history-read', 'history-select', 'history-settle',
-    'progress-all', 'progress-import', 'progress-write', 'search', 'session-info',
-    'status-get', 'status-write', 'taste-match',
+    'progress-all', 'progress-import', 'search', 'session-info',
+    'taste-match',
   ]);
 });
 
@@ -394,6 +423,8 @@ test('public export contains every source and fixture used by release verificati
     'extension/tests/dreamcast-navigation.test.js',
     'extension/scripts/cws_publish.py',
     'extension/tests/search-resolve.test.js',
+    'extension/tests/popup-activity-details.test.js',
+    'extension/tests/popup-render-order.test.js',
     'extension/tests/popup-resume.test.js',
     'extension/tests/fixtures/history-get-completed.json',
     'extension/tests/watch-history-client.test.js',
@@ -424,13 +455,20 @@ test('public export contains every source and fixture used by release verificati
     assert.equal(listed.has(relative), true, `public export misses ${relative}`);
     assert.equal(fs.existsSync(path.join(repo, relative)), true, `public source misses ${relative}`);
   }
+  for (const name of fs.readdirSync(__dirname)) {
+    if (name.endsWith('.test.js')) {
+      const relative = `extension/tests/${name}`;
+      assert.equal(listed.has(relative), true, `public export misses ${relative}`);
+    }
+  }
 
-  assert.equal(listed.size, 71, 'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 73, 'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',
   ]);
   for (const relative of listed) {
+    assertNoPublicSecrets(relative, fs.readFileSync(path.join(repo, relative), 'utf8'));
     assert.equal(
       relative.startsWith('extension/') || relative.startsWith('tests/e2e/') || exactSupportFiles.has(relative),
       true,

@@ -1369,11 +1369,29 @@ async function readWatchHistory(event, writeBinding, userId, refresh = false, do
 }
 
 const POPUP_HISTORY_TTL_MS = 24 * 60 * 60_000;
+const POPUP_HISTORY_LIMIT = 100;
 const popupHistoryKey = (userId, animeId) => `popup-history:${userId}:${animeId}`;
+let popupHistoryWrite = Promise.resolve();
 
-async function savePopupHistory(binding, userId, animeId, snapshot) {
+function savePopupHistory(binding, userId, animeId, snapshot) {
   const key = popupHistoryKey(userId, animeId);
-  await setLocal(binding, { [key]: { fetchedAt: Date.now(), snapshot } });
+  const write = popupHistoryWrite.then(async () => {
+    requireLocalWrite(binding);
+    const now = Date.now();
+    const entries = Object.entries(await chrome.storage.local.get(null))
+      .filter(([name]) => name.startsWith('popup-history:') && name !== key);
+    const keep = new Set(entries
+      .filter(([, value]) => Number.isFinite(value?.fetchedAt)
+        && value.fetchedAt <= now && now - value.fetchedAt < POPUP_HISTORY_TTL_MS)
+      .sort(([, a], [, b]) => b.fetchedAt - a.fetchedAt)
+      .slice(0, POPUP_HISTORY_LIMIT - 1)
+      .map(([name]) => name));
+    const prune = entries.filter(([name]) => !keep.has(name)).map(([name]) => name);
+    if (prune.length) await removeLocal(binding, prune);
+    await setLocal(binding, { [key]: { fetchedAt: now, snapshot } });
+  });
+  popupHistoryWrite = write.catch(() => {});
+  return write;
 }
 
 function watchRefreshCurrent(revision, userId, animeId, effectiveAnimeId) {
@@ -4480,7 +4498,7 @@ let localProgressSync = null;
 async function syncStoredPositions(expectedUserId, binding) {
   const account = await activeSyncAccount(binding);
   if (!account || account.userId !== expectedUserId || !localWriteCurrent(binding)) return null;
-  const key = 'legacy-progress-sync-v1';
+  const key = `legacy-progress-sync-v1:${account.userId}`;
   const previous = (await chrome.storage.local.get(key))[key];
   if (Array.isArray(previous?.animeIds)) return { imported: false, animeIds: new Set(previous.animeIds) };
   const positions = collectProgressImport(await loadHistory(binding), Date.now());

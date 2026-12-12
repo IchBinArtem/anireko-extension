@@ -206,6 +206,17 @@ test('preference revocation hides rendered account cards and fences held cycle r
   assert.equal(ui.get('watch-current').textContent, '', 'late account response is not published');
 });
 
+test('turning sync off leaves the toggle available and restores the local resume point', async () => {
+  const ui = popup({ account: authorized(18), projection: currentCycleHistory() });
+  await ui.done;
+  await tick();
+  ui.publishLocal({ 'auto-mark': { oldValue: true, newValue: false } });
+  await tick();
+  assert.equal(ui.get('auto-mark').disabled, false);
+  assert.equal(ui.get('auto-mark').checked, false);
+  assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+});
+
 test('preference change clears an already displayed account cycle and endpoint', async () => {
   const ui = popup({ account: authorized(18), projection: currentCycleHistory() });
   await ui.done; await tick();

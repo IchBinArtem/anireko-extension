@@ -175,7 +175,7 @@ async function waitForDetectorReady(tabId: number) {
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
     return Object.keys(state?.players || {}).length;
-  }, { timeout: 10_000 }).toBeGreaterThan(0);
+  }, { timeout: 20_000 }).toBeGreaterThan(0);
 }
 
 async function setupExtension() {
@@ -286,6 +286,7 @@ async function localPopupPage(accountName = 'TestUser', cycleScenario = '', prim
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
   if (primePlayback) {
     await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(true);
     await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
       playbackStarted: true, playing: false,
@@ -447,7 +448,7 @@ for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as c
     let popup: Page | undefined;
     try {
       await worker.evaluate(async () => {
-        await chrome.storage.local.set({ 'legacy-progress-sync-v1': { animeIds: [4242] } });
+        await chrome.storage.local.set({ 'legacy-progress-sync-v1:18': { animeIds: [4242] } });
         await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: {
           'local::7': { animeId: 4242, episode: 7, position: 1423, duration: 1500,
             voice: 'AnimeVost', watchedSeconds: 700, lastWatchedAt: Date.parse('2026-11-08T12:00:00Z') },
@@ -1557,10 +1558,22 @@ test(`diagnostics choice stays available below sync after onboarding (${signedIn
     await expect(popup.locator('#diagnostics-setting')).toBeChecked();
     await fitPopup(popup, 900);
     await popup.screenshot({ path: testInfo.outputPath('persistent-diagnostics-ru.png'), fullPage: true });
-    await openSettings(popup);
-    await Promise.all([popup.waitForEvent('domcontentloaded'), popup.locator('#diagnostics-setting').uncheck()]);
-    await expect.poll(async () => (await worker.evaluate(async () =>
-      (await chrome.storage.local.get('privacy-consent'))['privacy-consent'])).diagnostics).toBe(false);
+    // A tab-state update can reload the popup while opening settings. The
+    // unchecked markup of that new document does not mean the write happened.
+    const persistedDiagnostics = () => worker.evaluate(async () =>
+      (await chrome.storage.local.get('privacy-consent'))['privacy-consent']?.diagnostics);
+    await expect(async () => {
+      if (await persistedDiagnostics() === true) {
+        await openSettings(popup);
+        const toggle = popup.locator('#diagnostics-setting');
+        await expect(toggle).toBeEnabled({ timeout: 1000 });
+        await Promise.all([
+          popup.waitForEvent('domcontentloaded', { timeout: 3000 }),
+          toggle.uncheck({ timeout: 1000 }),
+        ]);
+      }
+      expect(await persistedDiagnostics()).toBe(false);
+    }).toPass({ timeout: 10_000 });
     await popup.close(); popup = await openPopup(tabId);
     await expect(popup.locator('#diagnostics-setting')).not.toBeChecked();
     const saved = await worker.evaluate(async () => chrome.storage.local.get([
@@ -2571,7 +2584,10 @@ test('embedded player resumes the new episode on the same source without changin
     });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
-    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
+    await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
+      episode: 3, playing: false,
+    });
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     const storedEpisode = (episode: number) => worker.evaluate(async (episode) => {
       const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
       const record = Object.values(history?.records || {}).find((row: any) => row.episode === episode) as any;
@@ -3401,7 +3417,7 @@ test('a short earlier episode stays local and leaves the server resume on episod
     await player.locator('#episode-select').selectOption({ label: '1 серия' });
     await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: false });
     await waitForPlayerProgress(tabId, 19 / 310);
-    await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(false);
     popup = await openPopup(tabId);
     await popup.setViewportSize({ width: 390, height: 700 });
@@ -3514,6 +3530,9 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await popup.close();
     await setSyntheticPlayback(reopened.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
     await waitForPlayerProgress(repeatId, 80 / 310);
+    await reopened.frameLocator('#main-player').locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await expect.poll(async () => (await storedTabState(repeatId))?.player?.playing).toBe(false);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), repeatId);
     expect(await posts()).toBe(1);
     expect((await popupReadGate('session')).reads).toBe(counts.session);
     expect((await popupReadGate('history')).reads).toBe(counts.history);

@@ -78,6 +78,13 @@
   const saveLayout = () => {
     try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* view state only */ }
   };
+  if (Object.hasOwn(layout, 'syncPromptDetail')) {
+    if (typeof layout.syncPromptDetail === 'string' && layout.syncPromptAnswered !== true) {
+      layout.syncPromptPending = true;
+    }
+    delete layout.syncPromptDetail;
+    saveLayout();
+  }
   const syncPromptEnable = document.getElementById('sync-prompt-enable');
   let syncPromptAction = null;
   function setSyncPrompt(detail, onEnable = null) {
@@ -88,10 +95,10 @@
     root.classList[detail ? 'add' : 'remove']('prompt-mode');
     syncPromptAction = onEnable;
     syncPromptEnable.disabled = !onEnable;
-    const remembered = detail || undefined;
-    if (layout.syncPromptDetail !== remembered) {
-      if (remembered) layout.syncPromptDetail = remembered;
-      else delete layout.syncPromptDetail;
+    const pending = Boolean(detail);
+    if (Boolean(layout.syncPromptPending) !== pending) {
+      if (pending) layout.syncPromptPending = true;
+      else delete layout.syncPromptPending;
       saveLayout();
     }
   }
@@ -103,7 +110,7 @@
   }
   function rememberSyncPromptAnswered() {
     layout.syncPromptAnswered = true;
-    delete layout.syncPromptDetail;
+    delete layout.syncPromptPending;
     saveLayout();
   }
   syncPromptEnable.addEventListener('click', () => { void syncPromptAction?.(); });
@@ -111,8 +118,8 @@
     rememberSyncPromptAnswered();
     setSyncPrompt(null);
   });
-  if (layout.syncPromptAnswered !== true && typeof layout.syncPromptDetail === 'string') {
-    setSyncPrompt(layout.syncPromptDetail);
+  if (layout.syncPromptPending === true && layout.syncPromptAnswered !== true) {
+    setSyncPrompt(t('syncPromptPendingDetail'));
   }
   const clockTime = (seconds) => {
     const value = Math.max(0, Math.round(seconds));
@@ -364,6 +371,7 @@
     try {
       const response = await requestBackground('popup-delete-local-data');
       if (!response?.ok) throw new Error('local_clear_failed');
+      localStorage.removeItem(LAYOUT_KEY);
       location.reload();
     } catch {
       deleteLocalDataButton.textContent = t('syncFailed');
@@ -483,6 +491,7 @@
               }
             });
         } else setSyncPrompt(null);
+        syncToggleUnavailable = false;
         autoMarkToggle.disabled = false;
         autoMarkToggle.checked = syncAccountActive;
         if (!sameAccount) {
@@ -504,13 +513,14 @@
               rememberSyncPromptAnswered();
               chip.classList.remove('sync-on');
               showSyncStatus('off', 'syncStatusOff');
+              await renderResume(false, true);
               return;
             }
             if (!(await enableSync(false))) autoMarkToggle.checked = false;
           } catch {
             autoMarkToggle.checked = previouslyActive;
             syncFailedNotice();
-          } finally { autoMarkToggle.disabled = false; }
+          } finally { autoMarkToggle.disabled = syncToggleUnavailable; }
         });
         return;
       }
@@ -696,6 +706,7 @@
     statsInitialized = true;
   }
 
+  let syncToggleUnavailable = true;
   const reportSection = document.getElementById('not-found-report');
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || ![SYNC_ACCOUNT_KEY, PRIVACY_CONSENT_KEY, 'auto-mark'].some(key => Object.hasOwn(changes, key))) return;
@@ -711,7 +722,16 @@
     document.getElementById('resume-sync').disabled = true;
     document.getElementById('resume-sync').dataset.accountAllowed = '0';
     autoMarkToggle.checked = false;
-    autoMarkToggle.disabled = true;
+    if (Object.hasOwn(changes, SYNC_ACCOUNT_KEY)) {
+      syncToggleUnavailable ||= Number(changes[SYNC_ACCOUNT_KEY].newValue?.id) !== currentUserId;
+    }
+    if (Object.hasOwn(changes, PRIVACY_CONSENT_KEY)) {
+      const permission = changes[PRIVACY_CONSENT_KEY].newValue;
+      syncToggleUnavailable ||= permission?.version !== PRIVACY_CONSENT_VERSION
+        || !Number.isFinite(permission.acceptedAt);
+    }
+    if (syncToggleUnavailable) autoMarkToggle.disabled = true;
+    else if (changes['auto-mark']?.newValue === false) void renderResume(false, true).catch(() => {});
     if (statsInitialized) renderStats(stored['watch-history']);
   });
 

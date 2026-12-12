@@ -13,6 +13,7 @@
   let nextVideoId = 1;
   let lastEpisode = null;
   let eventEpisode = null;
+  const relayedEpisodes = new WeakMap();
   let lastVoice = '';
   let metadataSignature = '';
   let observedUrl = '';
@@ -236,17 +237,11 @@
     // Player containers count too: animevost-style pages ship empty
     // `<div id="player">` shells and build the actual video/iframe with JS
     // much later (or on click) — recognition must not wait for that.
-    if (document.querySelector(
-      'video, iframe, [id*="player" i], [class*="player" i]'
-    )) return true;
-    let scanned = 0;
-    for (const element of document.querySelectorAll('*')) {
-      if (++scanned > 4000) break;
-      if (element.tagName.includes('-') && /player|video/iu.test(element.tagName)) return true;
-      const shadow = shadowRootOf(element);
-      if (shadow && shadow.querySelector('video, iframe')) return true;
-    }
-    return false;
+    if (document.querySelector('#player, #player_kodik, #main-player:not(iframe), .video-js, .plyr, .jwplayer')) return true;
+    return deepQueryAll('video, iframe').some((element) => {
+      const { width, height } = element.getBoundingClientRect();
+      return width >= 240 && height >= 135 && isLocallyVisible(element);
+    });
   }
 
   function isPlayerInteractionTarget(target) {
@@ -720,18 +715,23 @@
       reportFrameVisibility();
       return;
     }
-    const currentEpisode = eventEpisode ?? episodeFromPlayerAttributes();
+    const src = fromPlayerFrame.src;
+    if (!URL.canParse(src)) return;
+    const declaredUrl = new URL(src);
+    if (!['http:', 'https:'].includes(declaredUrl.protocol) || event.origin !== declaredUrl.origin) return;
+    const sourceDocument = fromPlayerFrame.contentDocument;
+    if (sourceDocument && sourceDocument.URL.split('#', 1)[0] !== declaredUrl.href.split('#', 1)[0]) return;
+    const previous = relayedEpisodes.get(fromPlayerFrame);
+    const currentEpisode = previous?.src === src && previous.document === sourceDocument ? previous.episode : null;
     const episode = recognitionApi.episodeFromPlayerMessage(payload, currentEpisode);
     if (episode === null) return;
-    eventEpisode = episode;
-    lastEpisode = episode;
-    invalidateEpisodeAttrCache();
+    relayedEpisodes.set(fromPlayerFrame, { src, document: sourceDocument, episode });
     safeSendMessage({
       type: 'episode-observed',
       episode,
       authoritative: true,
       sourceKind: 'player-message',
-      sourceFrameUrl: fromPlayerFrame.src,
+      sourceFrameUrl: src,
       url: location.href,
       observedAt: Date.now()
     }).catch(() => {});
@@ -773,7 +773,7 @@
       document.querySelector('meta[property="og:type"]')?.content || ''
     ].join(' ');
     const hasAnimeSignal = /(?<![a-zа-яё])(?:аниме|anime)(?![a-zа-яё])/iu.test(haystack)
-      || recognitionApi.hasEpisodeMarker(haystack);
+      || recognitionApi.hasEpisodeMarker(title + ' ' + document.title);
     return (hasAnimeSignal || isDreamCastRelease()) && hasPlayerElement();
   }
 
@@ -819,8 +819,12 @@
         }
       }));
     const ownsVideo = Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
-    if (!frameVisibilityTimer && (frames.length > 0 || ownsVideo)) {
+    const shouldPoll = window === window.top ? likelyAnimePage(document.title) : ownsVideo;
+    if (!frameVisibilityTimer && shouldPoll) {
       frameVisibilityTimer = setInterval(reportFrameVisibility, 5000);
+    } else if (frameVisibilityTimer && !shouldPoll) {
+      clearInterval(frameVisibilityTimer);
+      frameVisibilityTimer = null;
     }
     safeSendMessage({
       type: 'frame-visibility',
@@ -882,6 +886,7 @@
   function handleUrlChangeIfAny() {
     if (supportsNavigation && location.href.split('#', 1)[0] !== initialDreamCastUrl) dreamCastNavigatedAway = true;
     if (location.href === observedUrl) return;
+    if (location.href.split('#', 1)[0] !== observedUrl.split('#', 1)[0]) resumeHintShown = false;
     if (!supportsNavigation || dreamCastNavigatedAway) dreamCastProof = null;
     lastEpisode = null;
     eventEpisode = null;

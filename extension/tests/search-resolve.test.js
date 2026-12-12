@@ -7,6 +7,45 @@ const test = require('node:test');
 const extensionDir = path.join(__dirname, '..');
 const serviceWorkerPath = process.env.ANIREKO_SW_UNDER_TEST || path.join(extensionDir, 'service-worker.js');
 
+test('popup history prunes expired and oldest entries across concurrent writes', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const binding = context.captureLocalWrite();
+  const now = Date.now();
+  const entries = Object.fromEntries(Array.from({ length: 100 }, (_, id) => [
+    `popup-history:18:${id + 1}`, { fetchedAt: now - 1000 + id },
+  ]));
+  await storage.local.set({
+    ...entries,
+    'popup-history:19:1': { fetchedAt: now - 25 * 60 * 60_000 },
+    'unrelated-setting': true,
+  });
+  await Promise.all([
+    context.savePopupHistory(binding, 18, 101, {}),
+    context.savePopupHistory(binding, 19, 102, {}),
+  ]);
+  const saved = await storage.local.get(null);
+  assert.equal(Object.keys(saved).filter(key => key.startsWith('popup-history:')).length, 100);
+  for (const key of ['popup-history:19:1', 'popup-history:18:1', 'popup-history:18:2']) {
+    assert.equal(saved[key], undefined);
+  }
+  assert.ok(saved['popup-history:18:101']);
+  assert.ok(saved['popup-history:19:102']);
+  assert.equal(saved['unrelated-setting'], true);
+});
+
+test('legacy import ignores another account’s completion marker', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const binding = context.captureLocalWrite();
+  await storage.local.set({
+    'legacy-progress-sync-v1': { animeIds: [101] },
+    'legacy-progress-sync-v1:18': { animeIds: [101] },
+    'legacy-progress-sync-v1:19': { animeIds: [109] },
+  });
+  context.activeSyncAccount = async () => ({ userId: 19 });
+  const result = await context.syncStoredPositions(19, binding);
+  assert.deepEqual([...result.animeIds], [109]);
+});
+
 test('playback account checks reuse the session while explicit checks force one refresh', async () => {
   let requests = 0;
   const { context, storage } = loadServiceWorker({
