@@ -65,7 +65,7 @@
     apply();
     for (const toggle of toggles) toggle.addEventListener('click', () => setOpen(!open, true));
     // Reveal without persisting: used when a panel holds something actionable.
-    return { reveal() { setOpen(true, false); } };
+    return { reveal() { setOpen(true, false); }, isOpen() { return open; } };
   }
   bindDisclosure(['activity-toggle'], 'stats-card', 'activity', false);
   const settingsDisclosure = bindDisclosure(['settings-toggle', 'account-chip'], 'settings-panel', null, false);
@@ -223,6 +223,15 @@
   }
   const sessionStored = key ? await chrome.storage.session.get(key) : {};
   const state = sessionStored[key];
+  const settingsRefreshKey = 'anireko-settings-player-refresh';
+  const settingsRefreshContext = detectorConnected && state?.navigationToken === detectorDocumentToken
+    && state.pageUrl === tab.url && localWriteRevision
+    ? JSON.stringify([tab.id, detectorDocumentToken, localWriteRevision]) : null;
+  try {
+    const savedSettingsContext = sessionStorage.getItem(settingsRefreshKey);
+    sessionStorage.removeItem(settingsRefreshKey);
+    if (settingsRefreshContext && savedSettingsContext === settingsRefreshContext) settingsDisclosure.reveal();
+  } catch { /* the popup can still refresh when session storage is disabled */ }
   const displayPlayer = (value) => value?.displayPlayer || value?.player;
   const displayVoice = (value) => value?.displayPlayer
     ? value.displayPlayer.voice
@@ -260,6 +269,15 @@
       if (pauseSessionStateReload) return;
       const nextState = changes[key].newValue;
       if (displayFingerprint(nextState) !== initialDisplayFingerprint) {
+        // Player changes still refresh the data. Carry the open panel only to
+        // the next load of this popup for the same tab, document and account revision.
+        try {
+          sessionStorage.removeItem(settingsRefreshKey);
+          if (settingsRefreshContext && settingsDisclosure.isOpen()
+            && nextState.navigationToken === state.navigationToken && nextState.pageUrl === state.pageUrl) {
+            sessionStorage.setItem(settingsRefreshKey, settingsRefreshContext);
+          }
+        } catch { /* leave settings closed on the next load */ }
         location.reload();
         return;
       }

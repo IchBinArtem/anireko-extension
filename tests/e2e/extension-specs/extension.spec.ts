@@ -1537,6 +1537,63 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
   } finally { await popup?.close(); await page.close(); }
 });
 
+test('keeps open settings during a player refresh and saves diagnostics once', async () => {
+  const { page, tabId } = await localPopupPage();
+  const popup = await context.newPage();
+  const diagnostics = popup.locator('#diagnostics-setting');
+  const persistedDiagnostics = () => worker.evaluate(async () =>
+    (await chrome.storage.local.get('privacy-consent'))['privacy-consent']?.diagnostics);
+  let restoreDiagnostics = false;
+  try {
+    await popup.addInitScript(() => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      chrome.runtime.sendMessage = ((message: any, ...args: any[]) => {
+        if (message?.type === 'popup-update-preferences' && message.operation === 'set-diagnostics') {
+          const count = Number(sessionStorage.getItem('diagnostics-write-count') || 0);
+          sessionStorage.setItem('diagnostics-write-count', String(count + 1));
+        }
+        return (send as (...args: any[]) => any)(message, ...args);
+      }) as typeof chrome.runtime.sendMessage;
+    });
+    await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&testOrigin=${encodeURIComponent(siteBase)}`);
+    const toggle = popup.locator('#settings-toggle');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await openSettings(popup);
+    await expect(diagnostics).toBeVisible();
+    await expect(diagnostics).toBeEnabled();
+    await expect(diagnostics).not.toBeChecked();
+
+    const player = page.frameLocator('#main-player');
+    await Promise.all([
+      popup.waitForEvent('domcontentloaded'),
+      player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).play()),
+    ]);
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(true);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(diagnostics).toBeVisible();
+    await expect(diagnostics).toBeEnabled();
+    restoreDiagnostics = true;
+    await Promise.all([popup.waitForEvent('domcontentloaded'), diagnostics.click()]);
+    await expect.poll(persistedDiagnostics).toBe(true);
+    await expect(diagnostics).toBeChecked();
+    expect(await popup.evaluate(() => sessionStorage.getItem('diagnostics-write-count'))).toBe('1');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  } finally {
+    try {
+      // Consent survives the worker's per-test reset. Undo this test's write through the UI.
+      if (restoreDiagnostics && await persistedDiagnostics() === true) {
+        await openSettings(popup);
+        await expect(diagnostics).toBeChecked();
+        await diagnostics.click();
+        await expect.poll(persistedDiagnostics).toBe(false);
+      }
+    } finally {
+      await popup.close();
+      await page.close();
+    }
+  }
+});
+
 for (const signedIn of [false, true]) {
 test(`diagnostics choice stays available below sync after onboarding (${signedIn ? 'account' : 'guest'})`, async ({}, testInfo) => {
   const originalConsent = await worker.evaluate(async () => (await chrome.storage.local.get('privacy-consent'))['privacy-consent']);
