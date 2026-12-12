@@ -11,8 +11,7 @@
     "test:extension": "playwright test -c playwright.extension.config.ts",
     "test:extension:real": "playwright test -c playwright.extension-real.config.ts",
     "test:extension:headed": "playwright test -c playwright.extension.config.ts --headed",
-    "report": "npx playwright show-report playwright-report",
-    "update-fixtures": "curl -sf -H 'Cookie: unlock=anireko_staging_2025' -H 'Accept-Encoding: gzip, deflate, br' --compressed 'https://staging.anireko.com/api/quiz/pool' -o fixtures/quiz-pool.json && echo 'fixtures/quiz-pool.json updated' || echo 'ERROR: fixture update failed (HTTP error or network issue)'"
+    "report": "npx playwright show-report playwright-report"
   },
   "keywords": [],
   "author": "",

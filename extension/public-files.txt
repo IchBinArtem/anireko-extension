@@ -40,6 +40,8 @@ extension/tests/bulk-response.test.js
 extension/tests/dreamcast-navigation.test.js
 extension/tests/i18n.test.js
 extension/tests/parsers.test.js
+extension/tests/popup-activity-details.test.js
+extension/tests/popup-render-order.test.js
 extension/tests/popup-resume.test.js
 extension/tests/fixtures/history-get-completed.json
 extension/tests/search-resolve.test.js

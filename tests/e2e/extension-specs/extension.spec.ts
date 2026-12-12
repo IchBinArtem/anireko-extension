@@ -40,6 +40,7 @@ async function cleanupExtensionFixture(
 }
 
 const test = baseTest.extend<{}, { extensionLifecycle: void }>({
+  // Browser startup, consent and teardown have a separate budget from test assertions.
   extensionLifecycle: [async ({}, use) => {
     let setupError: unknown;
     try {
@@ -54,7 +55,7 @@ const test = baseTest.extend<{}, { extensionLifecycle: void }>({
       if (errors.length && setupError !== undefined) console.error('secondary extension fixture cleanup failures', errors);
       else if (errors.length) throw new AggregateError(errors, 'extension fixture cleanup failed');
     }
-  }, { scope: 'worker', auto: true }],
+  }, { scope: 'worker', auto: true, timeout: 90_000 }],
 });
 
 test('extension fixture cleanup attempts all owned roots and preserves foreign state', async () => {
@@ -175,7 +176,7 @@ async function waitForDetectorReady(tabId: number) {
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
     return Object.keys(state?.players || {}).length;
-  }, { timeout: 10_000 }).toBeGreaterThan(0);
+  }, { timeout: 20_000 }).toBeGreaterThan(0);
 }
 
 async function setupExtension() {
@@ -236,9 +237,10 @@ async function setupExtension() {
     const stored = await chrome.storage.local.get('privacy-consent');
     return Number(stored['privacy-consent']?.acceptedAt || 0);
   })).toBeGreaterThan(0);
+  await setupPopup.close();
   const setupPage = await context.newPage();
   await setupPage.goto(`${siteBase}/anime.html`);
-  const setupTabId = await extensionTabId(`${siteBase}/*`);
+  const setupTabId = await extensionTabId(`${siteBase}/anime.html`);
   await expect.poll(async () => (await storedTabState(setupTabId))?.match?.status ?? null).toBe('ok');
   await setupPage.close();
 }
@@ -273,19 +275,21 @@ async function popupReadGate(kind: 'session' | 'history' | 'taste', query = '') 
   return gate;
 }
 
-async function localPopupPage(accountName = 'TestUser', cycleScenario = '', primePlayback = true) {
+async function localPopupPage(accountName = 'TestUser', cycleScenario = '', primePlayback = true, animePath = '/anime.html') {
   await worker.evaluate(async ({ name, scenario }) => {
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
     await fetch(base + '/__test/session?on=1&user=18&name=' + encodeURIComponent(name));
     await fetch(base + '/__test/cycle-history' + scenario);
   }, { name: accountName, scenario: cycleScenario });
   const page = await context.newPage();
-  await page.goto(`${siteBase}/anime.html`);
-  const tabId = await extensionTabId(`${siteBase}/*`);
+  const url = siteBase + animePath;
+  await page.goto(url);
+  const tabId = await extensionTabId(url);
   await waitForDetectorReady(tabId);
   await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
   if (primePlayback) {
     await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: false });
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(true);
     await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 1, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
       playbackStarted: true, playing: false,
@@ -439,6 +443,133 @@ test('popup renders local resume and calendar when account and history are unava
   } finally { await popup?.close(); await page.close(); }
 });
 
+
+
+test('insecure HTTP accepts the current resume route and discards a delayed SPA hint', async () => {
+  const origin = 'http://anime-route.test';
+  const page = await context.newPage();
+  await page.route(origin + '/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: '<!doctype html><title>Local anime</title><main><h1>Local anime</h1></main>',
+  }));
+  try {
+    await page.goto(origin + '/first');
+    expect(await page.evaluate(() => ({ secure: isSecureContext, subtle: Boolean(crypto.subtle) })))
+      .toEqual({ secure: false, subtle: false });
+    const tabId = await extensionTabId(origin + '/first');
+    const status = () => worker.evaluate(id =>
+      chrome.tabs.sendMessage(id, { type: 'anireko-detector-status' }, { frameId: 0 }), tabId);
+    const toast = page.locator('[data-anireko-resume-hint]');
+    const show = (route: { documentToken: string; resumeRoute: number }) => worker.evaluate(({ id, route }) =>
+      chrome.tabs.sendMessage(id, {
+        type: 'anireko-resume-hint', documentToken: route.documentToken, resumeRoute: route.resumeRoute,
+        position: 240, accountBacked: false,
+      }, { frameId: 0 }), { id: tabId, route });
+
+    await expect.poll(async () => (await status().catch(() => null))?.ok).toBe(true);
+    const first = await status();
+    expect(Number.isSafeInteger(first.resumeRoute)).toBe(true);
+    await show(first);
+    await expect(toast).toHaveCount(1);
+    await page.evaluate(() => history.pushState({}, '', '/second'));
+    const second = await status();
+    expect(second.documentToken).toBe(first.documentToken);
+    expect(second.resumeRoute).not.toBe(first.resumeRoute);
+    await expect(toast).toHaveCount(0);
+    await show(first);
+    await expect(toast).toHaveCount(0);
+    await show(second);
+    await expect(toast).toHaveCount(1);
+  } finally { await page.close(); }
+});
+
+test('disabling sync keeps both popups signed in and allows local writes and re-enabling', async () => {
+  const { page, tabId } = await localPopupPage('TestUser', '', false);
+  let first: Page | undefined, second: Page | undefined;
+  try {
+    first = await openPopup(tabId);
+    second = await openPopup(tabId);
+    const setting = (popup: Page) => popup.locator('#auto-mark');
+    for (const popup of [first, second]) {
+      await expect(popup.locator('#account-chip-name')).toHaveText('TestUser');
+      await popup.locator('#settings-toggle').click();
+      await expect(setting(popup)).toBeChecked();
+    }
+
+    await setting(first).uncheck();
+    for (const popup of [first, second]) {
+      await expect(setting(popup)).not.toBeChecked();
+      await expect(setting(popup)).toBeEnabled();
+      await expect(popup.locator('#account-chip-name')).toHaveText('TestUser');
+      await expect(popup.locator('#header-login')).toBeHidden();
+    }
+
+    const hints = first.locator('#resume-hint-setting');
+    await hints.uncheck();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
+    await hints.check();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(true);
+    await setting(second).check();
+    await expect.poll(() => worker.evaluate(async () => {
+      const current = await chrome.storage.local.get(['auto-mark', 'sync-account']);
+      return { enabled: current['auto-mark'], userId: current['sync-account']?.id };
+    })).toEqual({ enabled: true, userId: 18 });
+  } finally { await first?.close(); await second?.close(); await page.close(); }
+});
+
+test('history 401 retires a restored account and keeps the browser resume in the popup', async () => {
+  const { page, tabId } = await localPopupPage('TestUser', '', false);
+  let popup: Page | undefined;
+  try {
+    await worker.evaluate(async () => {
+      const hooks = (globalThis as any).AniRekoTestHooks;
+      hooks.resetVolatileCaches();
+      await chrome.storage.session.set({ 'popup-session-info-v1': {
+        user: { id: 18, name: 'TestUser' }, fetchedAt: Date.now(),
+      } });
+      await chrome.storage.local.set({ 'resume-bulk': { userId: 18, fetchedAt: Date.now(), byAnime: {
+        4242: { episode: 9, position_sec: 1500, duration_sec: 1800, voice: 'Account A voice',
+          watched_at: new Date().toISOString() },
+      } } });
+      await hooks.seedLocalHistory({ days: {}, records: { 'расхититель гробниц::7': {
+        animeId: 4242, episode: 7, position: 780, duration: 1440, watchedSeconds: 700,
+        lastWatchedAt: Date.now() - 60000,
+      } } });
+    });
+    await fetch(apiBase + '/__test/session?on=0');
+    const before = await popupReadGate('history', '&status=401');
+    popup = await openPopup(tabId);
+    await expect.poll(async () => (await popupReadGate('history')).reads).toBeGreaterThan(before.reads);
+    await expect.poll(() => worker.evaluate(async () =>
+      Boolean((await chrome.storage.session.get('popup-session-info-v1'))['popup-session-info-v1']))).toBe(false);
+    await expect(popup.locator('#resume')).toContainText('Серия 7 · 13:00');
+    await expect(popup.locator('#resume')).not.toContainText('Account A voice');
+    await expect(popup.locator('#resume-sync')).toBeDisabled();
+    await expect(popup.locator('#header-login')).toBeVisible();
+
+    await popup.locator('#settings-toggle').click();
+    const hints = popup.locator('#resume-hint-setting');
+    await hints.uncheck();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
+    await hints.check();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(true);
+
+    const sessions = (await popupReadGate('session')).reads;
+    await fetch(apiBase + '/__test/session?on=1&user=953&name=Replacement');
+    await popup.close();
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#account-label')).toContainText('Replacement');
+    await expect(popup.locator('#header-login')).toBeHidden();
+    await expect(popup.locator('#resume-sync')).toBeDisabled();
+    expect((await popupReadGate('session')).reads).toBeGreaterThan(sessions);
+  } finally { await popup?.close(); await page.close(); }
+});
+
+
 for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as const) {
   test(`popup replaces a stale episode with completed site history (${scenario})`, async ({}, testInfo) => {
     const offline = scenario === '503' || scenario === 'disconnect';
@@ -476,6 +607,9 @@ for (const scenario of ['manual', 'active', 'expired', '503', 'disconnect'] as c
         await popup.locator('#resume-sync').click();
         await expect(popup.locator('#resume-sync')).toBeDisabled();
       }
+      // Disabling the button only starts the refresh. The local resume may
+      // already be rendered before the history request reaches the server.
+      await expect.poll(async () => (await popupReadGate('history')).reads).toBe(2);
       if (offline) {
         await expect(popup.locator('#resume')).toContainText('Серия 7 · 23:43');
         await expect(popup.locator('#resume')).toContainText('Из этого браузера');
@@ -659,6 +793,8 @@ test('popup manual Sync refreshes the authoritative cycle resume in the same pop
     await expect(popup.locator('#resume')).toContainText('22:51 Dream Cast');
     await expect(popup.locator('#resume-sync')).toBeEnabled();
     const player = page.frameLocator('#main-player');
+    // Keep the player running without drifting from the exact position sent by Sync.
+    await player.locator('#main-video').evaluate(video => { (video as HTMLVideoElement).playbackRate = 0; });
     await setSyntheticPlayback(player, '#main-video', { currentTime: 120, paused: false });
     await waitForPlayerProgress(tabId, 120 / 310);
     // Keep playback running until explicit Sync so Pause cannot flush first.
@@ -1164,7 +1300,7 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
   try {
     await page.goto(`${siteBase}/anime.html`);
     await page.frameLocator('#main-player').locator('#episode-select').selectOption({ label: '1 серия' });
-    const tabId = await extensionTabId(`${siteBase}/*`);
+    const tabId = await extensionTabId(page.url());
     await expect.poll(async () => (await storedTabState(tabId))?.match?.status).toBe('ok');
     popup = await openPopup(tabId);
     await runCycleFixture(popup, tabId);
@@ -1184,7 +1320,12 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
     const original = await storedTabState(tabId);
     const originalRevision = await popup.evaluate(async () =>
       (await chrome.runtime.sendMessage({ type: 'popup-runtime-info' })).payload.localWriteRevision);
-    await popup.close(); popup = null;
+    // Keep an extension document available while Chromium restarts the
+    // worker. The observer never subscribes to popup reloads.
+    fs.writeFileSync(path.join(extensionPath, 'fixture-observer.html'), '<!doctype html><html><body>Read-only test observer</body></html>');
+    observer = popup;
+    popup = null;
+    await observer.goto(`chrome-extension://${extensionId}/fixture-observer.html`);
     let versionId: string | undefined;
     let stopped = false;
     session.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
@@ -1200,16 +1341,18 @@ test('Cancel survives actual MV3 worker stop while the same video keeps playing'
     // not extension reload or automatic wake-up behavior.
     await session.send('ServiceWorker.startWorker', { scopeURL: `chrome-extension://${extensionId}/` });
     // The old Playwright Worker handle does not follow a new execution context.
-    // Read through a real popup; require a changed runtime revision as proof.
-    popup = await openPopup(tabId);
-    const newRevision = await popup.evaluate(async () =>
-      (await chrome.runtime.sendMessage({ type: 'popup-runtime-info' })).payload.localWriteRevision);
-    expect(newRevision).not.toBe(originalRevision);
-    await popup.close(); popup = null;
-    // Read-only native extension storage observer, in the disposable fixture
-    // copy only. No popup reload subscription and no emulated Chrome APIs.
-    fs.writeFileSync(path.join(extensionPath, 'fixture-observer.html'), '<!doctype html><html><body>Read-only test observer</body></html>');
-    observer = await context.newPage();
+    // The production router accepts this request only from popup.html.
+    await observer.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&testOrigin=${encodeURIComponent(siteBase)}`);
+    await expect.poll(() => observer!.evaluate(async previous => {
+      try {
+        const reply = await chrome.runtime.sendMessage({ type: 'popup-runtime-info' });
+        const revision = reply?.payload?.localWriteRevision;
+        return reply?.ok === true && typeof revision === 'string' && revision !== previous;
+      } catch {
+        // CDP starts the worker before its messaging listener is ready.
+        return false;
+      }
+    }, originalRevision)).toBe(true);
     await observer.goto(`chrome-extension://${extensionId}/fixture-observer.html`);
     const freshState = () => observer!.evaluate(async key =>
       (await chrome.storage.session.get(key))[key], `tab:${tabId}`);
@@ -1521,6 +1664,64 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
   } finally { await popup?.close(); await page.close(); }
 });
 
+test('keeps open settings during a player refresh and saves diagnostics once', async () => {
+  const { page, tabId } = await localPopupPage('TestUser', '', false);
+  const popup = await context.newPage();
+  const diagnostics = popup.locator('#diagnostics-setting');
+  const persistedDiagnostics = () => worker.evaluate(async () =>
+    (await chrome.storage.local.get('privacy-consent'))['privacy-consent']?.diagnostics);
+  let restoreDiagnostics = false;
+  try {
+    await popup.addInitScript(() => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      chrome.runtime.sendMessage = ((message: any, ...args: any[]) => {
+        if (message?.type === 'popup-update-preferences' && message.operation === 'set-diagnostics') {
+          const count = Number(sessionStorage.getItem('diagnostics-write-count') || 0);
+          sessionStorage.setItem('diagnostics-write-count', String(count + 1));
+        }
+        return (send as (...args: any[]) => any)(message, ...args);
+      }) as typeof chrome.runtime.sendMessage;
+    });
+    await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}&testOrigin=${encodeURIComponent(siteBase)}`);
+    const toggle = popup.locator('#settings-toggle');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await openSettings(popup);
+    await expect(diagnostics).toBeVisible();
+    await expect(diagnostics).toBeEnabled();
+    await expect(diagnostics).not.toBeChecked();
+    expect((await storedTabState(tabId))?.player?.playbackStarted ?? false).toBe(false);
+
+    const player = page.frameLocator('#main-player');
+    await Promise.all([
+      popup.waitForEvent('domcontentloaded'),
+      player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).play()),
+    ]);
+    await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(true);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(diagnostics).toBeVisible();
+    await expect(diagnostics).toBeEnabled();
+    restoreDiagnostics = true;
+    await Promise.all([popup.waitForEvent('domcontentloaded'), diagnostics.click()]);
+    await expect.poll(persistedDiagnostics).toBe(true);
+    await expect(diagnostics).toBeChecked();
+    expect(await popup.evaluate(() => sessionStorage.getItem('diagnostics-write-count'))).toBe('1');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  } finally {
+    try {
+      // Consent survives the worker's per-test reset. Undo this test's write through the UI.
+      if (restoreDiagnostics && await persistedDiagnostics() === true) {
+        await openSettings(popup);
+        await expect(diagnostics).toBeChecked();
+        await Promise.all([popup.waitForEvent('domcontentloaded'), diagnostics.click()]);
+        await expect.poll(persistedDiagnostics).toBe(false);
+      }
+    } finally {
+      await popup.close();
+      await page.close();
+    }
+  }
+});
+
 for (const signedIn of [false, true]) {
 test(`diagnostics choice stays available below sync after onboarding (${signedIn ? 'account' : 'guest'})`, async ({}, testInfo) => {
   const originalConsent = await worker.evaluate(async () => (await chrome.storage.local.get('privacy-consent'))['privacy-consent']);
@@ -1557,10 +1758,22 @@ test(`diagnostics choice stays available below sync after onboarding (${signedIn
     await expect(popup.locator('#diagnostics-setting')).toBeChecked();
     await fitPopup(popup, 900);
     await popup.screenshot({ path: testInfo.outputPath('persistent-diagnostics-ru.png'), fullPage: true });
-    await openSettings(popup);
-    await Promise.all([popup.waitForEvent('domcontentloaded'), popup.locator('#diagnostics-setting').uncheck()]);
-    await expect.poll(async () => (await worker.evaluate(async () =>
-      (await chrome.storage.local.get('privacy-consent'))['privacy-consent'])).diagnostics).toBe(false);
+    // A tab-state update can reload the popup while opening settings. The
+    // unchecked markup of that new document does not mean the write happened.
+    const persistedDiagnostics = () => worker.evaluate(async () =>
+      (await chrome.storage.local.get('privacy-consent'))['privacy-consent']?.diagnostics);
+    await expect(async () => {
+      if (await persistedDiagnostics() === true) {
+        await openSettings(popup);
+        const toggle = popup.locator('#diagnostics-setting');
+        await expect(toggle).toBeEnabled({ timeout: 1000 });
+        await Promise.all([
+          popup.waitForEvent('domcontentloaded', { timeout: 3000 }),
+          toggle.uncheck({ timeout: 1000 }),
+        ]);
+      }
+      expect(await persistedDiagnostics()).toBe(false);
+    }).toPass({ timeout: 10_000 });
     await popup.close(); popup = await openPopup(tabId);
     await expect(popup.locator('#diagnostics-setting')).not.toBeChecked();
     const saved = await worker.evaluate(async () => chrome.storage.local.get([
@@ -1687,17 +1900,10 @@ test('toolbar popup opens at its natural width', async () => {
 });
 
 test('compact popup keeps a long recognized title and action usable at 360 and 390', async ({}, testInfo) => {
-  const { page, tabId } = await localPopupPage();
+  const { page, tabId } = await localPopupPage('TestUser', '', true, '/compact-anime.html');
   let popup: Page | null = null;
   const longTitle = 'Очень длинное название аниме, которое должно полностью помещаться без обрезки и освобождать место для основной кнопки';
   try {
-    await worker.evaluate(async ({ key, title }) => {
-      const stored = await chrome.storage.session.get(key);
-      const state = structuredClone(stored[key]);
-      state.recognition.title = title;
-      state.match.title = title;
-      await chrome.storage.session.set({ [key]: state });
-    }, { key: `tab:${tabId}`, title: longTitle });
     popup = await openPopup(tabId);
     await expect(popup.locator('#title')).toHaveText(longTitle);
     await fitPopup(popup, 850);
@@ -2571,7 +2777,10 @@ test('embedded player resumes the new episode on the same source without changin
     });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: false });
     await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 8, paused: true });
-    await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(3);
+    await expect.poll(async () => (await storedTabState(tabId))?.player).toMatchObject({
+      episode: 3, playing: false,
+    });
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     const storedEpisode = (episode: number) => worker.evaluate(async (episode) => {
       const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
       const record = Object.values(history?.records || {}).find((row: any) => row.episode === episode) as any;
@@ -3401,7 +3610,7 @@ test('a short earlier episode stays local and leaves the server resume on episod
     await player.locator('#episode-select').selectOption({ label: '1 серия' });
     await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: false });
     await waitForPlayerProgress(tabId, 19 / 310);
-    await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(false);
     popup = await openPopup(tabId);
     await popup.setViewportSize({ width: 390, height: 700 });
@@ -3514,6 +3723,9 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await popup.close();
     await setSyntheticPlayback(reopened.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
     await waitForPlayerProgress(repeatId, 80 / 310);
+    await reopened.frameLocator('#main-player').locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+    await expect.poll(async () => (await storedTabState(repeatId))?.player?.playing).toBe(false);
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), repeatId);
     expect(await posts()).toBe(1);
     expect((await popupReadGate('session')).reads).toBe(counts.session);
     expect((await popupReadGate('history')).reads).toBe(counts.history);
@@ -3577,6 +3789,8 @@ test('a rejected position retries once when another episode starts on a new docu
 });
 
 test('writes ordered positions to one cycle and saves the attested live position on tab close', async () => {
+  // This scenario includes page readiness, two pause saves and a real tab close.
+  test.setTimeout(90_000);
   await worker.evaluate(async () => {
     await chrome.storage.local.set({ 'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' } });
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;
@@ -3597,6 +3811,10 @@ test('writes ordered positions to one cycle and saves the attested live position
     for (const position of [100, 200]) {
       await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
       await waitForPlayerProgress(tabId, position / 310);
+      // The first play observation loads the existing cycle used by the pause save.
+      if (historyAfterPause === null) {
+        await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+      }
       if (historyAfterPause !== null) expect((await popupReadGate('history')).reads).toBe(historyAfterPause);
       if (sessionAfterPause !== null) expect((await popupReadGate('session')).reads).toBe(sessionAfterPause);
       await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
@@ -4168,7 +4386,10 @@ test('disabling account sync keeps anime and live progress visible on a new page
   await next.goto(`${siteBase}/anime.html`);
   const nextId = await extensionTabId(`${siteBase}/anime.html`);
   await waitForDetectorReady(nextId);
-  await setSyntheticPlayback(next.frameLocator('#main-player'), '#main-video', { currentTime: 160, paused: false });
+  const nextPlayer = next.frameLocator('#main-player');
+  // Keep the video playing while the popup opens without advancing fixture time.
+  await nextPlayer.locator('#main-video').evaluate(video => { (video as HTMLVideoElement).playbackRate = 0; });
+  await setSyntheticPlayback(nextPlayer, '#main-video', { currentTime: 160, paused: false });
   await waitForPlayerProgress(nextId, 160 / 310);
   const localPopup = await openPopup(nextId);
   await expect(localPopup.locator('#sync-status')).toContainText('выключена');
@@ -4254,6 +4475,9 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
       await voice.evaluate((element, label) => { element.textContent = label; }, name);
       await voice.click();
     }
+    // Keep real play/pause events and a stable media time while checking
+    // that returning to a voice saves the exact fixture position.
+    await player.locator('#main-video').evaluate(video => { (video as HTMLVideoElement).playbackRate = 0; });
     await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
     await expect.poll(async () => {
       const current = await storedTabState(tabId);

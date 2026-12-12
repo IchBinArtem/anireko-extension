@@ -7,33 +7,146 @@ const test = require('node:test');
 const root = path.join(__dirname, '..');
 const base = 'https://dreamerscast.com/home/release/621-test';
 
-function sensor(hasNavigation = true) {
+function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = '', playerWidth = 800 } = {}) {
   const listeners = new Map(), navigation = new Map(), windowListeners = new Map(), sent = [];
+  const frameListeners = new Map();
+  const frame = {
+    src: 'https://player.example/embed', contentWindow: {},
+    contentDocument: { URL: 'https://player.example/embed' },
+    closest: () => null,
+    getRootNode: () => document,
+    addEventListener(type, fn) { frameListeners.set(type, fn); },
+    getBoundingClientRect: () => ({width:playerWidth,height:450}),
+  };
   let label = 'Серия 1';
   const video = {tagName:'VIDEO', isConnected:true, src:'blob:one', currentSrc:'blob:one', readyState:4,
     currentTime:20, duration:1000, paused:false, ended:false, seeking:false, muted:false, volume:1,
     playbackRate:1, hidden:false, closest:() => ({}), getBoundingClientRect:() => ({width:800,height:450}), addEventListener() {}};
-  const document = {documentElement:{}, title:'', readyState:'complete',
+  let hints = 0, dismissedHints = 0;
+  const document = {documentElement:{ append() { hints++; } }, title, readyState:'complete',
+    createElement() {
+      return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {}, remove() { dismissedHints++; } };
+    },
+    removeEventListener() {},
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type,list); },
-    querySelectorAll(selector) { if (selector === '#player video' || selector === 'video') return [video];
+    querySelectorAll(selector) { if (selector === 'main h1, article h1' && heading) return [{ textContent: heading, closest: () => null }];
+      if (selector === 'iframe' || selector === 'video, iframe') return [frame];
+      if (selector === '#player video' || selector === 'video') return [video];
       if (selector === '#player .pjs-player-active-pl') return [{textContent:label}]; return []; },
-    querySelector(selector) { return selector === '#player video' || selector === 'video' ? video : null; }};
+    querySelector(selector) {
+      if (selector.startsWith('video, iframe,')) return frame;
+      return selector === '#player video' || selector === 'video' ? video : null;
+    }};
   const window = {addEventListener(type, fn) { windowListeners.set(type, fn); }};
   if (hasNavigation) window.navigation={addEventListener(type, fn) { navigation.set(type,fn); }};
   window.top = window;
-  const context = vm.createContext({document,window,location:new URL(base),
-    chrome:{runtime:{id:'extension',onMessage:{addListener() {}},sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
+  let intervalStarts = 0;
+  const context = vm.createContext({document,window,location:new URL(pageUrl), crypto: {},
+    chrome:{i18n:{getMessage: key => key},runtime:{id:'extension',
+      onMessage:{addListener(fn) { windowListeners.set('extension-message', fn); }},
+      sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
     getComputedStyle:() => ({display:'block',visibility:'visible',opacity:'1'}),
     MutationObserver:class {observe() {} disconnect() {}}, Element:class {}, Node:{ELEMENT_NODE:1},
-    setTimeout() {}, setInterval() {return 1;}, clearInterval() {}, queueMicrotask(fn) {fn();}, URL});
+    setTimeout() {}, clearTimeout() {}, requestAnimationFrame() {},
+    setInterval() {return ++intervalStarts;}, clearInterval() {}, queueMicrotask(fn) {fn();}, URL});
   for (const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
-  return {sent, video, setLabel(value) {label=value;},
+  return {sent, video, frame, get intervalStarts() { return intervalStarts; }, setLabel(value) {label=value;},
+    captureHint(accountBacked = false, userId) {
+      let status;
+      windowListeners.get('extension-message')({ type: 'anireko-detector-status' }, null, value => { status = value; });
+      const { documentToken, resumeRoute } = status || sent.find(message => message.documentToken);
+      return () => {
+        windowListeners.get('extension-message')({ type: 'anireko-resume-hint',
+          documentToken, resumeRoute, position: 300, accountBacked, userId });
+        return hints;
+      };
+    },
+    showHint(accountBacked = false) { return this.captureHint(accountBacked)(); },
+    dismissHint(userId) {
+      const { documentToken } = sent.find(message => message.documentToken);
+      windowListeners.get('extension-message')({ type: 'anireko-dismiss-resume-hint', documentToken, userId });
+      return dismissedHints;
+    },
+    relay(origin, episode, type = 'episodeChange') {
+      windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
+    },
+    reloadFrame() { frameListeners.get('load')?.(); },
     episode(value) { for (const fn of listeners.get('anireko-dreamcast-prototype') || []) fn({detail:JSON.stringify({episode:value})}); },
     navigate(url) {context.location=new URL(url); if (hasNavigation) navigation.get('currententrychange')({isTrusted:true});
       else windowListeners.get('popstate')();},
     last() {return sent.filter(m => m.type === 'player-progress').at(-1);}};
 }
+
+test('a same-document load preserves an explicit iframe episode, but a new document starts fresh', () => {
+  const f = sensor();
+  const episodes = () => f.sent.filter((message) => message.sourceKind === 'player-message').map(message => message.episode);
+  f.relay('https://player.example', 6);
+  f.reloadFrame();
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  f.frame.contentDocument = { URL: f.frame.src };
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  f.relay('https://player.example', 2);
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  assert.deepEqual(episodes(), [6, 7, 2, 3]);
+});
+
+test('opaque iframe messages can set an absolute episode but cannot reuse an unverified baseline', () => {
+  const f = sensor();
+  f.frame.contentDocument = null;
+  f.relay('https://player.example', 6);
+  f.relay('https://player.example', undefined, 'nextEpisode');
+  assert.deepEqual(f.sent.filter(message => message.sourceKind === 'player-message').map(message => message.episode), [6]);
+});
+
+test('resume hints reset on SPA navigation and stay suppressed after a hash-only change', async () => {
+  const f = sensor();
+  assert.equal(await f.showHint(), 1);
+  f.navigate(`${base}#chapter`);
+  assert.equal(await f.showHint(), 1);
+  f.navigate(`${base}?episode=2`);
+  assert.equal(await f.showHint(), 2);
+});
+
+test('account transition removes an account hint but keeps a browser-only hint', async () => {
+  const account = sensor();
+  assert.equal(await account.showHint(true), 1);
+  assert.equal(account.dismissHint(), 1);
+  const local = sensor();
+  assert.equal(await local.showHint(), 1);
+  assert.equal(local.dismissHint(), 0);
+});
+
+test('a generic episode URL with a small iframe does not start frame polling', () => {
+  const unrelated = sensor(true, {
+    pageUrl: 'https://news.example/episode-9',
+    title: 'Local news',
+    playerWidth: 180,
+  });
+  assert.equal(unrelated.intervalStarts, 0);
+  const anime = sensor(true, {
+    pageUrl: 'https://example.test/release',
+    title: 'Streaming service',
+    heading: 'Anime Title',
+  });
+  assert.equal(anime.intervalStarts, 1);
+});
+
+test('non-Kodik relay checks the frame origin and document without changing the top episode', () => {
+  const f = sensor();
+  f.episode(1);
+  const relays = () => f.sent.filter((message) => message.sourceKind === 'player-message');
+  f.relay('https://other.example', 5);
+  assert.equal(relays().length, 0);
+  f.frame.contentDocument = { URL: 'https://player.example/other' };
+  f.relay('https://player.example', 5);
+  assert.equal(relays().length, 0);
+  f.frame.contentDocument = { URL: f.frame.src };
+  f.relay('https://player.example', 5);
+  assert.equal(relays().at(-1)?.episode, 5);
+  f.navigate(`${base}#chapter`);
+  assert.equal(f.last().episode, 1);
+});
 
 test('isolated detector preserves valid proof only across fragment navigation', () => {
   const f=sensor(); f.episode(1); assert.equal(f.last().episode,1);
@@ -170,3 +283,28 @@ for(const mode of ['missing','ambiguous','replacement']) {
     const count=f.messages().length;f.old.emit('pause');f.accept();assert.equal(f.messages().length,count);
   });
 }
+
+test('SPA navigation removes the old account hint before a browser hint can replace it', async () => {
+  const f = sensor();
+  assert.equal(await f.showHint(true), 1);
+  f.navigate(`${base}?episode=2`);
+  assert.equal(await f.showHint(), 2);
+  assert.equal(f.dismissHint(), 1);
+});
+
+test('a late hint for the previous SPA route cannot occupy the new route', async () => {
+  const f = sensor();
+  const delayed = f.captureHint(true, 18);
+  f.navigate(`${base}?episode=2`);
+  assert.equal(delayed(), 0);
+  assert.equal(await f.showHint(), 1);
+});
+
+test('SPA navigation dismisses a browser hint without making it account-revocable', () => {
+  const local = sensor();
+  assert.equal(local.showHint(), 1);
+  assert.equal(local.dismissHint(18), 0);
+  local.navigate(`${base}?episode=2`);
+  assert.equal(local.dismissHint(18), 1);
+  assert.equal(local.showHint(), 2);
+});

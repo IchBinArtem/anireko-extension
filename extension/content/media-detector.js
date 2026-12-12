@@ -13,6 +13,7 @@
   let nextVideoId = 1;
   let lastEpisode = null;
   let eventEpisode = null;
+  const relayedEpisodes = new WeakMap();
   let lastVoice = '';
   let metadataSignature = '';
   let observedUrl = '';
@@ -31,13 +32,27 @@
   const documentToken = globalThis.__anirekoDocumentToken ||= globalThis.crypto?.randomUUID?.()
     || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 
+  let resumeRoute = 0;
+  let resumeRouteUrl = location.href.split('#', 1)[0];
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'anireko-detector-status') {
-      if (extensionContextAlive) sendResponse({ ok: true, documentUrl: location.href, documentToken });
+      if (extensionContextAlive) {
+        refreshResumeRoute();
+        sendResponse({ ok: true, documentUrl: location.href, documentToken, resumeRoute });
+      }
+      return;
+    }
+    if (message?.type === 'anireko-dismiss-resume-hint') {
+      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
+        revokeResumeHint?.(message.userId);
+      }
       return;
     }
     if (message?.type === 'anireko-resume-hint') {
-      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) showResumeHint(message);
+      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
+        refreshResumeRoute();
+        if (message.resumeRoute === resumeRoute) showResumeHint(message);
+      }
       return;
     }
     if (message?.type !== 'anireko-disable-detector') return;
@@ -50,6 +65,15 @@
   // the close button or as soon as a video starts. Closed shadow DOM keeps the
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
+  let revokeResumeHint = null;
+  function refreshResumeRoute() {
+    const route = location.href.split('#', 1)[0];
+    if (route === resumeRouteUrl) return;
+    resumeRouteUrl = route;
+    resumeRoute++;
+    revokeResumeHint?.(undefined, true);
+    resumeHintShown = false;
+  }
   function showResumeHint(hint) {
     if (resumeHintShown || !document.documentElement) return;
     resumeHintShown = true;
@@ -134,11 +158,21 @@
     }
     root.append(style, card);
     let timer = null;
+    const dismiss = () => {
+      clearTimeout(timer);
+      document.removeEventListener('play', onPlay, true);
+      host.remove();
+      if (revokeResumeHint === revoke) revokeResumeHint = null;
+    };
+    const revoke = (userId, navigation = false) => {
+      if (navigation || (hint.accountBacked === true && (userId === undefined || userId === hint.userId))) dismiss();
+    };
+    revokeResumeHint = revoke;
     const remove = () => {
       clearTimeout(timer);
       document.removeEventListener('play', onPlay, true);
       card.classList.remove('shown');
-      setTimeout(() => host.remove(), 220);
+      setTimeout(dismiss, 220);
     };
     const onPlay = () => remove();
     const schedule = () => { clearTimeout(timer); timer = setTimeout(remove, 8000); };
@@ -236,17 +270,11 @@
     // Player containers count too: animevost-style pages ship empty
     // `<div id="player">` shells and build the actual video/iframe with JS
     // much later (or on click) — recognition must not wait for that.
-    if (document.querySelector(
-      'video, iframe, [id*="player" i], [class*="player" i]'
-    )) return true;
-    let scanned = 0;
-    for (const element of document.querySelectorAll('*')) {
-      if (++scanned > 4000) break;
-      if (element.tagName.includes('-') && /player|video/iu.test(element.tagName)) return true;
-      const shadow = shadowRootOf(element);
-      if (shadow && shadow.querySelector('video, iframe')) return true;
-    }
-    return false;
+    if (document.querySelector('#player, #player_kodik, #main-player:not(iframe), .video-js, .plyr, .jwplayer')) return true;
+    return deepQueryAll('video, iframe').some((element) => {
+      const { width, height } = element.getBoundingClientRect();
+      return width >= 240 && height >= 135 && isLocallyVisible(element);
+    });
   }
 
   function isPlayerInteractionTarget(target) {
@@ -352,18 +380,16 @@
     const selects = Array.from(document.querySelectorAll('select'));
     for (const select of selects) {
       const selected = select.selectedOptions?.[0]?.textContent || '';
-      if (recognitionApi.hasEpisodeMarker(selected)) {
-        return recognitionApi.parseEpisode([selected]);
-      }
+      const episode = recognitionApi.parseEpisode([selected]);
+      if (episode !== null) return episode;
     }
     const selectedLabels = document.querySelectorAll(
       '[class*="series"] .selected, [class*="episode"] .selected, ' +
       '[class*="series"] [class*="select-button"], [class*="episode"] [class*="select-button"]'
     );
     for (const label of selectedLabels) {
-      if (recognitionApi.hasEpisodeMarker(label.textContent || '')) {
-        return recognitionApi.parseEpisode([label.textContent]);
-      }
+      const episode = recognitionApi.parseEpisode([label.textContent]);
+      if (episode !== null) return episode;
     }
     // Some cross-origin HTML5 players expose the selected episode only in
     // their own document URL. This fallback is enabled exclusively while an
@@ -720,18 +746,26 @@
       reportFrameVisibility();
       return;
     }
-    const currentEpisode = eventEpisode ?? episodeFromPlayerAttributes();
+    const src = fromPlayerFrame.src;
+    if (!URL.canParse(src)) return;
+    const declaredUrl = new URL(src);
+    if (!['http:', 'https:'].includes(declaredUrl.protocol) || event.origin !== declaredUrl.origin) return;
+    const sourceDocument = fromPlayerFrame.contentDocument;
+    if (sourceDocument && sourceDocument.URL.split('#', 1)[0] !== declaredUrl.href.split('#', 1)[0]) return;
+    // Opaque frames can report an explicit episode. Relative messages need
+    // a baseline tied to a document we can identify across messages.
+    const currentEpisode = sourceDocument
+      ? relayedEpisodes.get(sourceDocument) ?? recognitionApi.episodeFromPlayerUrl(sourceDocument.URL)
+      : null;
     const episode = recognitionApi.episodeFromPlayerMessage(payload, currentEpisode);
     if (episode === null) return;
-    eventEpisode = episode;
-    lastEpisode = episode;
-    invalidateEpisodeAttrCache();
+    if (sourceDocument) relayedEpisodes.set(sourceDocument, episode);
     safeSendMessage({
       type: 'episode-observed',
       episode,
       authoritative: true,
       sourceKind: 'player-message',
-      sourceFrameUrl: fromPlayerFrame.src,
+      sourceFrameUrl: src,
       url: location.href,
       observedAt: Date.now()
     }).catch(() => {});
@@ -773,20 +807,24 @@
       document.querySelector('meta[property="og:type"]')?.content || ''
     ].join(' ');
     const hasAnimeSignal = /(?<![a-zа-яё])(?:аниме|anime)(?![a-zа-яё])/iu.test(haystack)
-      || recognitionApi.hasEpisodeMarker(haystack);
+      || recognitionApi.hasEpisodeMarker(title + ' ' + document.title);
     return (hasAnimeSignal || isDreamCastRelease()) && hasPlayerElement();
   }
 
-  function reportTopMetadata() {
-    if (window !== window.top) return;
+  function topPageTitle() {
     const primaryHeadings = [...document.querySelectorAll('main h1, article h1')]
       .map((element) => element.textContent || '');
     const ogTitle = document.querySelector('meta[property="og:title"]')?.content || '';
-    const title = recognitionApi.choosePageTitle({
+    return recognitionApi.choosePageTitle({
       primaryHeadings,
       ogTitle,
       documentTitle: document.title
     });
+  }
+
+  function reportTopMetadata() {
+    if (window !== window.top) return;
+    const title = topPageTitle();
     if (!title || !likelyAnimePage(title)) return;
     const alternativeTitles = recognitionApi.currentTitleAlternatives(document, title);
     const signature = JSON.stringify([location.href, title, alternativeTitles]);
@@ -819,8 +857,12 @@
         }
       }));
     const ownsVideo = Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
-    if (!frameVisibilityTimer && (frames.length > 0 || ownsVideo)) {
+    const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle()) : ownsVideo;
+    if (!frameVisibilityTimer && shouldPoll) {
       frameVisibilityTimer = setInterval(reportFrameVisibility, 5000);
+    } else if (frameVisibilityTimer && !shouldPoll) {
+      clearInterval(frameVisibilityTimer);
+      frameVisibilityTimer = null;
     }
     safeSendMessage({
       type: 'frame-visibility',
@@ -882,6 +924,7 @@
   function handleUrlChangeIfAny() {
     if (supportsNavigation && location.href.split('#', 1)[0] !== initialDreamCastUrl) dreamCastNavigatedAway = true;
     if (location.href === observedUrl) return;
+    refreshResumeRoute();
     if (!supportsNavigation || dreamCastNavigatedAway) dreamCastProof = null;
     lastEpisode = null;
     eventEpisode = null;

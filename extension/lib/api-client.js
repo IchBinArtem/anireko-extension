@@ -1,5 +1,4 @@
 (function initApiClient(global) {
-  const STATUS_VALUES = new Set(['watching', 'completed']);
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const TOKEN = /^[0-9a-f]{64}$/;
   const historyInt = (value, max = 2147483647, min = 1) => Number.isSafeInteger(value) && value >= min && value <= max;
@@ -206,60 +205,6 @@
           if (animeId === null) throw new Error('payload_invalid');
           path = `/api/anime/${animeId}/match`;
           init.headers = { 'Accept-Language': 'ru' };
-          break;
-        }
-        case 'status-get': {
-          const animeId = positiveInt(input.animeId);
-          if (animeId === null) throw new Error('payload_invalid');
-          path = `/api/anime/status.php?anime_id=${animeId}`;
-          break;
-        }
-        case 'status-write': {
-          const animeId = positiveInt(input.animeId);
-          const expectedUserId = positiveInt(input.expectedUserId);
-          if (animeId === null || expectedUserId === null || !STATUS_VALUES.has(input.status)) {
-            throw new Error('payload_invalid');
-          }
-          path = '/api/anime/status.php';
-          init = {
-            ...init,
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              anime_id: animeId,
-              status: input.status,
-              expected_user_id: expectedUserId,
-            }),
-          };
-          break;
-        }
-        case 'progress-write': {
-          const animeId = positiveInt(input.animeId);
-          const expectedUserId = positiveInt(input.expectedUserId);
-          const episode = input.episode == null ? null : positiveInt(input.episode);
-          const position = Number(input.positionSec);
-          const duration = Number(input.durationSec);
-          const voice = String(input.voice || '').trim().slice(0, 100);
-          if (animeId === null || expectedUserId === null
-            || (input.episode != null && episode === null)
-            || !Number.isFinite(position) || position < 0
-            || !Number.isFinite(duration) || duration < 300) {
-            throw new Error('payload_invalid');
-          }
-          path = '/api/extension/progress.php';
-          init = {
-            ...init,
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              anime_id: animeId,
-              episode,
-              position_sec: Math.round(position),
-              duration_sec: Math.round(duration),
-              voice,
-              expected_user_id: expectedUserId,
-            }),
-          };
           break;
         }
         case 'progress-import': {

@@ -47,6 +47,17 @@ test('parses episode numbers from common label shapes', () => {
   assert.equal(recognition.parseEpisode(['ep. 5']), 5);
 });
 
+test('episode labels skip out-of-range values and preserve later valid evidence', () => {
+  assert.equal(recognition.parseEpisode(['Серия 0', '5001 серия', 'Episode 9999']), null);
+  assert.equal(recognition.parseEpisode(['Серия 0', '5001 серия', 'Episode 1']), 1);
+  assert.equal(recognition.parseEpisode(['Episode 9999 / Episode 8']), 8);
+  assert.equal(recognition.parseEpisode(['5000 серия']), 5000);
+  assert.equal(recognition.parseEpisode(['Серия 3', 'Серия 4']), 3);
+  assert.equal(recognition.episodeFromPlayerMessage({ type: 'episodeChange', data: {
+    episodeNumber: 'Episode 9999', episode: 5000,
+  } }), 5000);
+});
+
 test('parses live episode signals from player custom events', () => {
   assert.equal(recognition.episodeFromEventDetail({ episodeNumber: 8 }), 8);
   assert.equal(recognition.episodeFromEventDetail({ episode: { name: '12' } }), 12);

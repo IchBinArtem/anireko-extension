@@ -1,9 +1,9 @@
 (function initTrust(global) {
   const TOP_ONLY = new Set([
-    'scout-observed', 'page-observed', 'probe-update', 'recognition',
+    'page-observed', 'probe-update', 'recognition',
   ]);
   const ALLOWED_TYPES = new Set([
-    ...TOP_ONLY, 'detector-handshake', 'voice-change', 'episode-observed', 'player-progress',
+    ...TOP_ONLY, 'voice-change', 'episode-observed', 'player-progress',
     'player-interaction',
     'frame-visibility',
   ]);
@@ -179,12 +179,6 @@
       && (!Array.isArray(message.alternativeTitles) || message.alternativeTitles.length > 4
         || message.alternativeTitles.some((title) => typeof title !== 'string'
           || title.length < 2 || title.length > 180))) {
-      return { ok: false, reason: 'payload_invalid' };
-    }
-    if (message.type === 'scout-observed'
-      && (typeof message.url !== 'string' || message.url.length > 2000
-        || typeof message.title !== 'string' || message.title.length > 180
-        || !Array.isArray(message.frames) || message.frames.length > 40)) {
       return { ok: false, reason: 'payload_invalid' };
     }
     if (message.type === 'frame-visibility'

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
+const { webcrypto } = require('node:crypto');
 require('../lib/activity.js');
 const activity = globalThis.AniRekoActivity;
 
@@ -14,11 +15,12 @@ function deferred() {
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
 }
-function popup({ account, projection, syncReply, staleDocument = false, tasteUser = 18, tasteAnime = 1, tasteStatus = 'ok', tastePercent = 87, cooldownAt = 0,
+function popup({ account, projection, syncReply, confirm = () => false, staleDocument = false, tasteUser = 18, tasteAnime = 1, tasteStatus = 'ok', tastePercent = 87, cooldownAt = 0,
   recognitionTitle = 'Current anime', catalogTitle = 'Current anime', year = null, manual = false,
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
-  preferenceReply = null, privacyRead = null } = {}) {
+  preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
+  runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime' } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -34,11 +36,12 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
     if (!elements.has(id)) elements.set(id, element(id));
     return elements.get(id);
   };
-  const state = { navigationToken: staleDocument ? 'old' : 'current', pageUrl: 'https://example.test/anime',
+  const state = { navigationToken: staleDocument ? 'old' : 'current', pageUrl,
     recognition: { title: recognitionTitle, episode: 3 },
     match: { status: 'ok', exact: true, manual, animeId: 1, title: catalogTitle, year, slug: 'current-anime' },
     taste: { status: tasteStatus, userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: tastePercent, labelKey: 'likely' },
-    player: { player: 'html5', playbackStarted: true, playing: false, currentTime: 100,
+    resumeAtOpen,
+    player: { player: 'html5', playbackStarted: true, playing, currentTime: 100,
       duration: 1000, episode: 3, progress: .1 } };
   const calls = [];
   let popupReloads = 0;
@@ -48,9 +51,17 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
     'sync-account': { id: 18 }, 'resume-bulk': cachedBulk, 'resume-sync-at': cooldownAt, 'watch-history': { records: {
       'current anime::3': { animeId: 1, episode: 3, position: 60, lastWatchedAt: 1 },
     }, days: {} } };
+  const sessionValues = popupSession ?? new Map();
   const context = vm.createContext({
     URLSearchParams, navigator: { language: 'en' }, location: { search: '?tabId=1', reload() { popupReloads++; } },
-    window: { close() {} }, confirm: () => false, setTimeout: () => {},
+    crypto: popupSession ? webcrypto : undefined, TextEncoder,
+    sessionStorage: {
+      getItem: key => sessionValues.get(key) ?? null,
+      setItem: (key, value) => sessionValues.set(key, value),
+      removeItem: key => sessionValues.delete(key),
+    },
+    window: { close() {} }, confirm,
+    setTimeout: (callback, delay) => { if (delay === 100) queueMicrotask(callback); },
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
@@ -65,11 +76,14 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
         onChanged: { addListener(listener) { sessionListeners.push(listener); } } },
       runtime: { sendMessage: async message => {
         calls.push(message);
-        if (message.type === 'popup-runtime-info') return { ok: true,
-          payload: { siteBase: 'https://anireko.com', localWriteRevision: 'initial' } };
+        if (message.type === 'popup-runtime-info') {
+          const revision = runtimeRevision();
+          return revision ? { ok: true, payload: { siteBase: 'https://anireko.com', localWriteRevision: revision } }
+            : { ok: false, status: 503 };
+        }
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
-        if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply() : syncReply;
+        if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply(message) : syncReply;
         if (message.type === 'popup-progress-all') return typeof bulkReply === 'function' ? bulkReply() : bulkReply;
         if (message.type === 'popup-update-preferences' && message.operation === 'mark-resume-sync') {
           return { ok: true, payload: { localWriteRevision: 'initial' } };
@@ -85,8 +99,12 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
       if (change.newValue === undefined) delete stored[key]; else stored[key] = structuredClone(change.newValue);
     }
     for (const listener of sessionListeners) listener(changes, 'local');
+  }, publishSession(changes) {
+    for (const listener of sessionListeners) listener(changes, 'session');
+  }, publishPlayer(fields) {
+    for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, ...fields } } } }, 'session');
   }, publishProgress(progress) {
-    for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, progress } } } }, 'session');
+    this.publishPlayer({ progress });
   } };
 }
 
@@ -112,6 +130,44 @@ const authorized = id => ({ ok: true, payload: {
 const history = adopted => ({ ok: true, payload: {
   snapshot: { history_adopted: adopted, requested_anime_id: 1, readiness: 'ready',
     origins: [], foreground: { cycle_id: null } }, actions: [] } });
+
+test('player refresh restores settings once after the current account and route are confirmed', async () => {
+  const popupSession = new Map();
+  const account = authorized(18);
+  const initial = popup({ account, projection: history(true), popupSession });
+  await initial.done;
+  initial.get('settings-toggle').events.click();
+  initial.publishPlayer({ playing: true });
+  assert.equal(initial.popupReloads(), 1);
+  const [entry] = popupSession;
+  assert.ok(entry, 'the refresh uses the account revision returned after startup');
+  assert.doesNotMatch(entry[1], /example\.test/);
+
+  const requested = deferred();
+  const session = deferred();
+  const refreshed = popup({ account: () => { requested.resolve(); return session.promise; },
+    projection: history(true), popupSession, playing: true });
+  await requested.promise;
+  assert.equal(popupSession.size, 0, 'consume the marker before account I/O completes');
+  assert.equal(refreshed.get('settings-toggle').attributes['aria-expanded'], 'false');
+  session.resolve(account);
+  await refreshed.done;
+  assert.equal(refreshed.get('settings-toggle').attributes['aria-expanded'], 'true');
+
+  for (const options of [
+    { popupSession },
+    { popupSession: new Map([[entry[0], JSON.stringify({ ...JSON.parse(entry[1]), at: 0 })]]) },
+    { popupSession: new Map([entry]), staleDocument: true },
+    { popupSession: new Map([entry]), pageUrl: 'https://example.test/other-anime' },
+    { popupSession: new Map([entry]), account: { ok: true, payload: {
+      ...account.payload, user: { id: 19 }, localWriteRevision: 'changed-account',
+    } } },
+  ]) {
+    const reopened = popup({ account, projection: history(true), ...options });
+    await reopened.done;
+    assert.equal(reopened.get('settings-toggle').attributes['aria-expanded'], 'false');
+  }
+});
 
 test('diagnostics remains optional and available after onboarding even for a guest', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../popup.html'), 'utf8');
@@ -204,6 +260,34 @@ test('preference revocation hides rendered account cards and fences held cycle r
   assert.equal(ui.get('resume').textContent.includes('22:51'), false, 'late cycle endpoint is not rendered as local fallback');
   assert.equal(ui.get('resume-sync').disabled, true);
   assert.equal(ui.get('watch-current').textContent, '', 'late account response is not published');
+});
+
+test('turning sync off during playback restores the browser resume point and leaves the toggle available', async () => {
+  let revision = 'initial';
+  let closedBarrier = false;
+  const ui = popup({ account: authorized(18), projection: currentCycleHistory(), playing: true,
+    resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 1371, episode: 1, userId: 18 },
+    runtimeRevision: () => {
+      if (!closedBarrier) return revision;
+      closedBarrier = false;
+      return null;
+    },
+    preferenceReply: message => ({
+      ok: message.expectedRevision === revision,
+      payload: { localWriteRevision: revision },
+    }) });
+  await ui.done;
+  await tick();
+  revision = 'after-external-disable';
+  closedBarrier = true;
+  ui.publishLocal({ 'auto-mark': { oldValue: true, newValue: false } });
+  await tick();
+  assert.equal(ui.get('auto-mark').disabled, false);
+  assert.equal(ui.get('auto-mark').checked, false);
+  assert.equal(ui.get('sync-status-text').textContent, 'syncStatusOff');
+  assert.equal(ui.get('resume').textContent, 'episodeLabel:3 · 1:00');
+  await ui.get('sync-status-action').events.click();
+  assert.equal(ui.popupReloads(), 1);
 });
 
 test('preference change clears an already displayed account cycle and endpoint', async () => {
@@ -366,6 +450,40 @@ function currentCycleHistory() {
   } } };
 }
 
+test('popup reports independent import and live outcomes without repeating Sync', async () => {
+  for (const [syncReply, label] of [
+    [{ ok: true, payload: { progressSynced: true, legacyImport: { imported: true, failed: true } } }, 'syncFailed'],
+    [{ ok: false, status: 409, payload: { error: 'conflict', legacyImport: { imported: true, failed: false } } }, 'watchSaveConflict'],
+    [{ ok: true, status: 200, payload: { writeFailed: true, writeStatus: 409, legacyImport: { imported: true, failed: false } } }, 'syncFailed'],
+    [{ ok: true, payload: { progressSynced: false, legacyImport: { imported: true, failed: false } } }, 'syncUpdated'],
+  ]) {
+    const ui = popup({ account: authorized(18), projection: currentCycleHistory(), syncReply });
+    await ui.done; await tick();
+    await ui.get('resume-sync').events.click();
+    assert.equal(ui.get('resume-sync').textContent, label);
+    assert.equal(ui.calls.filter(call => call.type === 'popup-sync-current').length, 1);
+  }
+});
+
+test('a failed import still allows confirmation of the independent current Sync', async () => {
+  for (const accepted of [true, false]) {
+    let confirmations = 0;
+    const ui = popup({
+      account: authorized(18), projection: currentCycleHistory(),
+      confirm: () => { confirmations++; return accepted; },
+      syncReply: message => message.confirmLegacyHistory
+        ? { ok: true, payload: { progressSynced: true } }
+        : { ok: true, payload: { confirmationRequired: true, legacyImport: { imported: true, failed: true } } },
+    });
+    await ui.done; await tick();
+    await ui.get('resume-sync').events.click();
+    assert.equal(confirmations, 1);
+    assert.deepEqual(ui.calls.filter(call => call.type === 'popup-sync-current').map(call => call.confirmLegacyHistory),
+      accepted ? [undefined, true] : [undefined]);
+    assert.equal(ui.get('resume-sync').textContent, 'syncFailed');
+  }
+});
+
 test('full popup restores current resume after every no-write Sync terminal path by a fresh read', async () => {
   for (const syncReply of [
     { ok: true, payload: { progressSynced: false, statusSynced: false, writeFailed: false } },
@@ -417,4 +535,90 @@ test('unavailable cycle history can display authorized cached account progress',
   assert.match(ui.get('resume').children.at(-1).textContent, /AnimeVost/);
   assert.doesNotMatch(ui.get('resume').children.at(-1).textContent, /resumeLocalOnly/);
   assert.ok(ui.calls.filter(call => call.type === 'popup-progress-all').every(call => call.purpose === 'activity'));
+});
+
+test('explicit history denial clears account resume already at open but keeps browser history', async () => {
+  const ui = popup({ account: authorized(18), playing: true,
+    resumeAtOpen: { navigationToken: 'current', animeId: 1, position: 150, episode: 2,
+      userId: 18, voice: 'Account A voice' },
+    projection: { ok: false, status: 401, payload: { error: 'history_auth_denied' } },
+  });
+  await ui.done;
+  await tick();
+  assert.equal(ui.get('resume').textContent.includes('Account A voice'), false);
+  assert.match(ui.get('resume').textContent, /1:00/u);
+  assert.equal(ui.get('account-chip').hidden, true);
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('taste-match').hidden, true);
+  assert.equal(ui.get('taste-match').children.length, 0);
+  assert.equal(ui.get('resume-sync').disabled, true);
+});
+
+test('startup discards a prepared account reply after an earlier session removal event', async () => {
+  const started = deferred(), held = deferred();
+  let requests = 0;
+  const ui = popup({ account: () => {
+    if (++requests > 1) return { ok: false, status: 401, payload: { localWriteRevision: 'guest' } };
+    started.resolve();
+    return held.promise;
+  }, projection: history(true), playing: true,
+  resumeAtOpen: { userId: 18, animeId: 1, navigationToken: 'current', position: 240 } });
+  await started.promise;
+  ui.publishSession({ 'popup-session-info-v1': { oldValue: { user: { id: 18 } } } });
+  held.resolve(authorized(18));
+  await ui.done;
+  assert.equal(requests, 2);
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('taste-match').hidden, true);
+  assert.equal(ui.get('resume-sync').disabled, true);
+  assert.equal(ui.calls.some(call => call.type === 'popup-watch-history'), false);
+});
+
+test('stale history revision clears account UI and refreshes the local control revision', async () => {
+  const ui = popup({ account: authorized(18), playing: true, runtimeRevision: () => 'current-local',
+    projection: { ok: false, status: 409, payload: { error: 'write_binding_changed' } } });
+  await ui.done;
+  await tick();
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('taste-match').hidden, true);
+  assert.equal(ui.get('resume-sync').disabled, true);
+  assert.equal(ui.get('delete-local-data').disabled, false);
+  const revisions = ui.calls.filter(call => call.type === 'popup-runtime-info');
+  assert.equal(revisions.length, 2);
+  assert.equal(revisions[1].expectedRevision, undefined);
+});
+
+test('a second startup session transition refreshes the unbound local revision', async () => {
+  const reads = [deferred(), deferred()];
+  const started = [deferred(), deferred()];
+  let sessions = 0, runtime = 0;
+  const ui = popup({ account: () => {
+    const n = sessions++;
+    started[n].resolve();
+    return reads[n].promise;
+  }, runtimeRevision: () => ++runtime === 1 ? 'before' : 'latest',
+  preferenceReply: message => ({ ok: message.expectedRevision === 'latest', payload: { localWriteRevision: 'latest' } }) });
+  for (let i = 0; i < 2; i++) {
+    await started[i].promise;
+    ui.publishSession({ 'popup-session-info-v1': { oldValue: { user: { id: 18 + i } } } });
+    reads[i].resolve(authorized(18 + i));
+  }
+  await ui.done;
+  assert.equal(ui.get('account-chip-name').textContent, '');
+  assert.equal(ui.get('resume-sync').disabled, true);
+  await ui.get('resume-hint-setting').events.change();
+  const write = ui.calls.find(call => call.operation === 'set-resume-hint');
+  assert.equal(write.expectedRevision, 'latest');
+  assert.equal(ui.calls.filter(call => call.type === 'popup-runtime-info').at(-1).expectedRevision, undefined);
+});
+
+test('failed startup account read leaves revision-bound browser settings available', async () => {
+  let runtime = 0;
+  const ui = popup({ account: () => { throw new Error('port_closed'); },
+    runtimeRevision: () => ++runtime === 1 ? 'before' : 'latest',
+    preferenceReply: message => ({ ok: message.expectedRevision === 'latest', payload: { localWriteRevision: 'latest' } }) });
+  await ui.done;
+  assert.equal(ui.get('auto-mark').disabled, true);
+  await ui.get('resume-hint-setting').events.change();
+  assert.equal(ui.calls.find(call => call.operation === 'set-resume-hint').expectedRevision, 'latest');
 });
