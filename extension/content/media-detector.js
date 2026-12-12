@@ -471,14 +471,11 @@
     if (changedOnSameSource && video.currentTime > 1) {
       if (reason === 'seeking') runtime.deferredSeek = null;
       if (reason === 'seeked' && seek && !video.seeking && seekEpisode === selectedEpisode) {
-        runtime.deferredSeek = { episode, position: video.currentTime, source: video.srcObject, resumed: false };
+        runtime.deferredSeek = { episode, position: video.currentTime, source: video.srcObject };
       }
-      // The old stream can keep playing after a failed switch. Require a
-      // fresh play transition after seeked before trusting clock movement.
-      if (runtime.deferredSeek && reason === 'play' && !video.seeking) {
-        runtime.deferredSeek.resumed = true;
-      }
-      if (reason !== 'timeupdate' || !runtime.deferredSeek?.resumed || video.paused || video.seeking
+      // Playback may already be running. Only a tick beyond the latest
+      // completed seek can establish progress, never the destination tick.
+      if (reason !== 'timeupdate' || !runtime.deferredSeek || video.paused || video.seeking
         || runtime.seekFrom != null || video.currentTime <= runtime.deferredSeek.position + 0.05) return;
     }
     runtime.deferredSeek = null;

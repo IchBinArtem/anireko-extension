@@ -1923,9 +1923,9 @@ test('Kodik saves the previous position before a relayed episode switch', async 
     await expect.poll(() => worker.evaluate(async id =>
       (await chrome.storage.session.get(`tab-close-progress:${id}`))[`tab-close-progress:${id}`]?.request?.position_sec, tabId))
       .toBeGreaterThanOrEqual(210);
-    await video.locator('#nested-video').evaluate(() => {
-      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, 'http://127.0.0.2:4178');
-    });
+    await video.locator('#nested-video').evaluate((_, origin) => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+    }, `http://127.0.0.2:${fixturePort}`);
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(8);
     const remote = await (await fetch(apiBase + '/__test/cycle-history')).json();
     expect(remote.current.episode).toBe(7);
@@ -2674,6 +2674,26 @@ test('same-task episode selection before a seek waits for playback before saving
     await expect.poll(async () => (await storedTabState(tabId))?.player?.episode).toBe(5);
     await video.evaluate(element => (element as HTMLVideoElement).pause());
     await expect.poll(async () => (await positions())[1]).toBeGreaterThan(120);
+    expect((await positions())[0]).toBe(original);
+
+    // Neither an already playing video nor a repeated seek emits another play.
+    await video.evaluate(async element => {
+      const media = element as HTMLVideoElement;
+      await media.play();
+      const seek = (position: number) => new Promise<void>(resolve => {
+        media.addEventListener('seeked', () => resolve(), { once: true });
+        media.currentTime = position;
+      });
+      document.querySelector('button.chip--episode')!.textContent = 'Серия 7';
+      await seek(140);
+      await seek(150);
+    });
+    await expect.poll(async () => {
+      const player = (await storedTabState(tabId))?.player;
+      return player?.episode === 7 && player.currentTime > 150 && player.reason !== 'seeked';
+    }).toBe(true);
+    await video.evaluate(element => (element as HTMLVideoElement).pause());
+    await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
     expect((await positions())[0]).toBe(original);
   } finally {
     await page.close();
