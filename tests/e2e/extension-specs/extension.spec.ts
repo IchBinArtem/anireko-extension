@@ -2896,7 +2896,8 @@ for (const chip of ['removed', 'reverted', 'superseded', 'late']) {
   }
 }
 
-test('a zero-distance seek cannot establish a new episode and a reverted chip recovers', async () => {
+for (const playing of [false, true]) {
+test(`a zero-distance seek while ${playing ? 'playing' : 'paused'} cannot establish a new episode and a reverted chip recovers`, async () => {
   const page = await context.newPage();
   try {
     const url = `${siteBase}/shadow-anime.html`;
@@ -2915,14 +2916,20 @@ test('a zero-distance seek cannot establish a new episode and a reverted chip re
       return Object.fromEntries(Object.values(history?.records || {}).map((row: any) => [row.episode, row.position]));
     }, tabId);
     await expect.poll(async () => (await positions())[3]).toBeCloseTo(8, 0);
-    await video.evaluate(async element => {
+    await video.evaluate(async (element, running) => {
       const media = element as HTMLVideoElement;
+      if (running) {
+        await media.play();
+        const start = media.currentTime;
+        media.dispatchEvent(new Event('timeupdate'));
+        while (media.currentTime < start + 0.12) await new Promise(requestAnimationFrame);
+      }
       const finished = new Promise<void>(resolve => media.addEventListener('seeked', () => resolve(), { once: true }));
       document.querySelector('button.chip--episode')!.textContent = 'Серия 5';
       media.currentTime = media.currentTime;
       await finished;
       await media.play();
-    });
+    }, playing);
     await expect.poll(() => video.evaluate(element => (element as HTMLVideoElement).currentTime)).toBeGreaterThan(9);
     await video.evaluate(element => (element as HTMLVideoElement).pause());
     expect((await positions())[5]).toBeUndefined();
@@ -2941,6 +2948,8 @@ test('a zero-distance seek cannot establish a new episode and a reverted chip re
     await page.close();
   }
 });
+
+}
 
 test('same-task episode selection before a seek waits for playback before saving', async () => {
   const page = await context.newPage();
