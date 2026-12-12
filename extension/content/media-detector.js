@@ -503,7 +503,9 @@
     }
     if ((changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
       if (reason === 'seeked' && seek) {
-        const moved = Math.abs(seek.to - seek.from) > 0.05;
+        // A no-op seek can be ahead of the last playing timeupdate.
+        const delta = seek.to - seek.from;
+        const moved = delta < -0.05 || delta > runtime.seekDrift + 0.05;
         runtime.deferredSeek = {
           episode: moved && seekEpisode === selectedEpisode ? selectedEpisode : null,
           position: video.currentTime,
@@ -609,9 +611,6 @@
     connectedVideos.add(video);
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
-    ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange'].forEach((eventName) => {
-      video.addEventListener(eventName, () => reportPlayerState(video, eventName), { passive: true });
-    });
     video.addEventListener('emptied', () => {
       const runtime = videoRuntimeOf(video);
       runtime.seekFrom = null;
@@ -619,12 +618,27 @@
       runtime.deferredSeek = null;
       runtime.lastMediaTime = null;
     }, { passive: true });
+    const sampleClock = () => {
+      const runtime = videoRuntimeOf(video);
+      runtime.lastMediaTime = video.currentTime;
+      runtime.sampleAt = Date.now();
+      runtime.sampleRate = video.paused ? 0 : video.playbackRate;
+    };
+    for (const event of ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange']) {
+      video.addEventListener(event, () => {
+        if (['play', 'pause', 'ratechange'].includes(event) && !video.seeking && videoRuntimeOf(video).seekFrom == null) sampleClock();
+        reportPlayerState(video, event);
+      }, { passive: true });
+    }
     // Seek tracking: remember where playback was BEFORE the jump so the
     // background can log the skipped segment (from → to).
     video.addEventListener('seeking', () => {
       const runtime = videoRuntimeOf(video);
       if (runtime.seekFrom == null) {
         runtime.seekFrom = runtime.lastMediaTime ?? 0;
+        const rate = Math.max(0, runtime.sampleRate, video.paused ? 0 : video.playbackRate);
+        runtime.seekDrift = runtime.lastMediaTime == null ? Infinity
+          : Math.max(0, Date.now() - runtime.sampleAt) / 1000 * rate;
         runtime.seekEpisode = selectedEmbeddedEpisode();
       }
       reportPlayerState(video, 'seeking');
@@ -635,11 +649,11 @@
       const seekEpisode = runtime.seekEpisode ?? null;
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
-      runtime.lastMediaTime = video.currentTime;
+      sampleClock();
       reportPlayerState(video, 'seeked', from === null ? null : { from, to: video.currentTime }, seekEpisode);
     }, { passive: true });
     video.addEventListener('timeupdate', () => {
-      if (!video.seeking) videoRuntimeOf(video).lastMediaTime = video.currentTime;
+      if (!video.seeking && videoRuntimeOf(video).seekFrom == null) sampleClock();
       reportPlayerState(video, 'timeupdate');
     }, { passive: true });
     reportPlayerState(video, 'discovered');
