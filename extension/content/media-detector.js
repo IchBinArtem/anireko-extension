@@ -32,24 +32,26 @@
   const documentToken = globalThis.__anirekoDocumentToken ||= globalThis.crypto?.randomUUID?.()
     || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 
-  const pendingAccountResumeHints = new Set();
+  let resumeRoute = 0;
+  let resumeRouteUrl = location.href.split('#', 1)[0];
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'anireko-detector-status') {
-      if (extensionContextAlive) sendResponse({ ok: true, documentUrl: location.href, documentToken });
+      if (extensionContextAlive) {
+        refreshResumeRoute();
+        sendResponse({ ok: true, documentUrl: location.href, documentToken, resumeRoute });
+      }
       return;
     }
     if (message?.type === 'anireko-dismiss-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
-        for (const hint of pendingAccountResumeHints) {
-          if (message.userId === undefined || message.userId === hint.userId) pendingAccountResumeHints.delete(hint);
-        }
         revokeResumeHint?.(message.userId);
       }
       return;
     }
     if (message?.type === 'anireko-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
-        return showRouteResumeHint(message).catch(() => {});
+        refreshResumeRoute();
+        if (message.resumeRoute === resumeRoute) showResumeHint(message);
       }
       return;
     }
@@ -64,23 +66,14 @@
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
   let revokeResumeHint = null;
-  async function showRouteResumeHint(hint) {
-    if (typeof hint.routeKey !== 'string') return;
+  function refreshResumeRoute() {
     const route = location.href.split('#', 1)[0];
-    const accountBacked = hint.accountBacked === true;
-    if (accountBacked) pendingAccountResumeHints.add(hint);
-    try {
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(route));
-      const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-      if (!extensionContextAlive || hint.routeKey !== key || location.href.split('#', 1)[0] !== route
-        || (accountBacked && !pendingAccountResumeHints.has(hint))) return;
-      handleUrlChangeIfAny();
-      showResumeHint(hint);
-    } finally {
-      pendingAccountResumeHints.delete(hint);
-    }
+    if (route === resumeRouteUrl) return;
+    resumeRouteUrl = route;
+    resumeRoute++;
+    revokeResumeHint?.(undefined, true);
+    resumeHintShown = false;
   }
-
   function showResumeHint(hint) {
     if (resumeHintShown || !document.documentElement) return;
     resumeHintShown = true;
@@ -171,10 +164,10 @@
       host.remove();
       if (revokeResumeHint === revoke) revokeResumeHint = null;
     };
-    const revoke = (userId) => {
-      if (userId === undefined || userId === hint.userId) dismiss();
+    const revoke = (userId, navigation = false) => {
+      if (navigation || (hint.accountBacked === true && (userId === undefined || userId === hint.userId))) dismiss();
     };
-    revokeResumeHint = hint.accountBacked === true ? revoke : null;
+    revokeResumeHint = revoke;
     const remove = () => {
       clearTimeout(timer);
       document.removeEventListener('play', onPlay, true);
@@ -931,10 +924,7 @@
   function handleUrlChangeIfAny() {
     if (supportsNavigation && location.href.split('#', 1)[0] !== initialDreamCastUrl) dreamCastNavigatedAway = true;
     if (location.href === observedUrl) return;
-    if (location.href.split('#', 1)[0] !== observedUrl.split('#', 1)[0]) {
-      revokeResumeHint?.();
-      resumeHintShown = false;
-    }
+    refreshResumeRoute();
     if (!supportsNavigation || dreamCastNavigatedAway) dreamCastProof = null;
     lastEpisode = null;
     eventEpisode = null;

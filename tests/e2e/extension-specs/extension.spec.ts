@@ -444,6 +444,45 @@ test('popup renders local resume and calendar when account and history are unava
 });
 
 
+
+test('insecure HTTP accepts the current resume route and discards a delayed SPA hint', async () => {
+  const origin = 'http://anime-route.test';
+  const page = await context.newPage();
+  await page.route(origin + '/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: '<!doctype html><title>Local anime</title><main><h1>Local anime</h1></main>',
+  }));
+  try {
+    await page.goto(origin + '/first');
+    expect(await page.evaluate(() => ({ secure: isSecureContext, subtle: Boolean(crypto.subtle) })))
+      .toEqual({ secure: false, subtle: false });
+    const tabId = await extensionTabId(origin + '/first');
+    const status = () => worker.evaluate(id =>
+      chrome.tabs.sendMessage(id, { type: 'anireko-detector-status' }, { frameId: 0 }), tabId);
+    const toast = page.locator('[data-anireko-resume-hint]');
+    const show = (route: { documentToken: string; resumeRoute: number }) => worker.evaluate(({ id, route }) =>
+      chrome.tabs.sendMessage(id, {
+        type: 'anireko-resume-hint', documentToken: route.documentToken, resumeRoute: route.resumeRoute,
+        position: 240, accountBacked: false,
+      }, { frameId: 0 }), { id: tabId, route });
+
+    await expect.poll(async () => (await status().catch(() => null))?.ok).toBe(true);
+    const first = await status();
+    expect(Number.isSafeInteger(first.resumeRoute)).toBe(true);
+    await show(first);
+    await expect(toast).toHaveCount(1);
+    await page.evaluate(() => history.pushState({}, '', '/second'));
+    const second = await status();
+    expect(second.documentToken).toBe(first.documentToken);
+    expect(second.resumeRoute).not.toBe(first.resumeRoute);
+    await expect(toast).toHaveCount(0);
+    await show(first);
+    await expect(toast).toHaveCount(0);
+    await show(second);
+    await expect(toast).toHaveCount(1);
+  } finally { await page.close(); }
+});
+
 test('history 401 retires a restored account and keeps the browser resume in the popup', async () => {
   const { page, tabId } = await localPopupPage('TestUser', '', false);
   let popup: Page | undefined;

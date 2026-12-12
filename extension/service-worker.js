@@ -98,13 +98,24 @@ function removeLocal(binding, keys) {
   return binding.barrier.write(binding.token, () => chrome.storage.local.remove(keys));
 }
 
+const resumeScrubReads = new Map();
+
+function invalidateResumeScrubReads(keys) {
+  for (const key of keys) {
+    const read = resumeScrubReads.get(key);
+    if (read) read.changed = true;
+  }
+}
+
 function setSession(binding, items) {
   requireLocalWrite(binding);
+  invalidateResumeScrubReads(Object.keys(items));
   return binding.barrier.write(binding.token, () => chrome.storage.session.set(items));
 }
 
 function removeSession(binding, keys) {
   requireLocalWrite(binding);
+  invalidateResumeScrubReads([keys].flat());
   return binding.barrier.write(binding.token, () => chrome.storage.session.remove(keys));
 }
 
@@ -237,10 +248,33 @@ function noteSessionIdentity(result) {
 
 function dismissForeignResumeHints(userKey, binding) {
   const dismissed = new Set();
+  const foreign = hint => Boolean(hint?.userId && userKey !== 'user:' + hint.userId);
+  async function scrubPersistedHint(key, tabId) {
+    const read = { changed: false };
+    resumeScrubReads.set(key, read);
+    try {
+      do {
+        read.changed = false;
+        const state = (await chrome.storage.session.get(key))[key];
+        requireLocalWrite(binding);
+        if (sessionIdentityKey(sessionInfoCache) !== userKey || resumeScrubReads.get(key) !== read) return;
+        if (read.changed) continue;
+        dismiss(tabId, stateByTab[tabId]);
+        if (foreign(state?.resumeAtOpen)) {
+          dismiss(tabId, state);
+          await setSession(binding, { [key]: state });
+        }
+        return;
+      } while (true);
+    } finally {
+      if (resumeScrubReads.get(key) === read) resumeScrubReads.delete(key);
+    }
+  }
   function dismiss(tabId, state) {
     const hint = state?.resumeAtOpen;
-    if (!hint?.userId || userKey === 'user:' + hint.userId || !hint.navigationToken) return;
+    if (!foreign(hint)) return;
     delete state.resumeAtOpen;
+    if (!hint.navigationToken) return;
     const key = JSON.stringify([tabId, hint.navigationToken, hint.userId]);
     if (dismissed.has(key)) return;
     dismissed.add(key);
@@ -257,7 +291,9 @@ function dismissForeignResumeHints(userKey, binding) {
     for (const [key, state] of Object.entries(stored)) {
       if (!/^tab:\d+$/u.test(key)) continue;
       const tabId = key.slice(4);
+      if (!foreign(state?.resumeAtOpen)) continue;
       dismiss(tabId, state);
+      void scrubPersistedHint(key, tabId).catch(() => {});
     }
   }).catch(() => {});
 }
@@ -762,16 +798,16 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   await setSession(writeBinding, { [`tab:${tabId}`]: current });
   requireLocalWrite(writeBinding);
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || !route || current.player?.playing) return;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(route));
-  requireLocalWrite(writeBinding);
-  const routeKey = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-  if (stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
-    || current.navigationToken !== token || current.player?.playing
-    || (best.source !== 'browser' && !accountStillCurrent())) return;
+  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || current.player?.playing) return;
   try {
+    const reply = await chrome.tabs.sendMessage(tabId, { type: 'anireko-detector-status' }, { documentId });
+    if (!localWriteCurrent(writeBinding) || reply?.ok !== true || reply.documentToken !== token
+      || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
+      || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
+      || current.navigationToken !== token || current.player?.playing
+      || (best.source !== 'browser' && !accountStillCurrent())) return;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
-      userId: current.resumeAtOpen.userId, routeKey,
+      userId: current.resumeAtOpen.userId, resumeRoute: reply.resumeRoute,
       title: String(current.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
       watched, at: best.at > 0 ? best.at : null,

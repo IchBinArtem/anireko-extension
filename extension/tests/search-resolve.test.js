@@ -155,6 +155,12 @@ test('a known replacement session cannot show an in-page resume hint from the ol
   const state = { navigationToken: 'first-document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
     match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' } };
   vm.runInContext('stateByTab', context)[1] = state;
+  const originalSend = chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage = async (id, message, target) => {
+    if (message.type !== 'anireko-detector-status') return originalSend(id, message, target);
+    const current = vm.runInContext('stateByTab', context)[id];
+    return { ok: true, documentUrl: current.pageUrl, documentToken: current.navigationToken, resumeRoute: 0 };
+  };
   await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
   assert.equal(messages[0]?.voice, 'Account A voice');
   context.noteSessionIdentity(session(19));
@@ -183,9 +189,12 @@ test('a restarted worker revokes an account hint stored for the previous session
   chrome.tabs.sendMessage = async (id, message) => { messages.push([id, message.type, message.documentToken]); };
   await storage.session.set({ 'tab:31': { resumeAtOpen: { userId: 18, navigationToken: 'account-a-document' } },
     'tab:32': { resumeAtOpen: { userId: null, navigationToken: 'browser-document' } } });
+  const get = storage.session.get.bind(storage.session);
+  storage.session.get = async keys => structuredClone(await get(keys));
   context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(messages, [[31, 'anireko-dismiss-resume-hint', 'account-a-document']]);
+  assert.equal((await storage.session.get('tab:31'))['tab:31'].resumeAtOpen, undefined);
 });
 
 test('partial legacy import preserves live success and never repeats committed batches', async () => {
@@ -6092,7 +6101,11 @@ test('history authorization denial after worker restart retires cached account r
     const saved = await storage.session.get('popup-session-info-v1');
     assert.equal(saved['popup-session-info-v1']?.user.id, status === 503 ? 18 : undefined);
     const hints = [];
-    chrome.tabs.sendMessage = async (_id, message) => { hints.push(message); };
+    chrome.tabs.sendMessage = async (_id, message) => {
+      if (message.type === 'anireko-detector-status') return { ok: true, documentUrl: state.pageUrl,
+        documentToken: state.navigationToken, resumeRoute: 0 };
+      hints.push(message);
+    };
     await context.maybeSendResumeHint(71, state, context.captureLocalWrite());
     assert.equal(hints.some(message => message.type === 'anireko-resume-hint'), status === 503);
   }
@@ -6225,4 +6238,30 @@ test('history denial makes the next popup session read discover the replacement 
   assert.equal(reopened.payload?.user?.id, 19);
   assert.equal(sessionReads, 1);
   assert.notEqual(reopened.payload.localWriteRevision, initial.payload.localWriteRevision);
+});
+
+test('persisted foreign hint scrub cannot overwrite a tab write during its read', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const key = 'tab:31';
+  const old = { navigationToken: 'old', resumeAtOpen: { userId: 18, navigationToken: 'old' } };
+  const newer = { navigationToken: 'new', resumeAtOpen: { userId: 19, navigationToken: 'new' } };
+  await storage.session.set({ [key]: old });
+  const get = storage.session.get.bind(storage.session);
+  let held = false, release, begin;
+  const started = new Promise(resolve => { begin = resolve; });
+  storage.session.get = async keys => {
+    const data = structuredClone(await get(keys));
+    if (keys !== key || held) return data;
+    held = true;
+    return new Promise(resolve => {
+      release = () => resolve(data);
+      begin();
+    });
+  };
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 19 } } });
+  await started;
+  await context.setSession(context.captureLocalWrite(), { [key]: newer });
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await get(key))[key], newer);
 });

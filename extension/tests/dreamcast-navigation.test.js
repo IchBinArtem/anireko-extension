@@ -4,7 +4,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
-const { webcrypto, createHash } = require('node:crypto');
 const root = path.join(__dirname, '..');
 const base = 'https://dreamerscast.com/home/release/621-test';
 
@@ -42,7 +41,7 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
   if (hasNavigation) window.navigation={addEventListener(type, fn) { navigation.set(type,fn); }};
   window.top = window;
   let intervalStarts = 0;
-  const context = vm.createContext({document,window,location:new URL(pageUrl), crypto: webcrypto, TextEncoder,
+  const context = vm.createContext({document,window,location:new URL(pageUrl), crypto: {},
     chrome:{i18n:{getMessage: key => key},runtime:{id:'extension',
       onMessage:{addListener(fn) { windowListeners.set('extension-message', fn); }},
       sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
@@ -53,12 +52,17 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
   for (const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
   return {sent, video, frame, get intervalStarts() { return intervalStarts; }, setLabel(value) {label=value;},
-    async showHint(accountBacked = false, hintUrl = context.location.href, userId) {
-      const { documentToken } = sent.find(message => message.documentToken);
-      const routeKey = createHash('sha256').update(hintUrl.split('#', 1)[0]).digest('hex');
-      await windowListeners.get('extension-message')({ type: 'anireko-resume-hint', documentToken, routeKey, position: 300, accountBacked, userId });
-      return hints;
+    captureHint(accountBacked = false, userId) {
+      let status;
+      windowListeners.get('extension-message')({ type: 'anireko-detector-status' }, null, value => { status = value; });
+      const { documentToken, resumeRoute } = status || sent.find(message => message.documentToken);
+      return () => {
+        windowListeners.get('extension-message')({ type: 'anireko-resume-hint',
+          documentToken, resumeRoute, position: 300, accountBacked, userId });
+        return hints;
+      };
     },
+    showHint(accountBacked = false) { return this.captureHint(accountBacked)(); },
     dismissHint(userId) {
       const { documentToken } = sent.find(message => message.documentToken);
       windowListeners.get('extension-message')({ type: 'anireko-dismiss-resume-hint', documentToken, userId });
@@ -290,19 +294,17 @@ test('SPA navigation removes the old account hint before a browser hint can repl
 
 test('a late hint for the previous SPA route cannot occupy the new route', async () => {
   const f = sensor();
+  const delayed = f.captureHint(true, 18);
   f.navigate(`${base}?episode=2`);
-  assert.equal(await f.showHint(true, base), 0);
+  assert.equal(delayed(), 0);
   assert.equal(await f.showHint(), 1);
 });
 
-test('revocation cancels a held toast digest only for the matching account', async () => {
-  const prior = sensor();
-  const old = prior.showHint(true, base, 18);
-  prior.dismissHint(18);
-  assert.equal(await old, 0);
-
-  const current = sensor();
-  const next = current.showHint(true, base, 19);
-  current.dismissHint(18);
-  assert.equal(await next, 1);
+test('SPA navigation dismisses a browser hint without making it account-revocable', () => {
+  const local = sensor();
+  assert.equal(local.showHint(), 1);
+  assert.equal(local.dismissHint(18), 0);
+  local.navigate(`${base}?episode=2`);
+  assert.equal(local.dismissHint(18), 1);
+  assert.equal(local.showHint(), 2);
 });

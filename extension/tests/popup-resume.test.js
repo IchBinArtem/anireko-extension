@@ -153,17 +153,21 @@ async function pageToast({ snapshot, pending, records, bulk, userId, animeId }) 
   };
   let hint;
   const context = vm.createContext({
-    state, crypto: require('node:crypto').webcrypto, TextEncoder,
+    state,
     AniRekoActivity, AniRekoWatchCommandJournal: { key: 'journal' }, WATCH_PARKED_KEY: 'parked',
     RESUME_BULK_KEY: 'resume-bulk', SYNC_ACCOUNT_KEY: 'sync-account',
     PRIVACY_CONSENT_KEY: 'privacy-consent', PRIVACY_CONSENT_VERSION: 1,
     stateByTab: { 1: state }, confirmedAnimeMatch: match => match?.status === 'ok',
     popupHistoryKey: (id, anime) => `popup-history:${id}:${anime}`, watchLane: () => null,
-    requireLocalWrite() {}, setSession: async () => {},
+    requireLocalWrite() {}, localWriteCurrent: () => true, setSession: async () => {},
     sessionInfoCache: { ok: true, payload: { success: true, user: { id: userId } } },
     sessionInfoExpiresAt: Date.now() + 60_000,
     chrome: { storage: { local: { get: async keys => typeof keys === 'string' ? { [keys]: stored[keys] } : stored } },
-      tabs: { sendMessage: async (_id, message) => { hint = message; } } },
+      tabs: { sendMessage: async (_id, message) => {
+        if (message.type === 'anireko-detector-status') return { ok: true, documentUrl: state.pageUrl,
+          documentToken: state.navigationToken, resumeRoute: 0 };
+        hint = message;
+      } } },
   });
   assert.ok(toastSource.includes('async function maybeSendResumeHint'));
   await vm.runInContext(`${sessionIdentitySource}\n${toastSource}\nmaybeSendResumeHint(1, state)`, context);
