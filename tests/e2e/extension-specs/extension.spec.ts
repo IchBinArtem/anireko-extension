@@ -1538,7 +1538,7 @@ test('account calendar reuses one bounded bulk read and hides records after opt-
 });
 
 test('keeps open settings during a player refresh and saves diagnostics once', async () => {
-  const { page, tabId } = await localPopupPage();
+  const { page, tabId } = await localPopupPage('TestUser', '', false);
   const popup = await context.newPage();
   const diagnostics = popup.locator('#diagnostics-setting');
   const persistedDiagnostics = () => worker.evaluate(async () =>
@@ -1562,6 +1562,7 @@ test('keeps open settings during a player refresh and saves diagnostics once', a
     await expect(diagnostics).toBeVisible();
     await expect(diagnostics).toBeEnabled();
     await expect(diagnostics).not.toBeChecked();
+    expect((await storedTabState(tabId))?.player?.playbackStarted ?? false).toBe(false);
 
     const player = page.frameLocator('#main-player');
     await Promise.all([

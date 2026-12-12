@@ -221,12 +221,20 @@
       if (detectorConnected) detectorDocumentToken = reply.documentToken;
     } catch { /* no receiver, revoked access, or an invalidated old context */ }
   }
+  let settingsRefreshPage = null;
+  if (detectorConnected) {
+    try {
+      // Scope restoration to the exact SPA route without storing its URL in the popup.
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(tab.url));
+      settingsRefreshPage = Array.from(new Uint8Array(digest));
+    } catch { /* settings can still be opened normally */ }
+  }
   const sessionStored = key ? await chrome.storage.session.get(key) : {};
   const state = sessionStored[key];
   const settingsRefreshKey = 'anireko-settings-player-refresh';
-  const settingsRefreshContext = detectorConnected && state?.navigationToken === detectorDocumentToken
+  const settingsRefreshContext = settingsRefreshPage && state?.navigationToken === detectorDocumentToken
     && state.pageUrl === tab.url && localWriteRevision
-    ? JSON.stringify([tab.id, detectorDocumentToken, localWriteRevision]) : null;
+    ? JSON.stringify([tab.id, detectorDocumentToken, localWriteRevision, settingsRefreshPage]) : null;
   try {
     const savedSettingsContext = sessionStorage.getItem(settingsRefreshKey);
     sessionStorage.removeItem(settingsRefreshKey);
