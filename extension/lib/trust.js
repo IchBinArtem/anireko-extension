@@ -60,13 +60,13 @@
   // (site -> wrapper -> player). Resolve the one fresh document-bound path so
   // visibility and an explicit episode carried by any iframe URL stay joined.
   // URL/document duplicates remain ambiguous instead of authorizing a guess.
-  function resolveFrameContext(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+  function findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, maxAge) {
     if (!frameReports || !topDocumentId || !targetDocumentId || !httpOrigin(targetUrl)) return null;
     const now = Date.now();
     const reports = Object.entries(frameReports)
       .filter(([, report]) => report && httpOrigin(report.documentUrl) && Array.isArray(report.frames)
         && Number.isFinite(report.observedAt)
-        && report.observedAt >= now - 20_000 && report.observedAt < now + 60_000)
+        && report.observedAt >= now - maxAge && report.observedAt < now + 60_000)
       .map(([documentId, report]) => ({ documentId, ...report }));
     if (reports.length > 200) return null;
     const root = reports.find((report) => report.documentId === topDocumentId);
@@ -94,7 +94,7 @@
           ? [...current.episodes, frame.episode]
           : current.episodes;
         if (child.documentId === targetDocumentId) {
-          results.push({ visible: frame.visible, episode: uniqueEpisode(episodes),
+          results.push({ path: [...current.path], visible: frame.visible, episode: uniqueEpisode(episodes),
             ...(current.kodik || frame.kodik === true ? { kodik: true } : {}) });
           if (results.length > 1) return null;
           continue;
@@ -111,6 +111,20 @@
       }
     }
     return results.length === 1 ? results[0] : null;
+  }
+
+  function resolveFrameContext(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+    const result = findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, 20_000);
+    if (!result) return null;
+    const { path, ...context } = result;
+    return context;
+  }
+
+  function frameVisibilityRefreshTargets(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+    // Older visibility can identify whom to ask for a new report. It cannot
+    // authorize playing or saving progress through that path.
+    const result = findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, Infinity);
+    return result?.visible === true ? result.path : [];
   }
 
   function resolveFrameVisibility(frameReports, topDocumentId, targetUrl, targetDocumentId) {
@@ -189,6 +203,9 @@
           || title.length < 2 || title.length > 180))) {
       return { ok: false, reason: 'payload_invalid' };
     }
+    if (message.type === 'frame-visibility' && sender.documentLifecycle && sender.documentLifecycle !== 'active') {
+      return { ok: false, reason: 'stale_navigation' };
+    }
     if (message.type === 'frame-visibility'
       && (!Array.isArray(message.frames) || message.frames.length > 50
         || message.frames.some((frame) => !frame || !httpOrigin(frame.src) || frame.src.length > 2000
@@ -220,6 +237,9 @@
         || (message.sourceKind === 'player-message'
           && (!httpOrigin(message.sourceFrameUrl) || String(message.sourceFrameUrl).length > 2000))) {
         return { ok: false, reason: 'payload_invalid' };
+      }
+      if (message.sourceKind === 'player-message' && Number(sender.frameId || 0) !== 0) {
+        return { ok: false, reason: 'top_frame_required' };
       }
     }
     if (message.type === 'voice-change'
@@ -257,6 +277,7 @@
     playerVisibilityConfirmed,
     resolveFrameContext,
     resolveFrameVisibility,
+    frameVisibilityRefreshTargets,
     resolvePlayerEpisode,
     validateSensorMessage,
   };

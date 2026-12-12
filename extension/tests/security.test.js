@@ -107,6 +107,12 @@ test('episode and voice signals reject malformed cross-frame payloads', () => {
     ...envelope, type: 'episode-observed', episode: 77,
     authoritative: true, sourceKind: 'player-message', sourceFrameUrl: 'javascript:alert(1)',
   }, sender, 'extension-id').reason, 'payload_invalid');
+  const relay = {
+    ...envelope, type: 'episode-observed', episode: 8,
+    authoritative: true, sourceKind: 'player-message', sourceFrameUrl: 'https://other.example/embed',
+  };
+  assert.equal(trust.validateSensorMessage(relay, sender, 'extension-id').reason, 'top_frame_required');
+  assert.equal(trust.validateSensorMessage(relay, { ...sender, frameId: 0 }, 'extension-id').ok, true);
   assert.equal(trust.validateSensorMessage({
     ...envelope, type: 'voice-change', voice: 'x'.repeat(101),
   }, sender, 'extension-id').reason, 'payload_invalid');
@@ -165,6 +171,7 @@ test('active wrapper frame visibility uses the browser origin when its sender UR
   assert.equal(validate(report, { ...sender, frameId: 0 }), false);
   assert.equal(validate(report, { ...sender, documentId: undefined }), false);
   assert.equal(validate(report, { ...sender, documentLifecycle: 'cached' }), false);
+  assert.equal(validate(report, { ...sender, url: report.documentUrl, documentLifecycle: 'cached' }), false);
   assert.equal(validate(report, { ...sender, origin: 'null' }), false);
 });
 
@@ -230,6 +237,12 @@ test('nested player visibility requires one unique visible chain from the top do
       top: { ...reports.top, frames: [{ ...reports.top.frames[0], kodik: true, episode: null }] },
     }, 'top', 'https://player.example/video?id=42', 'player') },
     { visible: true, episode: null, kodik: true },
+  );
+  const staleWrapper = { ...reports, wrapper: { ...reports.wrapper, observedAt: now - 20_001 } };
+  assert.equal(trust.resolveFrameContext(staleWrapper, 'top', 'https://player.example/video?id=42', 'player'), null);
+  assert.deepEqual(
+    [...trust.frameVisibilityRefreshTargets(staleWrapper, 'top', 'https://player.example/video?id=42', 'player')],
+    ['top', 'wrapper'],
   );
   const diamond = {
     top: report('https://anime.example/watch', [

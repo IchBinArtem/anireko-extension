@@ -35,6 +35,10 @@
   let resumeRoute = 0;
   let resumeRouteUrl = location.href.split('#', 1)[0];
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === 'anireko-refresh-frame-visibility') {
+      if (extensionContextAlive && sender.id === chrome.runtime.id) reportFrameVisibility();
+      return;
+    }
     if (message?.type === 'anireko-detector-status') {
       if (extensionContextAlive) {
         refreshResumeRoute();
@@ -490,9 +494,15 @@
     // Only a replacement in the same slot may keep the route binding. A
     // different player (including another still-mounted video) starts fresh.
     const sameNamedSlot = video.id && slot?.owner.id === video.id;
-    const sameAnonymousMedia = !video.id && slot && !slot.owner.id && slot.media
-      && (video.srcObject ? video.srcObject === slot.media.object
-        : video.src && video.src === slot.media.source);
+    const anonymousReplacement = !video.id && slot && !slot.owner.id && slot.media && !slot.owner.isConnected
+      && Array.from(parent.children).every(child => child === video || child.tagName !== 'VIDEO');
+    const source = video.src || video.currentSrc;
+    // A <source> child or a delayed assignment may not yet have a URL.
+    // Wait for concrete media before either adopting or replacing the slot.
+    if (anonymousReplacement && !video.srcObject && !source) return null;
+    const sameAnonymousMedia = anonymousReplacement && (video.srcObject
+      ? video.srcObject === slot.media.object
+      : source === slot.media.source);
     if (slot && !slot.owner.isConnected && (sameNamedSlot || sameAnonymousMedia)) {
       slot.owner = video;
       return runtime.frameRoute = slot;
@@ -502,7 +512,7 @@
     return route;
   }
 
-  function framePlaybackRoute(video, state, selection) {
+  function framePlaybackRoute(video, state, selection, reason) {
     if (!state) return null;
     const url = location.href.split('#', 1)[0];
     const episode = recognitionApi.episodeFromPlayerUrl(url);
@@ -518,15 +528,20 @@
         return null;
       }
       if (selection === bound.episode) bound.confirmedSelection = true;
-      if (previous && (video.readyState === 0 || hasReplacementMedia(video, previous))) {
-        // Metadata can precede the chip update. Keep the known source as the
-        // anchor until the new source has an eligible episode selection.
-        if (hasReplacementMedia(video, previous) && selection != null && selection !== bound.episode
+      if (previous && video.readyState === 0) return { episode: bound.episode, pending: true };
+      if (previous && hasReplacementMedia(video, previous)) {
+        // Metadata can precede the chip update. A different eligible chip
+        // takes precedence until the replacement has reported playback.
+        if (selection != null && selection !== bound.episode
           && (bound.confirmedSelection || selection !== bound.stale)) {
           state.selection = null;
           return null;
         }
-        return { episode: bound.episode, pending: true };
+        const playbackSample = !video.seeking && video.currentTime > 0
+          && (reason === 'pause' || (reason === 'timeupdate' && !video.paused));
+        if (selection !== bound.episode || !playbackSample) {
+          return { episode: bound.episode, pending: true };
+        }
       }
       return bound;
     }
@@ -567,8 +582,8 @@
     // outer web component can retain the episode it was initialized with.
     const selection = selectedEmbeddedEpisode();
     const routeState = frameRouteState(video, runtime);
-    if (routeState && routeState.owner !== video) return;
-    let route = framePlaybackRoute(video, routeState, selection);
+    if (window !== window.top && (!routeState || routeState.owner !== video)) return;
+    let route = framePlaybackRoute(video, routeState, selection, reason);
     if (route && !route.pending && selection != null && selection !== route.stale
       && selection !== route.previousEpisode && selection !== route.episode) {
       routeState.selection = route = null;
@@ -900,10 +915,10 @@
     }
     const eventType = String(payload?.eventType || payload?.type || payload?.event || '').toLowerCase();
     const kodikEpisode = payload?.key === 'kodik_player_current_episode';
-    if (!kodikEpisode && ![
+    if (!kodikEpisode && (window !== window.top || ![
       'selectepisode', 'episodechangedinfullscreen', 'episodechange',
       'nextepisode', 'prevepisode'
-    ].includes(eventType)) return;
+    ].includes(eventType))) return;
     // Accept the protocol only from an iframe that belongs to the detected
     // player tree. A same-page script must not be able to forge episode state
     // with window.postMessage().
@@ -1316,6 +1331,11 @@
   // not used because it is a cross-world-for-csp resource mismatch". Start once
   // the page has parsed and rendered on its own; the timeout covers background
   // tabs, where animation frames do not run.
+  // Dedicated Kodik relays can arrive before a neutral wrapper starts its
+  // observer. Generic episode messages still require the top frame.
+  if (window !== window.top) {
+    window.addEventListener('message', reportEpisodeMessage, { capture: true, passive: true });
+  }
   let started = false;
   const startOnce = () => {
     if (started) return;

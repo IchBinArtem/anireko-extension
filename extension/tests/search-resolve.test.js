@@ -4752,6 +4752,58 @@ test('real detector envelope admits top visibility, native video, voice and inte
   assert.equal((await storage.session.get('tab:7'))['tab:7'].topVoice, 'Original');
 });
 
+test('an early Kodik relay cannot relabel a still-visible predecessor clock', async () => {
+  const { context, storage, chrome } = loadServiceWorker({
+    fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  });
+  const now = Date.now();
+  const top = 'https://anime.example/watch';
+  context.statusIcon = (size, state) => ({ size, key: context.actionIconRenderKey(state) });
+  const wrapper = 'https://anime.example/kodik-wrapper';
+  const video = 'https://media.example/video';
+  const send = async (frameId, documentId, url, step, message) => {
+    chrome.runtime.onMessage.listener({
+      documentUrl: url, documentToken: documentId + '-token-1234567890',
+      observedAt: now + step, ...message,
+    }, { id: chrome.runtime.id, frameId, documentId, url, tab: { id: 7, url: top } }, () => {});
+    await new Promise(resolve => setImmediate(resolve));
+    await vm.runInContext("tabQueues['7']", context);
+  };
+  const topReport = episode => ({ type: 'frame-visibility', pageUrl: top,
+    frames: [{ src: wrapper, visible: true, episode, kodik: true, rect: { width: 800, height: 450 } }] });
+  const nativeProgress = currentTime => ({ type: 'player-progress', frameUrl: video, playerInstanceId: 'native',
+    currentTime, duration: 310, locallyVisible: true, playbackStarted: true, playing: true, paused: false, reason: 'timeupdate' });
+  const state = async () => (await storage.session.get('tab:7'))['tab:7'];
+
+  await send(0, 'top', top, 0, { type: 'page-observed', url: top });
+  await send(0, 'top', top, 1, topReport(7));
+  await send(1, 'wrapper', wrapper, 2, { type: 'frame-visibility', pageUrl: wrapper,
+    frames: [{ src: video, visible: true, rect: { width: 800, height: 450 } }] });
+  await send(2, 'old-video', video, 3, { type: 'frame-visibility', pageUrl: video, frames: [] });
+  await send(2, 'old-video', video, 4, nativeProgress(155));
+  assert.equal((await state()).player.currentTime, 155);
+  assert.equal((await state()).player.episode, 7);
+
+  await send(0, 'top', top, 6, topReport(8));
+  assert.equal((await state()).player.episode, 8);
+  assert.equal((await state()).player.currentTime ?? null, null);
+  await send(2, 'old-video', video, 5, nativeProgress(156));
+  assert.equal((await state()).player.currentTime ?? null, null);
+
+  const nativeLookups = [];
+  chrome.tabs.sendMessage = async (_, message, target) => {
+    if (message.type !== 'anireko-detector-status') return;
+    nativeLookups.push(target.documentId);
+    throw new Error('Could not establish connection. Receiving end does not exist.');
+  };
+  await send(3, 'new-video', video, 7, { type: 'frame-visibility', pageUrl: video, frames: [] });
+  assert.deepEqual(nativeLookups, ['old-video']);
+  await send(3, 'new-video', video, 8, nativeProgress(31));
+  assert.equal((await state()).player.documentId, 'new-video');
+  assert.equal((await state()).player.episode, 8);
+  assert.equal((await state()).player.currentTime, 31);
+});
+
 test('ordinary retry never publishes a revoked old alias, even temporarily', async () => {
   let enteredResolve; const entered = new Promise(resolve => { enteredResolve = resolve; });
   let releaseResolve; const release = new Promise(resolve => { releaseResolve = resolve; });

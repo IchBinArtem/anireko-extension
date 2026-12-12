@@ -407,6 +407,42 @@ function frameContext(state, frameUrl, documentId) {
   );
 }
 
+async function retireDisconnectedFrameReports(state, context, writeBinding) {
+  const now = Date.now();
+  for (const [documentId, report] of Object.entries(state.frameReports)) {
+    if (documentId === context.documentId || report.frameId === context.frameId
+      || report.documentUrl !== context.documentUrl || now - (report.disconnectCheckAt || 0) < 5000) continue;
+    // A reloaded wrapper can recreate a child at the same URL with a new
+    // native frame ID. Keep live siblings ambiguous, retire only absent receivers.
+    report.disconnectCheckAt = now;
+    let disconnected = false;
+    try {
+      await chrome.tabs.sendMessage(state.tabId, { type: 'anireko-detector-status' }, { documentId });
+    } catch (error) {
+      disconnected = /receiving end does not exist|no document with id/iu.test(String(error?.message));
+    }
+    requireLocalWrite(writeBinding);
+    if (!stateMatchesLatestReceipt(state.tabId, state)) return false;
+    if (disconnected) delete state.frameReports[documentId];
+  }
+  return true;
+}
+
+function refreshNestedFrameVisibility(state, context) {
+  if (context.topFrame || !Object.values(state.players || {}).some(player =>
+    player.documentId === context.documentId && player.locallyVisible === true && hasVideoEvidence(player))) return;
+  const now = Date.now();
+  const targets = AniRekoTrust.frameVisibilityRefreshTargets(
+    state.frameReports, state.topDocumentId, context.documentUrl, context.documentId
+  );
+  for (const documentId of targets) {
+    const report = state.frameReports[documentId];
+    if (now - Math.max(report.observedAt, report.refreshRequestedAt || 0) < 10_000) continue;
+    report.refreshRequestedAt = now;
+    chrome.tabs.sendMessage(state.tabId, { type: 'anireko-refresh-frame-visibility' }, { documentId }).catch(() => {});
+  }
+}
+
 function hasVideoEvidence(player) {
   return Number.isFinite(player?.duration) && player.duration > 0;
 }
@@ -4231,6 +4267,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   }
   if (message.type === 'frame-visibility') {
     current.frameReports ||= {};
+    if (!messageContext.topFrame && !await retireDisconnectedFrameReports(current, messageContext, writeBinding)) return;
     for (const [documentId, report] of Object.entries(current.frameReports)) {
       if (documentId !== messageContext.documentId && report.frameId === messageContext.frameId) {
         delete current.frameReports[documentId];
@@ -4241,23 +4278,39 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       frameId: messageContext.frameId,
       frames: message.frames || [],
       observedAt: message.observedAt,
+      disconnectCheckAt: current.frameReports[messageContext.documentId]?.disconnectCheckAt,
     };
     if (messageContext.topFrame) current.frames = message.frames || [];
     for (const player of Object.values(current.players || {})) {
       const resolvedFrame = frameContext(current, player.frameUrl, player.documentId);
       player.frameVisible = resolvedFrame?.visible ?? null;
+      const kodikFrame = player.kodikFrame === true || resolvedFrame?.kodik === true;
+      player.kodikFrame = kodikFrame;
       if (!player.frameRouteEpisode && player.episodeAuthoritative !== true
         && (player.episode == null || player.episodeSignalKind === 'iframe-chain')) {
-        if (player === current.player && player.episode !== (resolvedFrame?.episode ?? null)) {
-          await flushTabProgress(tabId, writeBinding, false);
-          if (!stateMatchesLatestReceipt(tabId, current)) return;
+        const nextEpisode = resolvedFrame?.episode ?? null;
+        if (player.episode !== nextEpisode) {
+          if (player === current.player) {
+            await flushTabProgress(tabId, writeBinding, false);
+            if (!stateMatchesLatestReceipt(tabId, current)) return;
+          }
+          if (kodikFrame && player.episode != null) {
+            // A relay can arrive from a reloaded wrapper before the new video
+            // reports. Its episode must not inherit the previous clock.
+            Object.assign(player, {
+              currentTime: null, duration: null, progress: null, playing: false,
+              paused: true, ended: false, watched: false, playbackStarted: false,
+              lastAdvancedAt: null, resumeSession: null, kodikEpisodeChangedAt: message.observedAt,
+            });
+          }
         }
-        player.episode = resolvedFrame?.episode ?? null;
+        player.episode = nextEpisode;
         player.episodeSignalKind = Number.isInteger(resolvedFrame?.episode)
           ? 'iframe-chain'
           : null;
       }
     }
+    refreshNestedFrameVisibility(current, messageContext);
     if (!await applyPendingEpisodeSignals(current, writeBinding)) return;
   }
   let updatedPlayerKey = null;
@@ -4267,6 +4320,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const playerKey = `${frameKey}:${message.playerInstanceId || 'video'}`;
     current.players ||= {};
     const previous = current.players[playerKey];
+    if (message.observedAt <= previous?.kodikEpisodeChangedAt) return;
     const routeRevision = !messageContext.topFrame && Number.isSafeInteger(message.frameRouteRevision)
       ? message.frameRouteRevision : null;
     if (routeRevision !== null && routeRevision < (previous?.frameRouteRevision ?? 0)) return;
@@ -4312,6 +4366,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       frameId: sender.frameId ?? 0,
       documentId: sender.documentId || null,
       frameVisible: resolvedFrame?.visible ?? null,
+      kodikFrame: resolvedFrame?.kodik === true || previous?.kodikFrame === true,
       playbackStarted: !frameRoutePending && Boolean((sameMedia && !previous?.frameRoutePending && previous?.playbackStarted) || message.playbackStarted),
       lastAdvancedAt: sameMedia && !frameRoutePending && !previous?.frameRoutePending
         ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null

@@ -456,13 +456,24 @@ pages['/earlier-episode.html'] = [
 ];
 pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
-    <iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>
+    <main id="replacement"></main>
     <script>
-      window.addEventListener('message', (event) => {
-        if (event.source === document.querySelector('iframe').contentWindow) {
-          parent.postMessage(event.data, location.origin);
-        }
-      });
+      const fixtureMode = sessionStorage.getItem('kodik-wrapper-fixture');
+      const mount = document.querySelector('main');
+      if (fixtureMode === 'early') {
+        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, location.origin);
+      }
+      if (fixtureMode !== 'held' && fixtureMode !== 'early') {
+        if (fixtureMode === 'direct') mount.id = 'player_kodik';
+        mount.innerHTML = '<iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>';
+      }
+      if (!fixtureMode) {
+        window.addEventListener('message', (event) => {
+          if (event.source === document.querySelector('iframe').contentWindow) {
+            parent.postMessage(event.data, location.origin);
+          }
+        });
+      }
     </script>
   </body></html>`];
 pages['/kodik-video.html'] = [
