@@ -40,6 +40,7 @@ async function cleanupExtensionFixture(
 }
 
 const test = baseTest.extend<{}, { extensionLifecycle: void }>({
+  // Browser startup, consent and teardown have a separate budget from test assertions.
   extensionLifecycle: [async ({}, use) => {
     let setupError: unknown;
     try {
@@ -54,7 +55,7 @@ const test = baseTest.extend<{}, { extensionLifecycle: void }>({
       if (errors.length && setupError !== undefined) console.error('secondary extension fixture cleanup failures', errors);
       else if (errors.length) throw new AggregateError(errors, 'extension fixture cleanup failed');
     }
-  }, { scope: 'worker', auto: true }],
+  }, { scope: 'worker', auto: true, timeout: 90_000 }],
 });
 
 test('extension fixture cleanup attempts all owned roots and preserves foreign state', async () => {
@@ -665,6 +666,8 @@ test('popup manual Sync refreshes the authoritative cycle resume in the same pop
     await expect(popup.locator('#resume')).toContainText('22:51 Dream Cast');
     await expect(popup.locator('#resume-sync')).toBeEnabled();
     const player = page.frameLocator('#main-player');
+    // Keep the player running without drifting from the exact position sent by Sync.
+    await player.locator('#main-video').evaluate(video => { (video as HTMLVideoElement).playbackRate = 0; });
     await setSyntheticPlayback(player, '#main-video', { currentTime: 120, paused: false });
     await waitForPlayerProgress(tabId, 120 / 310);
     // Keep playback running until explicit Sync so Pause cannot flush first.
@@ -3621,6 +3624,10 @@ test('writes ordered positions to one cycle and saves the attested live position
     for (const position of [100, 200]) {
       await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
       await waitForPlayerProgress(tabId, position / 310);
+      // The first play observation loads the existing cycle used by the pause save.
+      if (historyAfterPause === null) {
+        await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+      }
       if (historyAfterPause !== null) expect((await popupReadGate('history')).reads).toBe(historyAfterPause);
       if (sessionAfterPause !== null) expect((await popupReadGate('session')).reads).toBe(sessionAfterPause);
       await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
