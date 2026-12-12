@@ -93,7 +93,7 @@ test('legacy history is never sent to a different account after import or from e
 
 test('partial legacy import preserves live success and never repeats committed batches', async () => {
   const fixture = popupImportFixture(51);
-  const { context, requests, storage } = fixture;
+  const { context, history, requests, storage } = fixture;
   const binding = context.captureLocalWrite();
   context.syncPopupCurrent = async () => ({ ok: true, status: 200, payload: { progressSynced: true } });
   fixture.failPreview(true);
@@ -107,10 +107,14 @@ test('partial legacy import preserves live success and never repeats committed b
   await context.syncPopupPositions({ expectedUserId: 19 }, binding);
   assert.equal(requests.length, 3);
   fixture.rebind(18);
+  await new Promise(resolve => setTimeout(resolve, 2));
+  history.records[50].lastWatchedAt = Date.now();
+  history.records[50].position = 190;
   fixture.failPreview(false);
   await context.syncPopupPositions({ expectedUserId: 18 }, binding);
   assert.deepEqual(requests.slice(3).map(row => [row.operation, ...row.positions.map(item => item.anime_id)]),
     [['preview', 151], ['apply', 151]]);
+  assert.equal(requests.at(-1).positions[0].position_sec, 80);
 });
 
 test('successful import does not turn a current conflict into success', async () => {

@@ -4524,15 +4524,15 @@ async function syncStoredPositions(expectedUserId, binding) {
   const outcome = { imported: false, failed: false, blockSavedHistory: blocked, animeIds: new Set(completedIds) };
   if (blocked || previous?.complete) return outcome;
 
-  const startedAt = previous?.startedAt ?? Date.now();
-  const positions = collectProgressImport(await loadHistory(binding), startedAt)
-    .filter(row => !completedIds.has(row.position.anime_id));
-  for (const { position } of positions) outcome.animeIds.add(position.anime_id);
+  const positions = previous?.pendingPositions ?? collectProgressImport(await loadHistory(binding), Date.now())
+    .map(row => row.position).filter(position => !completedIds.has(position.anime_id));
+  const pending = new Map(positions.map(position => [position.anime_id, position]));
+  for (const animeId of pending.keys()) outcome.animeIds.add(animeId);
   if (!positions.length && !previous) return outcome;
-  const checkpoint = (complete) => setLocal(binding, { [LEGACY_PROGRESS_SYNC_KEY]: {
-    userId: account.userId, startedAt, complete, animeIds: [...completedIds],
+  const checkpoint = () => setLocal(binding, { [LEGACY_PROGRESS_SYNC_KEY]: {
+    userId: account.userId, complete: pending.size === 0, animeIds: [...completedIds],
+    ...(pending.size && { pendingPositions: [...pending.values()] }),
   } });
-  let busy = false;
   const request = async (operation, rows) => {
     requireLocalWrite(binding);
     const response = await apiClient.request('progress-import', {
@@ -4547,23 +4547,23 @@ async function syncStoredPositions(expectedUserId, binding) {
     return results;
   };
   try {
-    // Reserve the migration for this account before the first network write.
-    if (!previous) await checkpoint(false);
+    // Keep the original account's pending positions even as local history changes.
+    if (!previous || !positions.length) await checkpoint();
     for (let index = 0; index < positions.length; index += 50) {
-      const batch = positions.slice(index, index + 50).map(row => row.position);
+      const batch = positions.slice(index, index + 50);
       const checked = await request('preview', batch.map(({ anime_id, observed_at_ms }) => ({ anime_id, observed_at_ms })));
       const ready = batch.flatMap((position, i) => checked[i].result === 'ready'
         ? [{ ...position, server_revision: checked[i].server_revision ?? null }] : []);
       const applied = ready.length ? await request('apply', ready) : [];
       outcome.imported ||= applied.some(row => row.result === 'imported');
       for (const row of [...checked.filter(row => row.result !== 'ready'), ...applied]) {
-        if (row.result === 'busy') busy = true;
-        else completedIds.add(row.anime_id);
+        if (row.result === 'busy') continue;
+        pending.delete(row.anime_id);
+        completedIds.add(row.anime_id);
       }
-      await checkpoint(false);
+      await checkpoint();
     }
-    if (!busy) await checkpoint(true);
-    outcome.failed = busy;
+    outcome.failed = pending.size > 0;
   } catch {
     outcome.failed = true;
   }

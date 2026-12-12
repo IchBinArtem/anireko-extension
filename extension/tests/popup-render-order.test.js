@@ -15,7 +15,7 @@ function deferred() {
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
 }
-function popup({ account, projection, syncReply, staleDocument = false, tasteUser = 18, tasteAnime = 1, tasteStatus = 'ok', tastePercent = 87, cooldownAt = 0,
+function popup({ account, projection, syncReply, confirm = () => false, staleDocument = false, tasteUser = 18, tasteAnime = 1, tasteStatus = 'ok', tastePercent = 87, cooldownAt = 0,
   recognitionTitle = 'Current anime', catalogTitle = 'Current anime', year = null, manual = false,
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
@@ -60,7 +60,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
       setItem: (key, value) => sessionValues.set(key, value),
       removeItem: key => sessionValues.delete(key),
     },
-    window: { close() {} }, confirm: () => false,
+    window: { close() {} }, confirm,
     setTimeout: (callback, delay) => { if (delay === 100) queueMicrotask(callback); },
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
@@ -83,7 +83,7 @@ function popup({ account, projection, syncReply, staleDocument = false, tasteUse
         }
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
-        if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply() : syncReply;
+        if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply(message) : syncReply;
         if (message.type === 'popup-progress-all') return typeof bulkReply === 'function' ? bulkReply() : bulkReply;
         if (message.type === 'popup-update-preferences' && message.operation === 'mark-resume-sync') {
           return { ok: true, payload: { localWriteRevision: 'initial' } };
@@ -460,6 +460,25 @@ test('popup reports independent import and live outcomes without repeating Sync'
     await ui.get('resume-sync').events.click();
     assert.equal(ui.get('resume-sync').textContent, label);
     assert.equal(ui.calls.filter(call => call.type === 'popup-sync-current').length, 1);
+  }
+});
+
+test('a failed import still allows confirmation of the independent current Sync', async () => {
+  for (const accepted of [true, false]) {
+    let confirmations = 0;
+    const ui = popup({
+      account: authorized(18), projection: currentCycleHistory(),
+      confirm: () => { confirmations++; return accepted; },
+      syncReply: message => message.confirmLegacyHistory
+        ? { ok: true, payload: { progressSynced: true } }
+        : { ok: true, payload: { confirmationRequired: true, legacyImport: { imported: true, failed: true } } },
+    });
+    await ui.done; await tick();
+    await ui.get('resume-sync').events.click();
+    assert.equal(confirmations, 1);
+    assert.deepEqual(ui.calls.filter(call => call.type === 'popup-sync-current').map(call => call.confirmLegacyHistory),
+      accepted ? [undefined, true] : [undefined]);
+    assert.equal(ui.get('resume-sync').textContent, 'syncFailed');
   }
 });
 

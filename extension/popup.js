@@ -1576,16 +1576,12 @@
               : currentResponse?.payload?.error === 'conflict' ? t('watchSaveConflict') : t('syncFailed');
           return;
         }
-        if (legacyImport?.failed === true) {
-          syncButton.textContent = t('syncFailed');
-          return;
-        }
         if (currentResponse.payload?.confirmationRequired === true) {
           const accepted = confirm(t('confirmLegacyHistorySync', [
             currentResponse.payload.animeTitle || match?.title || recognition?.title || '',
           ]));
           if (!accepted) {
-            syncButton.textContent = t('syncButton');
+            syncButton.textContent = t(legacyImport?.failed === true ? 'syncFailed' : 'syncButton');
             return;
           }
           currentResponse = await requestBackground('popup-sync-current', {
@@ -1603,7 +1599,7 @@
         }
         const wroteData = legacyImport?.imported === true || currentResponse.payload?.progressSynced === true
           || currentResponse.payload?.statusSynced === true;
-        if (currentResponse.payload?.writeFailed === true) {
+        if (legacyImport?.failed === true || currentResponse.payload?.writeFailed === true) {
           syncButton.textContent = t('syncFailed');
           return;
         }
