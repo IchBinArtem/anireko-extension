@@ -273,6 +273,7 @@
 
   global.AniRekoTrust = {
     httpOrigin,
+    looseFrameUrl,
     permissionPattern,
     playerVisibilityConfirmed,
     resolveFrameContext,

@@ -539,8 +539,11 @@
           return null;
         }
         const confirmed = bound.confirmedMedia;
-        if (selection !== bound.episode || !confirmed || confirmed.source !== video.currentSrc
-          || confirmed.object !== video.srcObject || video.seeking || !(video.currentTime > 0)) {
+        const confirmedByChip = selection === bound.episode && confirmed?.source === video.currentSrc
+          && confirmed.object === video.srcObject;
+        const confirmedBySource = !video.srcObject
+          && recognitionApi.episodeFromPlayerUrl(video.currentSrc) === bound.episode;
+        if ((!confirmedByChip && !confirmedBySource) || video.seeking || !(video.currentTime > 0)) {
           return { episode: bound.episode, pending: true };
         }
       }
@@ -895,14 +898,32 @@
 
   const kodikFrameEpisodes = new WeakMap();
   const observedKodikFrames = new WeakSet();
-
+  const completedFrameLoads = new WeakSet();
+  // Light DOM frame loads are observable from before the first iframe exists.
+  // If injected later or across a shadow boundary, require initial-document proof.
+  const tracksInitialFrameLoads = document.readyState === 'loading' && !document.querySelector('iframe');
+  if (tracksInitialFrameLoads) {
+    document.addEventListener('load', event => {
+      if (event.target?.tagName === 'IFRAME') completedFrameLoads.add(event.target);
+    }, { capture: true, passive: true });
+  }
   function observeKodikFrame(frame) {
     if (observedKodikFrames.has(frame)) return;
     observedKodikFrames.add(frame);
     // An accessible initial about:blank followed by the declared load gives
     // us evidence an opaque relay belongs to the first real document.
-    let initialSrc = frame.contentDocument?.URL === 'about:blank' ? frame.src : null;
+    const initialDocument = frame.contentDocument?.URL === 'about:blank';
+    const awaitingFirstLoad = tracksInitialFrameLoads && frame.getRootNode() === document
+      && !completedFrameLoads.has(frame);
+    let initialSrc = initialDocument || awaitingFirstLoad ? frame.src : null;
+    const sourceObserver = initialSrc ? new MutationObserver(() => {
+      initialSrc = null;
+      kodikFrameEpisodes.delete(frame);
+      if (started) reportFrameVisibility();
+    }) : null;
+    sourceObserver?.observe(frame, { attributes: true, attributeFilter: ['src', 'srcdoc'] });
     frame.addEventListener('load', () => {
+      sourceObserver?.disconnect();
       const known = kodikFrameEpisodes.get(frame);
       const sameSource = known?.src === frame.src;
       const sameDocument = known?.document && known.document === frame.contentDocument;
@@ -927,6 +948,7 @@
     }
     const eventType = String(payload?.eventType || payload?.type || payload?.event || '').toLowerCase();
     const kodikEpisode = payload?.key === 'kodik_player_current_episode';
+    if (!started && !kodikEpisode) return;
     if (!kodikEpisode && (window !== window.top || ![
       'selectepisode', 'episodechangedinfullscreen', 'episodechange',
       'nextepisode', 'prevepisode'
@@ -945,7 +967,7 @@
       if (episode === null) return;
       observeKodikFrame(fromPlayerFrame);
       kodikFrameEpisodes.set(fromPlayerFrame, { src, document: fromPlayerFrame.contentDocument, episode });
-      reportFrameVisibility();
+      if (started) reportFrameVisibility();
       return;
     }
     const src = fromPlayerFrame.src;
@@ -1312,7 +1334,6 @@
       // must listen before the initial DOM already looks player-like.
       document.addEventListener('episodeChange', reportEpisodeEvent, { capture: true, passive: true });
       document.addEventListener('episodechange', reportEpisodeEvent, { capture: true, passive: true });
-      window.addEventListener('message', reportEpisodeMessage, { capture: true, passive: true });
     }
     if (looksLikePlayerDocument) {
       document.addEventListener('change', () => {
@@ -1354,10 +1375,8 @@
   // tabs, where animation frames do not run.
   // Dedicated Kodik relays can arrive before a neutral wrapper starts its
   // observer. Generic episode messages still require the top frame.
-  if (window !== window.top) {
-    window.addEventListener('message', reportEpisodeMessage, { capture: true, passive: true });
-  }
   let started = false;
+  window.addEventListener('message', reportEpisodeMessage, { capture: true, passive: true });
   const startOnce = () => {
     if (started) return;
     started = true;

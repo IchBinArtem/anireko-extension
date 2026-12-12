@@ -409,9 +409,10 @@ function frameContext(state, frameUrl, documentId) {
 
 async function retireDisconnectedFrameReports(state, context, writeBinding) {
   const now = Date.now();
+  const targetUrl = AniRekoTrust.looseFrameUrl(context.documentUrl);
   for (const [documentId, report] of Object.entries(state.frameReports)) {
     if (documentId === context.documentId || report.frameId === context.frameId
-      || report.documentUrl !== context.documentUrl || now - (report.disconnectCheckAt || 0) < 5000) continue;
+      || AniRekoTrust.looseFrameUrl(report.documentUrl) !== targetUrl || now - (report.disconnectCheckAt || 0) < 5000) continue;
     // A reloaded wrapper can recreate a child at the same URL with a new
     // native frame ID. Keep live siblings ambiguous, retire only absent receivers.
     report.disconnectCheckAt = now;
@@ -423,7 +424,15 @@ async function retireDisconnectedFrameReports(state, context, writeBinding) {
     }
     requireLocalWrite(writeBinding);
     if (!stateMatchesLatestReceipt(state.tabId, state)) return false;
-    if (disconnected) delete state.frameReports[documentId];
+    if (disconnected) {
+      delete state.frameReports[documentId];
+      state.documents[documentId] = { ...state.documents[documentId], disconnectedAt: Date.now() };
+      if (state.player?.documentId === documentId) state.player = null;
+      if (state.displayPlayer?.documentId === documentId) state.displayPlayer = null;
+      for (const [key, player] of Object.entries(state.players || {})) {
+        if (player.documentId === documentId) delete state.players[key];
+      }
+    }
   }
   return true;
 }
@@ -4165,7 +4174,11 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       return;
     }
     const knownDocument = current.documents[messageContext.documentId];
-    if (knownDocument && knownDocument.token !== messageContext.documentToken) {
+    // A disconnected receiver can become active again on history traversal.
+    // Require a new native visibility report before accepting its media.
+    const awaitingFreshVisibility = knownDocument?.disconnectedAt
+      && (message.type !== 'frame-visibility' || message.observedAt <= knownDocument.disconnectedAt);
+    if (awaitingFreshVisibility || (knownDocument && knownDocument.token !== messageContext.documentToken)) {
       current.lastRejectReason = 'stale_navigation';
       return;
     }

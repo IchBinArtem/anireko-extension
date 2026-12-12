@@ -2132,15 +2132,17 @@ test('Kodik same-src reload does not expose an unlabeled resume after the next r
     popup = await openPopup(tabId);
     await expect(popup.locator('#episode')).toHaveText('Серия 8');
     const previousPosition = popup.locator('#last-launch-position:visible, #resume:visible');
-    await expect.poll(async () => (await previousPosition.allTextContents()).some(text => text.includes('Серия 7'))).toBe(true);
+    await expect.poll(async () => (await previousPosition.allTextContents()).some(text => text.includes('Серия 7 · 2:40'))).toBe(true);
     await expect(popup.locator('#playback-row')).toBeHidden();
     expect(await popup.locator('#resume:visible').allTextContents()).not.toContainEqual(expect.stringMatching(/^2:35/u));
     const history = await worker.evaluate(async () => {
       const stored = (await chrome.storage.local.get('watch-history'))['watch-history'];
       return Object.values(stored?.records || {}).filter((row: any) => row.animeId === 4242)
-        .map((row: any) => ({ episode: row.episode, position: row.position }));
+        .map((row: any) => ({
+          episode: row.episode, position: row.position, lastLaunchPosition: Math.round(row.lastLaunch?.position ?? -1),
+        }));
     });
-    expect(history).toContainEqual({ episode: 7, position: 160 });
+    expect(history).toContainEqual(expect.objectContaining({ episode: 7, lastLaunchPosition: 160 }));
     expect(history.some(row => row.episode === null || (row.episode === 8 && row.position > 0))).toBe(false);
   } finally { await popup?.close(); await page.close(); }
 });
@@ -2390,6 +2392,41 @@ test('Kodik saves the previous position before a relayed episode switch', async 
     expect(remote.current.position_sec).toBeGreaterThanOrEqual(210);
     expect(remote.current.position_sec).toBeLessThan(248);
   } finally { await page.close(); }
+});
+
+test('a non-Kodik nested replacement retires its disconnected player across a URL variant', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const url = siteBase + '/nested-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const wrapper = page.frameLocator('#outer-player');
+    const nested = wrapper.frameLocator('#nested-video-frame');
+    const state = () => storedTabState(tabId);
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 155, paused: false });
+    await expect.poll(async () => (await state())?.player).toMatchObject({ playing: true, frameVisible: true, episode: 2 });
+    const old = (await state()).player.documentId;
+    await wrapper.locator('#nested-video-frame').evaluate((element, base) => {
+      const replacement = element.cloneNode() as HTMLIFrameElement;
+      replacement.src = base + '/nested-video.html?replacement=1#player';
+      element.replaceWith(replacement);
+    }, apiBase);
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 31, paused: false });
+    await setSyntheticPlayback(nested, '#nested-video', { currentTime: 31, paused: true });
+    await expect.poll(async () => {
+      const current = await state();
+      return {
+        oldPlayer: Object.values(current?.players || {}).some((player: any) => player.documentId === old),
+        oldReport: Boolean(current?.frameReports?.[old]),
+        episode: current?.player?.episode,
+        time: Math.round(current?.player?.currentTime ?? -1),
+      };
+    }).toEqual({ oldPlayer: false, oldReport: false, episode: 2, time: 31 });
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 2');
+    await expect(popup.locator('#progress-time')).toContainText('0:31');
+  } finally { await popup?.close(); await page.close(); }
 });
 
 test('connects playback through a visible two-level cross-origin iframe chain', async () => {
@@ -5196,14 +5233,16 @@ test('iframe route changes update registered shadow video without a playback eve
   } finally { await page.close(); }
 });
 
-async function loadRouteFixtureSource(video: ReturnType<Page['locator']>, asset: string, episode?: number) {
+async function loadRouteFixtureSource(video: ReturnType<Page['locator']>, asset: string, episode?: number, sourceEpisode?: number) {
   await video.evaluate(async (element, input) => {
     const media = element as HTMLVideoElement;
     if (input.episode != null) document.querySelector('.chip--episode')!.textContent = 'Серия ' + input.episode;
     const metadata = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
-    media.src = '/episode.mp4?asset=' + input.asset;
+    const query = new URLSearchParams({ asset: input.asset });
+    if (input.sourceEpisode != null) query.set('episode', String(input.sourceEpisode));
+    media.src = '/episode.mp4?' + query;
     await metadata;
-  }, { asset, episode });
+  }, { asset, episode, sourceEpisode });
 }
 
 test('a generic episode relay from an unrelated hidden child leaves iframe playback intact', async () => {
@@ -5264,6 +5303,37 @@ test('same-episode iframe source replacement resumes at the new playback time', 
     await expect(popup.locator('#progress-time')).toContainText('2:53');
   } finally { await popup?.close(); await page.close(); }
 });
+
+for (const chip of ['missing', 'hidden', 'unchanged'] as const) {
+  test(`an explicit media episode survives a quality swap ${chip === 'unchanged' ? 'without a chip mutation' : 'with a ' + chip + ' chip'}`, async () => {
+    const page = await context.newPage();
+    let popup: Page | undefined;
+    try {
+      const { video, playback, state, history, publish, tabId } = await openFrameRouteFixture(page);
+      await video.evaluate(() => history.pushState({}, '', '?episode=10'));
+      await publish(1.25);
+      await loadRouteFixtureSource(video, 'quality-source-original', 10, 10);
+      await playback(42);
+      await expect.poll(history).toContainEqual({ episode: 10, position: 42 });
+      if (chip !== 'unchanged') {
+        await video.evaluate((mode) => {
+          const label = document.querySelector<HTMLElement>('.chip--episode')!;
+          if (mode === 'missing') label.remove();
+          else label.hidden = true;
+        }, chip);
+      }
+      await loadRouteFixtureSource(video, 'quality-source-replacement', undefined, 10);
+      await playback(173);
+      await expect.poll(state).toMatchObject({ episode: 10, currentTime: 173 });
+      const saved = await history();
+      expect(saved).toHaveLength(2);
+      expect(saved).toEqual(expect.arrayContaining([{ episode: 10, position: 173 }, { episode: 5, position: 80 }]));
+      popup = await openPopup(tabId);
+      await expect(popup.locator('#episode')).toHaveText('Серия 10');
+      await expect(popup.locator('#progress-time')).toContainText('2:53');
+    } finally { await popup?.close(); await page.close(); }
+  });
+}
 
 test('a delayed episode chip confirms replacement media after its first positive pause', async () => {
   const page = await context.newPage();
