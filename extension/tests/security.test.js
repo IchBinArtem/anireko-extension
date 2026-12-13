@@ -238,6 +238,17 @@ test('nested player visibility requires one unique visible chain from the top do
     }, 'top', 'https://player.example/video?id=42', 'player') },
     { visible: true, episode: null, kodik: true },
   );
+  const hiddenLastHop = {
+    ...reports,
+    top: { ...reports.top, frames: [{ ...reports.top.frames[0], kodik: true }] },
+    wrapper: report('https://wrapper.example/embed?episode=6', [
+      frame('https://player.example/video?id=42', false),
+    ]),
+  };
+  assert.equal(trust.resolveFrameVisibility(hiddenLastHop, 'top', 'https://player.example/video?id=42', 'player'), false);
+  assert.equal(trust.hiddenKodikWrapperToRefresh(hiddenLastHop, 'top', 'https://player.example/video?id=42', 'player'), 'wrapper');
+  hiddenLastHop.top.frames[0].visible = false;
+  assert.equal(trust.hiddenKodikWrapperToRefresh(hiddenLastHop, 'top', 'https://player.example/video?id=42', 'player'), null);
   const staleWrapper = { ...reports, wrapper: { ...reports.wrapper, observedAt: now - 20_001 } };
   assert.equal(trust.resolveFrameContext(staleWrapper, 'top', 'https://player.example/video?id=42', 'player'), null);
   assert.deepEqual(

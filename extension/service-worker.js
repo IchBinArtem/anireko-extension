@@ -464,19 +464,69 @@ function trustedKodikEpisode(resolvedFrame) {
     && Number.isInteger(resolvedFrame.episode) ? resolvedFrame.episode : null;
 }
 
-function kodikRelayEvidence(resolvedFrame, report, mediaBoundary) {
+function relayChangedSince(relay, predecessor) {
+  return predecessor && relay.episode !== predecessor.episode && relay.receivedAt > predecessor.receivedAt;
+}
+
+function observeUnboundKodikRelay(state, player, mediaBoundary, predecessor) {
+  if (!Object.values(state.frameReports || {}).some(report => report.frames?.some(frame => frame.kodikRelayAt != null))) {
+    return null;
+  }
+  const relay = AniRekoTrust.observeKodikRelay(state.frameReports, state.topDocumentId, player.frameUrl, player.documentId);
+  if (!relay || (mediaBoundary && !(relay.receivedAt > mediaBoundary || relayChangedSince(relay, predecessor)))) return null;
+  return relay;
+}
+
+const MAX_KODIK_RELAY_OWNERS = 50;
+function sameKodikOwner(owner, documentId, slot) {
+  return owner?.documentId === documentId && owner?.slotId === slot?.id;
+}
+
+function kodikClaimConflicts(state, relay, documentId, slot, directRelay) {
+  if (!relay.origin) return false;
+  const owner = state.kodikRelayOwners?.[relay.origin];
+  // Retain earlier claims until the top document changes. Evicting a live
+  // claim would let an old relay authorize a second player.
+  if (!owner) return Object.keys(state.kodikRelayOwners || {}).length >= MAX_KODIK_RELAY_OWNERS;
+  if (sameKodikOwner(owner, documentId, slot)) return false;
+  if (!slot || !(relay.receivedAt > owner.receivedAt)) return true;
+  if (owner.documentId === documentId && (!slot.sourceId || !owner.sourceId || slot.sourceId === owner.sourceId)) return true;
+  // A same-label relay can renew ownership only from a new native document
+  // speaking directly. A repeat within the same document identifies no slot.
+  return relay.episode === owner.episode && (!directRelay || owner.documentId === documentId);
+}
+
+function rememberKodikOwner(state, player, relay) {
+  const slot = player.frameMediaSlot;
+  if (!relay?.origin || !slot || player.kodikAwaitingEpisode
+    || relay.episode === null || player.kodikBinding?.episode !== relay.episode) return;
+  const owner = state.kodikRelayOwners?.[relay.origin];
+  if (owner && relay.receivedAt < owner.receivedAt) return;
+  const sameOwner = sameKodikOwner(owner, player.documentId, slot);
+  if (!sameOwner && !(player.currentTime > 0)) return;
+  state.kodikRelayOwners ||= {};
+  state.kodikRelayOwners[relay.origin] = {
+    episode: relay.episode, receivedAt: relay.receivedAt, documentId: player.documentId,
+    slotId: slot.id, sourceId: slot.sourceId ?? (sameOwner ? owner.sourceId : undefined),
+  };
+}
+
+function kodikRelayEvidence(state, resolvedFrame, documentId, slot, mediaBoundary, precedingRelay) {
   const episode = trustedKodikEpisode(resolvedFrame);
   if (episode === null) return { episode, stale: false };
   const receivedAt = resolvedFrame.kodikRelayAt;
+  const report = state.frameReports?.[documentId];
   const predecessor = report?.kodikPredecessor;
   // Visibility refresh republishes the original relay time. A different
   // episode can be announced before the replacement document starts.
   const childBoundary = predecessor && episode === predecessor.episode
     ? report.documentStartedAt : predecessor?.receivedAt;
-  const boundary = Math.max(childBoundary || 0, mediaBoundary || 0);
-  return boundary && !(receivedAt > boundary)
-    ? { episode: null, stale: true }
-    : { episode, receivedAt, stale: false };
+  const relay = { episode, receivedAt, origin: resolvedFrame.kodikRelayOrigin, stale: false };
+  const staleChild = childBoundary && !(receivedAt > childBoundary);
+  const staleMedia = mediaBoundary && !(receivedAt > mediaBoundary || relayChangedSince(relay, precedingRelay));
+  return staleChild || staleMedia || kodikClaimConflicts(state, relay, documentId, slot,
+    documentId === resolvedFrame.kodikRelayDocumentId)
+    ? { episode: null, stale: true } : relay;
 }
 
 function kodikDocumentPredecessor(state, documentId, report) {
@@ -4380,16 +4430,29 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       disconnectCheckAt: previousReport?.disconnectCheckAt,
     };
     if (messageContext.topFrame) current.frames = message.frames || [];
+    const revealedFrame = previousReport && message.frames.some(frame => frame.visible
+      && previousReport.frames?.some(prior => prior.src === frame.src && !prior.visible));
+    const wrappersToRefresh = new Set();
     for (const player of Object.values(current.players || {})) {
       const resolvedFrame = frameContext(current, player.frameUrl, player.documentId);
       player.frameVisible = resolvedFrame?.visible ?? null;
       const kodikFrame = player.kodikFrame === true || resolvedFrame?.kodik === true;
       player.kodikFrame = kodikFrame;
+      if (revealedFrame && resolvedFrame?.visible !== true) {
+        const wrapper = AniRekoTrust.hiddenKodikWrapperToRefresh(
+          current.frameReports, current.topDocumentId, player.frameUrl, player.documentId
+        );
+        if (wrapper) wrappersToRefresh.add(wrapper);
+      }
+      if (player.frameMediaSlot && player.readyState !== 0 && hasVideoEvidence(player)
+        && !player.kodikObservedRelay && !kodikMediaBinding(player)) {
+        player.kodikObservedRelay = observeUnboundKodikRelay(current, player, player.kodikUnboundAfter, player.kodikPriorRelay);
+      }
       if (kodikFrame || (!player.frameRouteEpisode && player.episodeAuthoritative !== true
         && (player.episode == null || player.episodeSignalKind === 'iframe-chain'))) {
         const priorBinding = kodikMediaBinding(player);
-        const relay = kodikFrame ? kodikRelayEvidence(resolvedFrame, current.frameReports[player.documentId],
-          priorBinding ? null : player.kodikUnboundAfter) : null;
+        const relay = kodikFrame ? kodikRelayEvidence(current, resolvedFrame, player.documentId, player.frameMediaSlot,
+          priorBinding ? null : player.kodikUnboundAfter, player.kodikPriorRelay) : null;
         const relayEpisode = relay ? relay.episode : resolvedFrame?.episode ?? null;
         const kodik = relay ? resolveKodikMedia(player, relayEpisode, priorBinding,
           player.currentTime > 0 ? player.episode : null, relay.receivedAt) : null;
@@ -4413,11 +4476,15 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
         if (kodik) {
           player.kodikBinding = kodik.binding;
           player.kodikAwaitingEpisode = kodik.awaiting || relay.stale;
+          rememberKodikOwner(current, player, relay);
         }
         player.episode = nextEpisode;
         if (kodikFrame) player.episodeAuthoritative = false;
         player.episodeSignalKind = Number.isInteger(nextEpisode) ? 'iframe-chain' : null;
       }
+    }
+    for (const documentId of wrappersToRefresh) {
+      chrome.tabs.sendMessage(sender.tab.id, { type: 'anireko-refresh-frame-visibility' }, { documentId }).catch(() => {});
     }
     refreshNestedFrameVisibility(current, messageContext);
     if (!await applyPendingEpisodeSignals(current, writeBinding)) return;
@@ -4440,10 +4507,10 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const generation = message.mediaGeneration;
     const kodikFrame = resolvedFrame?.kodik === true || previous?.kodikFrame === true;
     const relaySince = previous?.kodikRelaySince ?? previous?.kodikEpisodeChangedAt;
-    if (kodikFrame && previous && (mount < previousMount
+    if (previous && (slotKey || previous.frameMediaSlot || kodikFrame) && (mount < previousMount
       || (mount === previousMount && message.playerInstanceId !== previous.playerInstanceId)
       || (mount === previousMount && Number.isSafeInteger(previous.mediaGeneration)
-        && (!Number.isSafeInteger(generation) || generation < previous.mediaGeneration))
+        && (Number.isSafeInteger(generation) ? generation < previous.mediaGeneration : kodikFrame))
       || message.observedAt < previous.observedAt || (relaySince && message.observedAt < relaySince))) return;
     const routeRevision = !messageContext.topFrame && Number.isSafeInteger(message.frameRouteRevision)
       ? message.frameRouteRevision : null;
@@ -4472,10 +4539,18 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const sameLogicalMedia = mediaVersion != null && previousVersion != null
       ? mediaVersion === previousVersion : sameNativeMedia;
     // Keep the native turnover even when a hidden frame cannot yet resolve a relay.
-    const unboundAfter = !binding && slotKey && !sameLogicalMedia && (previous?.frameMediaHadClock || previous?.kodikUnboundAfter)
+    const unboundAfter = !binding && slotKey && !sameLogicalMedia
+      && (previous?.frameMediaHadClock || previous?.kodikObservedRelay || previous?.kodikUnboundAfter)
       ? message.mediaStartedAt ?? message.observedAt : previous?.kodikUnboundAfter;
-    const relay = kodikFrame ? kodikRelayEvidence(resolvedFrame, current.frameReports?.[messageContext.documentId],
-      binding ? null : unboundAfter) : null;
+    const priorRelay = sameLogicalMedia ? previous?.kodikPriorRelay
+      : previous?.kodikObservedRelay ?? previous?.kodikPriorRelay;
+    const observedRelay = !binding && slotKey
+      ? ((sameLogicalMedia ? previous?.kodikObservedRelay : null)
+        ?? (message.readyState !== 0 && hasVideoEvidence(message) ? observeUnboundKodikRelay(current,
+          { frameUrl: message.frameUrl, documentId: messageContext.documentId }, unboundAfter, priorRelay) : null))
+      : null;
+    const relay = kodikFrame ? kodikRelayEvidence(current, resolvedFrame, messageContext.documentId, message.frameMediaSlot,
+      binding ? null : unboundAfter, priorRelay) : null;
     let episodeResolution;
     if (relay) {
       episodeResolution = { episode: relay.episode, authoritative: false,
@@ -4515,6 +4590,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       kodikBinding: kodik?.binding ?? null,
       kodikNativeReady: kodik?.nativeReady,
       kodikUnboundAfter: unboundAfter,
+      kodikPriorRelay: priorRelay,
+      kodikObservedRelay: observedRelay,
       frameMediaHadClock: slotKey ? message.currentTime > 0 || (sameLogicalMedia && previous?.frameMediaHadClock === true) : undefined,
       ...(unavailableKodikClock ? {
         currentTime: null, progress: null, playing: false, paused: true, ended: false, watched: false, resumeSession: null,
@@ -4524,6 +4601,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       lastAdvancedAt: sameMedia && !unavailableKodikClock && !frameRoutePending && !previous?.frameRoutePending
         ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null
     };
+    rememberKodikOwner(current, current.players[playerKey], relay);
     const entries = Object.entries(current.players)
       .sort(([, left], [, right]) => right.observedAt - left.observedAt)
       .slice(0, 20);

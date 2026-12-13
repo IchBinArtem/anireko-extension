@@ -2556,7 +2556,8 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
   });
 }
 
-for (const mode of ['child reload', 'first visibility after two reloads'] as const) {
+for (const mode of ['child reload', 'first visibility after two reloads', 'a hidden early relay',
+  'hidden child reload', 'recreated iframe', 'new video id', 'new video wrapper', 'swap before remove'] as const) {
   test(`Kodik requires fresh relay evidence after ${mode}`, async () => {
     const page = await context.newPage();
     let popup: Page | undefined;
@@ -2566,7 +2567,12 @@ for (const mode of ['child reload', 'first visibility after two reloads'] as con
       const tabId = await extensionTabId(url);
       const wrapper = page.frameLocator('#outer-player');
       const nested = wrapper.frameLocator('#nested-video-frame');
-      const video = nested.locator('#nested-video');
+      const selector = 'video[data-kodik-active-fixture]';
+      const activateVideo = () => nested.locator('#nested-video').evaluate(element => {
+        element.setAttribute('data-kodik-active-fixture', '');
+      });
+      await activateVideo();
+      const video = nested.locator(selector);
       const state = () => storedTabState(tabId);
       const history = () => worker.evaluate(async () => {
         const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
@@ -2574,32 +2580,69 @@ for (const mode of ['child reload', 'first visibility after two reloads'] as con
           .map((row: any) => [row.episode, Math.round(row.position)]);
       });
       const pauseAt = async (position: number) => {
-        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: false });
-        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: true });
+        await setSyntheticPlayback(nested, selector, { currentTime: position, paused: false });
+        await setSyntheticPlayback(nested, selector, { currentTime: position, paused: true });
       };
       const settle = () => worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
       const outer = page.locator('#outer-player');
-      if (mode !== 'child reload') {
+      const early = mode === 'a hidden early relay';
+      const pendingPosition = mode === 'child reload' ? 21 : 25;
+      const startsHidden = early || mode === 'first visibility after two reloads';
+      const childReplacement = mode === 'child reload' || mode === 'hidden child reload' || mode === 'recreated iframe';
+      const newSlot = mode === 'new video id' || mode === 'new video wrapper' || mode === 'swap before remove';
+      const relayNext = () => video.evaluate((_, origin) => {
+        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+      }, siteBase);
+      if (startsHidden) {
         await outer.evaluate(element => { (element as HTMLIFrameElement).hidden = true; });
         await page.evaluate(() => window.dispatchEvent(new Event('resize')));
       }
       await pauseAt(160);
       await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(7);
       const originalDocument = await video.evaluate(element => element.ownerDocument.defaultView!.performance.timeOrigin);
-      const before = mode === 'child reload' ? [[7, 160]] : [];
+      const before = startsHidden ? [] : [[7, 160]];
       await expect.poll(history).toEqual(before);
 
-      if (mode === 'child reload') {
-        await wrapper.locator('#nested-video-frame').evaluate(element => {
+      if (mode === 'hidden child reload') {
+        await outer.evaluate(element => { (element as HTMLIFrameElement).hidden = true; });
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+        await expect.poll(async () => (await state())?.frames?.[0]?.visible).toBe(false);
+      }
+      if (childReplacement) {
+        await wrapper.locator('#nested-video-frame').evaluate((element, recreate) => {
           const iframe = element as HTMLIFrameElement;
-          iframe.src = iframe.src;
-        });
-        await expect.poll(() => video.evaluate(element => element.ownerDocument.defaultView!.performance.timeOrigin)
-          .catch(() => originalDocument)).not.toBe(originalDocument);
+          if (recreate) iframe.replaceWith(iframe.cloneNode());
+          else iframe.src = iframe.src;
+        }, mode === 'recreated iframe');
+        await expect.poll(() => nested.locator('#nested-video').evaluate(element =>
+          element.ownerDocument.defaultView!.performance.timeOrigin).catch(() => originalDocument)).not.toBe(originalDocument);
+        await activateVideo();
+      } else if (newSlot) {
+        await video.evaluate(async (element, kind) => {
+          const original = element as HTMLVideoElement;
+          const replacement = original.cloneNode() as HTMLVideoElement;
+          original.removeAttribute('data-kodik-active-fixture');
+          original.setAttribute('data-kodik-predecessor-fixture', '');
+          if (kind === 'new video id') replacement.id = 'nested-video-replacement';
+          replacement.src = '/episode.mp4?asset=kodik-new-slot';
+          replacement.dataset.kodikManualRelay = 'true';
+          const loaded = new Promise<void>(resolve => replacement.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+          if (kind === 'new video wrapper') {
+            const parent = document.createElement('section');
+            parent.append(replacement);
+            original.replaceWith(parent);
+          } else if (kind === 'swap before remove') original.after(replacement);
+          else original.replaceWith(replacement);
+          await loaded;
+        }, mode);
       }
       await video.evaluate(element => { (element as HTMLVideoElement).dataset.kodikManualRelay = 'true'; });
-      if (mode !== 'child reload') {
-        for (const position of [21, 25]) {
+      if (early) {
+        await relayNext();
+        await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+      }
+      if (startsHidden) {
+        for (const position of early ? [38] : [21, 25]) {
           await video.evaluate(async element => {
             const media = element as HTMLVideoElement;
             const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
@@ -2609,23 +2652,32 @@ for (const mode of ['child reload', 'first visibility after two reloads'] as con
           await pauseAt(position);
           await settle();
         }
+        expect(await history()).toEqual(before);
         await outer.evaluate(element => { (element as HTMLIFrameElement).hidden = false; });
       } else {
-        await pauseAt(21);
+        await pauseAt(pendingPosition);
+        await settle();
+        expect(await history()).toEqual(before);
+        if (mode === 'swap before remove') {
+          await nested.locator('[data-kodik-predecessor-fixture]').evaluate(element => element.remove());
+        }
+        if (mode === 'hidden child reload') {
+          await outer.evaluate(element => { (element as HTMLIFrameElement).hidden = false; });
+        }
       }
       await page.evaluate(() => window.dispatchEvent(new Event('resize')));
-      await expect.poll(async () => (await state())?.frames?.[0]).toMatchObject({ visible: true, episode: 7 });
-      await pauseAt(mode === 'child reload' ? 21 : 25);
-      await settle();
-      expect(await history()).toEqual(before);
-      popup = await openPopup(tabId);
-      await expect(popup.locator('#playback-row')).toBeHidden();
-      await popup.close();
-      popup = undefined;
-      await video.evaluate((_, origin) => {
-        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
-      }, siteBase);
-      await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+      await expect.poll(async () => (await state())?.frames?.[0]).toMatchObject({ visible: true, episode: early ? 8 : 7 });
+      if (!early) {
+        await pauseAt(pendingPosition);
+        await settle();
+        expect(await history()).toEqual(before);
+        popup = await openPopup(tabId);
+        await expect(popup.locator('#playback-row')).toBeHidden();
+        await popup.close();
+        popup = undefined;
+        await relayNext();
+        await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+      }
       await pauseAt(38);
       await expect.poll(history).toEqual(expect.arrayContaining([...before, [8, 38]]));
       expect(await history()).toHaveLength(before.length + 1);
@@ -5423,6 +5475,76 @@ async function openFrameRouteFixture(page: Page) {
   };
   return { frame, video, playback, state, history, publish, tabId };
 }
+
+test('a late ordinary iframe mount cannot replace the current progress', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const { video, playback, state, history, tabId } = await openFrameRouteFixture(page);
+    await playback(27);
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 27 });
+    const old = await state();
+
+    await worker.evaluate(() => {
+      const runtime = globalThis as any;
+      const local = chrome.storage.local;
+      const originalGet = local.get;
+      const originalQueue = runtime.queueSensorMessage;
+      const hold: any = { armed: true, entered: false };
+      const gate = new Promise<void>(resolve => { hold.release = resolve; });
+      hold.arrived = new Promise<void>(resolve => { hold.markArrival = resolve; });
+      runtime.iframeConsentHold = hold;
+      local.get = (async (key: string) => {
+        if (key === 'privacy-consent' && hold.armed) {
+          hold.entered = true;
+          await gate;
+        }
+        return originalGet.call(local, key);
+      }) as typeof local.get;
+      runtime.queueSensorMessage = (message: any, ...args: any[]) => {
+        const queued = originalQueue(message, ...args);
+        if (message.reason === 'pause' && Math.round(message.currentTime) === 27) hold.markArrival();
+        return queued;
+      };
+      hold.restore = () => {
+        hold.release();
+        local.get = originalGet;
+        runtime.queueSensorMessage = originalQueue;
+        delete runtime.iframeConsentHold;
+      };
+    });
+    await video.evaluate(element => element.dispatchEvent(new Event('pause')));
+    await expect.poll(() => worker.evaluate(() => (globalThis as any).iframeConsentHold.entered)).toBe(true);
+    await worker.evaluate(() => { (globalThis as any).iframeConsentHold.armed = false; });
+    await video.evaluate(async element => {
+      const replacement = element.cloneNode() as HTMLVideoElement;
+      replacement.src = '/episode.mp4?asset=late-iframe-mount';
+      const loaded = new Promise<void>(resolve => replacement.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      element.replaceWith(replacement);
+      await loaded;
+    });
+    await playback(123);
+    await expect.poll(state).toMatchObject({ episode: 5, currentTime: 123 });
+    expect((await state())?.playerInstanceId).not.toBe(old.playerInstanceId);
+
+    await worker.evaluate(async id => {
+      const runtime = globalThis as any;
+      const hold = runtime.iframeConsentHold;
+      hold.release();
+      await hold.arrived;
+      await runtime.AniRekoTestHooks.waitForTabWork(id);
+    }, tabId);
+    expect(await state()).toMatchObject({ episode: 5, currentTime: 123 });
+    expect(await history()).toEqual([{ episode: 5, position: 123 }]);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 5');
+    await expect(popup.locator('#progress-time')).toContainText('2:03');
+  } finally {
+    await worker.evaluate(() => (globalThis as any).iframeConsentHold?.restore()).catch(() => {});
+    await popup?.close();
+    await page.close();
+  }
+});
 
 test('returning to the previous iframe episode with a new source releases the route selection', async () => {
   const page = await context.newPage();

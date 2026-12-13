@@ -493,6 +493,23 @@
   const maxFrameMediaSlots = 20;
   const maxPendingSources = 32;
 
+  const nativeSourceUrls = new Map();
+  const nativeSourceObjects = new WeakMap();
+  let nextNativeSourceId = 0;
+
+  function nativeSourceId(video) {
+    const source = video.srcObject || video.currentSrc;
+    if (!source || video.readyState === 0) return undefined;
+    const records = video.srcObject ? nativeSourceObjects : nativeSourceUrls;
+    if (!records.has(source)) {
+      // Preserve stable IDs for earlier URLs. After the cap, new URLs
+      // simply cannot prove a cross-slot media change in this document.
+      if (records === nativeSourceUrls && nativeSourceUrls.size >= 128) return undefined;
+      records.set(source, ++nextNativeSourceId);
+    }
+    return records.get(source);
+  }
+
   function frameRouteState(video, runtime) {
     if (window === window.top) return null;
     if (runtime.frameRoute) return runtime.frameRoute;
@@ -725,6 +742,7 @@
       episode: reportedEpisode,
       frameMediaSlot: routeState ? {
         id: routeState.id, mount: routeState.mount, mediaVersion: routeState.mediaVersion || undefined,
+        sourceId: nativeSourceId(video),
       } : undefined,
       frameRouteRevision: window !== window.top ? resumeRoute : undefined,
       frameRouteEpisode: route ? true : undefined,
@@ -932,6 +950,8 @@
   }
 
   const kodikFrameEpisodes = new WeakMap();
+  const kodikRelayIds = new WeakMap();
+  let nextKodikRelayId = 0;
   const observedKodikFrames = new WeakSet();
   const completedFrameLoads = new WeakSet();
   // Light DOM frame loads are observable from before the first iframe exists.
@@ -1001,8 +1021,10 @@
       const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
       if (episode === null) return;
       observeKodikFrame(fromPlayerFrame);
+      if (!kodikRelayIds.has(fromPlayerFrame)) kodikRelayIds.set(fromPlayerFrame, ++nextKodikRelayId);
       kodikFrameEpisodes.set(fromPlayerFrame, {
         src, document: fromPlayerFrame.contentDocument, episode, receivedAt: receiptTime(),
+        id: kodikRelayIds.get(fromPlayerFrame),
       });
       if (started) reportFrameVisibility();
       return;
@@ -1114,6 +1136,7 @@
           visible: isLocallyVisible(frame),
           kodik: frame.closest('#player_kodik') ? true : undefined,
           kodikRelayAt: kodikRelay?.receivedAt,
+          kodikRelayId: kodikRelay?.id,
           episode: kodikRelay?.episode
             ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
           rect: {
