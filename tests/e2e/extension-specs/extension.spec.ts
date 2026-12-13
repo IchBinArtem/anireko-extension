@@ -1080,6 +1080,61 @@ test('natural playback starts a repeat without popup and later confirms already 
   } finally { await popup?.close(); await page.close(); }
 });
 
+test('an idle movie detector recovers when child reports beat top-frame consent', async () => {
+  const page = await context.newPage();
+  try {
+    await worker.evaluate(() => {
+      const runtime = globalThis as any;
+      const authorize = runtime.authorizedDocument;
+      const queue = runtime.queueSensorMessage;
+      const hold: any = { topWaiting: false, idleChildQueued: false };
+      const gate = new Promise<void>(resolve => { hold.release = resolve; });
+      runtime.movieStartupHold = hold;
+      runtime.authorizedDocument = async (messageContext: any) => {
+        const accepted = await authorize(messageContext);
+        if (accepted && messageContext.topFrame && messageContext.documentUrl.endsWith('/movie-anime.html')) {
+          hold.topWaiting = true;
+          await gate;
+        }
+        return accepted;
+      };
+      runtime.queueSensorMessage = (...args: any[]) => {
+        const [message] = args;
+        const queued = queue(...args);
+        if (message.type === 'player-progress' && message.frameUrl.endsWith('/movie-player.html')
+          && message.paused === true && !message.playbackStarted) hold.idleChildQueued = true;
+        return queued;
+      };
+      hold.restore = () => {
+        hold.release();
+        runtime.authorizedDocument = authorize;
+        runtime.queueSensorMessage = queue;
+        delete runtime.movieStartupHold;
+      };
+    });
+    const url = siteBase + '/movie-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    await expect.poll(() => worker.evaluate(() => {
+      const hold = (globalThis as any).movieStartupHold;
+      return [hold.topWaiting, hold.idleChildQueued];
+    })).toEqual([true, true]);
+    await worker.evaluate(async id => {
+      const runtime = globalThis as any;
+      await runtime.AniRekoTestHooks.waitForTabWork(id);
+      runtime.movieStartupHold.release();
+    }, tabId);
+    await waitForDetectorReady(tabId);
+    const video = page.frameLocator('#movie-player').locator('#movie-video');
+    expect(await video.evaluate(element => ({
+      paused: (element as HTMLVideoElement).paused, time: (element as HTMLVideoElement).currentTime,
+    }))).toEqual({ paused: true, time: 0 });
+  } finally {
+    await worker.evaluate(() => (globalThis as any).movieStartupHold?.restore()).catch(() => {});
+    await page.close();
+  }
+});
+
 test('native movie Complete80 then close/reopen starts one repeat without popup and preserves completion', async ({}, testInfo) => {
   test.setTimeout(45000);
   await worker.evaluate(async () => {
@@ -2586,6 +2641,7 @@ for (const mode of ['child reload', 'first visibility after two reloads', 'a hid
       const settle = () => worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
       const outer = page.locator('#outer-player');
       const early = mode === 'a hidden early relay';
+      const overlappingSwap = mode === 'swap before remove';
       const pendingPosition = mode === 'child reload' ? 21 : 25;
       const startsHidden = early || mode === 'first visibility after two reloads';
       const childReplacement = mode === 'child reload' || mode === 'hidden child reload' || mode === 'recreated iframe';
@@ -2658,7 +2714,12 @@ for (const mode of ['child reload', 'first visibility after two reloads', 'a hid
         await pauseAt(pendingPosition);
         await settle();
         expect(await history()).toEqual(before);
-        if (mode === 'swap before remove') {
+        if (overlappingSwap) {
+          await relayNext();
+          await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+          await pauseAt(30);
+          await settle();
+          expect(await history()).toEqual(before);
           await nested.locator('[data-kodik-predecessor-fixture]').evaluate(element => element.remove());
         }
         if (mode === 'hidden child reload') {
@@ -2666,8 +2727,8 @@ for (const mode of ['child reload', 'first visibility after two reloads', 'a hid
         }
       }
       await page.evaluate(() => window.dispatchEvent(new Event('resize')));
-      await expect.poll(async () => (await state())?.frames?.[0]).toMatchObject({ visible: true, episode: early ? 8 : 7 });
-      if (!early) {
+      await expect.poll(async () => (await state())?.frames?.[0]).toMatchObject({ visible: true, episode: early || overlappingSwap ? 8 : 7 });
+      if (!early && !overlappingSwap) {
         await pauseAt(pendingPosition);
         await settle();
         expect(await history()).toEqual(before);
@@ -2687,6 +2748,106 @@ for (const mode of ['child reload', 'first visibility after two reloads', 'a hid
     } finally { await popup?.close(); await page.close(); }
   });
 }
+
+test('a live Kodik sibling cannot claim a relay for the existing owner', async () => {
+  const page = await context.newPage();
+  let popup: Page | undefined;
+  try {
+    const url = siteBase + '/kodik-anime.html';
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const nested = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+    const original = nested.locator('#nested-video');
+    const state = () => storedTabState(tabId);
+    const history = () => worker.evaluate(async () => {
+      const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      return Object.values(saved?.records || {}).filter((row: any) => row.animeId === 4242)
+        .map((row: any) => [row.episode, Math.round(row.position)]);
+    });
+    const pauseAt = async (selector: string, position: number) => {
+      await setSyntheticPlayback(nested, selector, { currentTime: position, paused: false });
+      await setSyntheticPlayback(nested, selector, { currentTime: position, paused: true });
+    };
+    const settle = () => worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+    const relayEight = () => original.evaluate((_, origin) => {
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+    }, siteBase);
+    await pauseAt('#nested-video', 160);
+    await expect.poll(history).toEqual([[7, 160]]);
+    await original.evaluate(async element => {
+      const owner = element as HTMLVideoElement;
+      owner.dataset.kodikManualRelay = 'true';
+      const sibling = owner.cloneNode() as HTMLVideoElement;
+      sibling.id = 'kodik-live-sibling';
+      sibling.src = '/episode.mp4?asset=kodik-live-sibling';
+      const loaded = new Promise<void>(resolve => sibling.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      owner.after(sibling);
+      await loaded;
+    });
+    await pauseAt('#kodik-live-sibling', 91);
+    await settle();
+    expect(await history()).toEqual([[7, 160]]);
+
+    // Reorder one real old visibility report behind the new relay.
+    await worker.evaluate(() => {
+      const runtime = globalThis as any;
+      const queue = runtime.queueSensorMessage;
+      const hold: any = {
+        release: () => { if (hold.pending) queue(...hold.pending); hold.pending = null; },
+        restore: () => { runtime.queueSensorMessage = queue; delete runtime.kodikOwnerRelayHold; },
+      };
+      runtime.kodikOwnerRelayHold = hold;
+      runtime.queueSensorMessage = (...args: any[]) => {
+        const [message] = args;
+        if (!hold.captured && message.type === 'frame-visibility'
+          && message.frames.some((frame: any) => frame.kodik && frame.episode === 7)) {
+          hold.captured = true;
+          hold.pending = args;
+          return;
+        }
+        return queue(...args);
+      };
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+    await expect.poll(() => worker.evaluate(() => (globalThis as any).kodikOwnerRelayHold.captured)).toBe(true);
+    await relayEight();
+    await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+    await pauseAt('#kodik-live-sibling', 97);
+    await settle();
+    const afterFirstSibling = await history();
+    await worker.evaluate(() => (globalThis as any).kodikOwnerRelayHold.release());
+    await pauseAt('#nested-video', 170);
+    await pauseAt('#kodik-live-sibling', 101);
+    await settle();
+    expect(afterFirstSibling).toEqual([[7, 160]]);
+    expect(await history()).toEqual([[7, 160]]);
+    expect((await state())?.frames?.[0]?.episode).toBe(8);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#playback-row')).toBeHidden();
+    await popup.close();
+    popup = undefined;
+
+    await original.evaluate(async element => {
+      const owner = element as HTMLVideoElement;
+      const loaded = new Promise<void>(resolve => owner.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+      owner.src = '/episode.mp4?asset=kodik-owner-episode-eight';
+      await loaded;
+    });
+    await pauseAt('#nested-video', 38);
+    await expect.poll(history).toEqual([[7, 160], [8, 38]]);
+    await relayEight();
+    await pauseAt('#kodik-live-sibling', 107);
+    await settle();
+    expect(await history()).toEqual([[7, 160], [8, 38]]);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#episode')).toHaveText('Серия 8');
+    await expect(popup.locator('#progress-time')).toContainText('0:38');
+  } finally {
+    await worker.evaluate(() => (globalThis as any).kodikOwnerRelayHold?.restore()).catch(() => {});
+    await popup?.close();
+    await page.close();
+  }
+});
 
 test('Kodik saves the previous position before a relayed episode switch', async () => {
   await fetch(apiBase + '/__test/session?on=1&user=18');

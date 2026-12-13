@@ -234,7 +234,8 @@
     if (boundary != null && (!Number.isFinite(boundary) || boundary <= 0 || boundary > message.observedAt + 1)) {
       return { ok: false, reason: 'payload_invalid' };
     }
-    if (message.type === 'frame-visibility' && sender.documentLifecycle && sender.documentLifecycle !== 'active') {
+    if ((message.type === 'frame-visibility' || (message.type === 'player-progress' && message.reason === 'initial-state-refresh'))
+      && sender.documentLifecycle && sender.documentLifecycle !== 'active') {
       return { ok: false, reason: 'stale_navigation' };
     }
     if (message.type === 'frame-visibility'

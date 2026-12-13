@@ -40,6 +40,15 @@
       if (extensionContextAlive && sender.id === chrome.runtime.id) reportFrameVisibility();
       return;
     }
+    if (message?.type === 'anireko-refresh-initial-player') {
+      if (extensionContextAlive && sender.id === chrome.runtime.id) {
+        reportFrameVisibility();
+        for (const video of connectedVideos) {
+          if (video.isConnected) reportPlayerState(video, 'initial-state-refresh');
+        }
+      }
+      return;
+    }
     if (message?.type === 'anireko-detector-status') {
       if (extensionContextAlive) {
         refreshResumeRoute();

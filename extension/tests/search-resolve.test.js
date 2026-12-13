@@ -4859,7 +4859,7 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
 
 test('Kodik logical ownership across native media changes and relay orders', async t => {
   const cases = [
-    ['same', [null, null, 7, 7]],
+    ['same', [null, null, 7, 7], [['origin-reattached-owner', 7]]],
     ['generation', [8, 8, null, null, 8, null, 7],
       [['external-signals', 8], ['hidden-early', 8], ['hidden-early-replaced', 9]]],
     ['mount', [8, 8, null, null], [['same-source-remount', null], ['previsibility-remount', 8],
@@ -4964,7 +4964,13 @@ test('Kodik logical ownership across native media changes and relay orders', asy
             await relay(9, now + step + 1);
           }
         }
-        if (originCase) {
+        if (order === 'origin-reattached-owner') {
+          await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
+          await send(1, document, video, progress(video, 161), predecessorSample);
+          assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
+          await send(1, document, video, progress(video, 162));
+          assert.equal((await state()).players['main-video:video-1'].currentTime, 162);
+        } else if (originCase) {
           if (order === 'origin-new-frame') {
             chrome.tabs.sendMessage = async (_, message, target) => {
               if (message.type === 'anireko-detector-status' && target.documentId === 'main-video') {
@@ -4982,6 +4988,11 @@ test('Kodik logical ownership across native media changes and relay orders', asy
           assert.equal(held.kodikRelayOwners['top:1'].slotId, 'video-1');
           assert.equal(held.kodikRelayOwners['top:2'].documentId, 'sibling-video');
           await relay(order === 'origin-fresh-repeat' ? 7 : 8, now + step + 1);
+          if (newSlot) {
+            await send(frameId, document, video, sample(97));
+            assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
+            await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
+          }
         } else if (taggedRelay) {
           if (order === 'child-early-relay') await relay(8, now + step + 1);
           if (order === 'child-repeated-then-fresh') {
