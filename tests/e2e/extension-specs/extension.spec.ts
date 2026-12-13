@@ -2417,7 +2417,8 @@ for (const firstPosition of [0, 21]) {
 
 }
 
-for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-then-return'] as const) {
+for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-then-return',
+  'anonymous-media-first', 'anonymous-same-source'] as const) {
   test(`Kodik preserves logical playback across ${transition}`, async () => {
     const page = await context.newPage();
     let popup: Page | undefined;
@@ -2426,7 +2427,14 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
       await page.goto(url);
       const tabId = await extensionTabId(url);
       const nested = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
-      const video = nested.locator('#nested-video');
+      const selector = 'video[data-logical-fixture]';
+      const anonymous = transition.startsWith('anonymous-');
+      const mediaFirst = transition === 'media-first' || transition === 'anonymous-media-first';
+      await nested.locator('#nested-video').evaluate((element, useAnonymous) => {
+        element.setAttribute('data-logical-fixture', '');
+        if (useAnonymous) element.removeAttribute('id');
+      }, anonymous);
+      const video = nested.locator(selector);
       const player = async () => (await storedTabState(tabId))?.player;
       const history = () => worker.evaluate(async () => {
         const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
@@ -2434,8 +2442,8 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
           .map((row: any) => [row.episode, Math.round(row.position)]);
       });
       const play = async (position: number) => {
-        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: false });
-        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: true });
+        await setSyntheticPlayback(nested, selector, { currentTime: position, paused: false });
+        await setSyntheticPlayback(nested, selector, { currentTime: position, paused: true });
       };
       const relay = (episode: number) => video.evaluate((_, data) => {
         parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: data.episode } }, data.origin);
@@ -2447,6 +2455,7 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
         await video.evaluate(async element => {
           const peer = element.cloneNode() as HTMLVideoElement;
           peer.id = 'kodik-sibling-video';
+          peer.removeAttribute('data-logical-fixture');
           const loaded = new Promise<void>(resolve => peer.addEventListener('loadedmetadata', () => resolve(), { once: true }));
           element.before(peer);
           await loaded;
@@ -2456,7 +2465,7 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
       await expect.poll(history).toEqual([[7, 160]]);
       const original = await player();
       await video.evaluate(element => { (element as HTMLVideoElement).dataset.kodikManualRelay = 'true'; });
-      if (transition !== 'media-first') {
+      if (!mediaFirst) {
         await relay(8);
         await expect.poll(async () => (await player())?.episode).toBe(8);
         await play(170);
@@ -2490,14 +2499,33 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
           episode: 7, playerInstanceId: original.playerInstanceId, mediaGeneration: original.mediaGeneration,
         });
       } else {
-        await video.evaluate(async element => {
+        await video.evaluate(async (element, unchangedSource) => {
           const replacement = element.cloneNode() as HTMLVideoElement;
+          if (!unchangedSource) replacement.src = '/episode.mp4?asset=next-kodik-media';
           const loaded = new Promise<void>(resolve => replacement.addEventListener('loadedmetadata', () => resolve(), { once: true }));
           element.replaceWith(replacement);
           await loaded;
-        });
-        if (transition === 'media-first') {
+        }, transition === 'anonymous-same-source');
+        if (transition === 'anonymous-same-source') {
+          await play(170);
+          await waitForWorker();
+          expect(await history()).toEqual([[7, 160]]);
+          popup = await openPopup(tabId);
+          await expect(popup.locator('#playback-row')).toBeHidden();
+          await popup.close();
+          popup = undefined;
+          await video.evaluate(async element => {
+            const media = element as HTMLVideoElement;
+            const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+            media.src = '/episode.mp4?asset=next-kodik-media';
+            await loaded;
+          });
+        }
+        if (mediaFirst) {
           await play(21);
+          if (anonymous) {
+            await page.evaluate(() => document.dispatchEvent(new CustomEvent('episodechange', { detail: { episode: 7 } })));
+          }
           await waitForWorker();
           expect(await history()).toEqual([[7, 160]]);
           popup = await openPopup(tabId);
@@ -2524,6 +2552,86 @@ for (const transition of ['media-first', 'relay-first', 'relay-return', 'zero-th
       await expect(popup.locator('#episode')).toHaveText(returned ? 'Серия 7' : 'Серия 8');
       await expect(popup.locator('#progress-time')).toContainText(
         transition === 'zero-then-return' ? '1:05' : returned ? '2:53' : '0:38');
+    } finally { await popup?.close(); await page.close(); }
+  });
+}
+
+for (const mode of ['child reload', 'first visibility after two reloads'] as const) {
+  test(`Kodik requires fresh relay evidence after ${mode}`, async () => {
+    const page = await context.newPage();
+    let popup: Page | undefined;
+    try {
+      const url = siteBase + '/kodik-anime.html';
+      await page.goto(url);
+      const tabId = await extensionTabId(url);
+      const wrapper = page.frameLocator('#outer-player');
+      const nested = wrapper.frameLocator('#nested-video-frame');
+      const video = nested.locator('#nested-video');
+      const state = () => storedTabState(tabId);
+      const history = () => worker.evaluate(async () => {
+        const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
+        return Object.values(saved?.records || {}).filter((row: any) => row.animeId === 4242)
+          .map((row: any) => [row.episode, Math.round(row.position)]);
+      });
+      const pauseAt = async (position: number) => {
+        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: false });
+        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: true });
+      };
+      const settle = () => worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+      const outer = page.locator('#outer-player');
+      if (mode !== 'child reload') {
+        await outer.evaluate(element => { (element as HTMLIFrameElement).hidden = true; });
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      }
+      await pauseAt(160);
+      await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(7);
+      const originalDocument = await video.evaluate(element => element.ownerDocument.defaultView!.performance.timeOrigin);
+      const before = mode === 'child reload' ? [[7, 160]] : [];
+      await expect.poll(history).toEqual(before);
+
+      if (mode === 'child reload') {
+        await wrapper.locator('#nested-video-frame').evaluate(element => {
+          const iframe = element as HTMLIFrameElement;
+          iframe.src = iframe.src;
+        });
+        await expect.poll(() => video.evaluate(element => element.ownerDocument.defaultView!.performance.timeOrigin)
+          .catch(() => originalDocument)).not.toBe(originalDocument);
+      }
+      await video.evaluate(element => { (element as HTMLVideoElement).dataset.kodikManualRelay = 'true'; });
+      if (mode !== 'child reload') {
+        for (const position of [21, 25]) {
+          await video.evaluate(async element => {
+            const media = element as HTMLVideoElement;
+            const loaded = new Promise<void>(resolve => media.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+            media.load();
+            await loaded;
+          });
+          await pauseAt(position);
+          await settle();
+        }
+        await outer.evaluate(element => { (element as HTMLIFrameElement).hidden = false; });
+      } else {
+        await pauseAt(21);
+      }
+      await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      await expect.poll(async () => (await state())?.frames?.[0]).toMatchObject({ visible: true, episode: 7 });
+      await pauseAt(mode === 'child reload' ? 21 : 25);
+      await settle();
+      expect(await history()).toEqual(before);
+      popup = await openPopup(tabId);
+      await expect(popup.locator('#playback-row')).toBeHidden();
+      await popup.close();
+      popup = undefined;
+      await video.evaluate((_, origin) => {
+        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+      }, siteBase);
+      await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+      await pauseAt(38);
+      await expect.poll(history).toEqual(expect.arrayContaining([...before, [8, 38]]));
+      expect(await history()).toHaveLength(before.length + 1);
+      popup = await openPopup(tabId);
+      await expect(popup.locator('#episode')).toHaveText('Серия 8');
+      await expect(popup.locator('#progress-time')).toContainText('0:38');
     } finally { await popup?.close(); await page.close(); }
   });
 }

@@ -4860,14 +4860,15 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
 test('Kodik logical ownership across native media changes and relay orders', async t => {
   const cases = [
     ['same', [null, null, 7, 7]],
-    ['generation', [8, 8, null, null, 8, null, 7]],
-    ['mount', [8, 8, null, null]],
-    ['document', [8, 8, 7, 7]],
+    ['generation', [8, 8, null, null, 8, null, 7], [['external-signals', 8]]],
+    ['mount', [8, 8, null, null], [['same-source-remount', null], ['previsibility-remount', 8]]],
+    ['document', [8, 8, 7, 7], [['child-repeated-then-fresh', 7], ['child-early-relay', 8]]],
   ];
   const orders = ['relay-first', 'media-first', 'same-label', 'return',
     'late-initial-visibility', 'provisional-label', 'zero-then-return'];
-  for (const [replacement, outcomes] of cases) {
-    for (const [index, order] of orders.slice(0, outcomes.length).entries()) {
+  for (const [replacement, outcomes, extra = []] of cases) {
+    const scenarios = orders.slice(0, outcomes.length).map((order, index) => [order, outcomes[index]]);
+    for (const [order, expectedEpisode] of [...scenarios, ...extra]) {
       await t.test(`${replacement} / ${order}`, async () => {
         const { context, storage, chrome } = loadServiceWorker({
           fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
@@ -4887,24 +4888,30 @@ test('Kodik logical ownership across native media changes and relay orders', asy
           await new Promise(resolve => setImmediate(resolve));
           await vm.runInContext("tabQueues['7']", context);
         };
-        const frame = (src, episode) => ({ src, visible: true, episode, kodik: true,
-          rect: { width: 800, height: 450 } });
+        const frame = (src, episode, kodikRelayAt) => ({ src, visible: true, episode, kodik: true,
+          kodikRelayAt, rect: { width: 800, height: 450 } });
         let sequence = 0;
-        const report = episode => ({ type: 'frame-visibility', pageUrl: top,
-          visibilitySequence: ++sequence, frames: [frame(video, episode), frame(sibling, 4)] });
-        const relay = episode => send(0, 'top', top, report(episode));
+        const report = (episode, relayAt) => ({ type: 'frame-visibility', pageUrl: top,
+          visibilitySequence: ++sequence, frames: [frame(video, episode, relayAt), frame(sibling, 4)] });
+        const relay = (episode, relayAt) => send(0, 'top', top, report(episode, relayAt));
         const visibility = (frameId, id, url) => send(frameId, id, url,
           { type: 'frame-visibility', pageUrl: url, frames: [] });
+        const versioned = ['same-source-remount', 'previsibility-remount'].includes(order);
         const progress = (url, time, mount = 1, generation = 1) => ({
           type: 'player-progress', frameUrl: url, playerInstanceId: `video-${mount}`,
-          frameMediaSlot: { id: 'video-1', mount }, mediaGeneration: generation,
+          frameMediaSlot: { id: 'video-1', mount,
+            mediaVersion: versioned ? (order === 'same-source-remount' ? 1 : mount) : undefined },
+          mediaGeneration: generation,
           currentTime: time, duration: 310, locallyVisible: true, playbackStarted: true,
           playing: false, paused: true, reason: 'pause',
         });
         const state = async () => (await storage.session.get('tab:7'))['tab:7'];
         await send(0, 'top', top, { type: 'page-observed', url: top });
         const lateVisibility = order === 'late-initial-visibility' || order === 'provisional-label';
-        const originalRelay = report(lateVisibility ? null : 7);
+        const taggedRelay = order.startsWith('child-');
+        const originalRelayAt = taggedRelay ? now + 1 : undefined;
+        const originalRelay = report(lateVisibility ? null : 7, originalRelayAt);
+        if (order === 'previsibility-remount') originalRelay.frames.shift();
         await send(0, 'top', top, originalRelay);
         await visibility(1, 'main-video', video);
         const initial = progress(video, 160);
@@ -4923,12 +4930,53 @@ test('Kodik logical ownership across native media changes and relay orders', asy
         const sample = time => progress(video, time, replacement === 'mount' ? 2 : 1,
           replacement === 'generation' ? 2 : 1);
 
-        if (replacement === 'document') {
+        if (taggedRelay) {
+          if (order === 'child-early-relay') await relay(8, now + step + 1);
+          if (order === 'child-repeated-then-fresh') {
+            chrome.tabs.sendMessage = async (_, message, target) => {
+              if (message.type === 'anireko-detector-status' && target.documentId === 'main-video') {
+                throw new Error('Could not establish connection. Receiving end does not exist.');
+              }
+              return { ok: true };
+            };
+            await visibility(3, 'observer-video', 'https://media.example/observer');
+            assert.equal((await state()).players['main-video:video-1'], undefined);
+          }
+          await send(1, document, video, {
+            type: 'frame-visibility', pageUrl: video, frames: [], documentStartedAt: now + step + 1,
+          });
+          if (order === 'child-repeated-then-fresh') {
+            await relay(7, originalRelayAt);
+            await send(1, document, video, sample(21));
+            assert.equal((await state()).players['new-video:video-1'].currentTime ?? null, null);
+            await relay(7, now + step + 1);
+          }
+        } else if (replacement === 'document') {
           await relay(null);
           await visibility(1, document, video);
         }
-        if (order === 'relay-first' || order === 'return') await relay(8);
+        if (['relay-first', 'return', 'same-source-remount'].includes(order)) await relay(8);
         if (order === 'same-label') await relay(7);
+        if (order === 'previsibility-remount') {
+          await send(1, document, video, sample(21));
+          const entries = Object.values((await state()).players).filter(player => player.documentId === document);
+          assert.equal(entries.length, 1);
+          assert.equal(entries[0].playerInstanceId, 'video-2');
+          await relay(8, now + step + 1);
+        }
+        if (order === 'external-signals') {
+          const signal = (sourceKind, authoritative) => send(0, 'top', top, {
+            type: 'episode-observed', url: top, episode: 7, sourceKind, authoritative,
+          });
+          await signal('document-event', true);
+          await send(1, document, video, sample(21));
+          await signal('top-dom', false);
+          await signal('document-event', true);
+          const unconfirmed = (await state()).players['main-video:video-1'];
+          assert.equal(unconfirmed.episode, null);
+          assert.equal(unconfirmed.currentTime, null);
+          await relay(8);
+        }
         if (order === 'media-first' || order === 'late-initial-visibility') {
           await send(1, document, video, sample(21));
           const unconfirmed = await state();
@@ -4970,8 +5018,8 @@ test('Kodik logical ownership across native media changes and relay orders', asy
 
         const saved = await state();
         const main = saved.players[`${document}:video-1`];
-        assert.equal(main.currentTime ?? null, outcomes[index] == null ? null : 173);
-        if (outcomes[index] != null) assert.equal(main.episode, outcomes[index]);
+        assert.equal(main.currentTime ?? null, expectedEpisode == null ? null : 173);
+        if (expectedEpisode != null) assert.equal(main.episode, expectedEpisode);
         assert.equal(saved.players['sibling-video:video-1'].episode, 4);
         assert.equal(saved.players['sibling-video:video-1'].currentTime, 67);
         if (replacement === 'mount') assert.equal(main.playerInstanceId, 'video-2');

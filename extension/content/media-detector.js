@@ -456,6 +456,11 @@
     }).catch(() => {});
   }
 
+  function receiptTime() {
+    const clock = globalThis.performance;
+    return clock ? clock.timeOrigin + clock.now() : Date.now();
+  }
+
   function videoId(video) {
     if (!videoIds.has(video)) videoIds.set(video, `video-${nextVideoId++}`);
     return videoIds.get(video);
@@ -503,16 +508,14 @@
     // A <source> child or a delayed assignment may not yet have a URL.
     // Wait for concrete media before either adopting or replacing the slot.
     if (anonymousReplacement && !video.srcObject && !source) return null;
-    const sameAnonymousMedia = anonymousReplacement && (video.srcObject
-      ? video.srcObject === slot.media.object
-      : source === slot.media.source);
-    if (slot && !slot.owner.isConnected && (sameNamedSlot || sameAnonymousMedia)) {
+    if (slot && !slot.owner.isConnected && (sameNamedSlot || anonymousReplacement)) {
       slot.owner = video;
       slot.mount += 1;
       return runtime.frameRoute = slot;
     }
     const route = runtime.frameRoute = {
       owner: video, id: videoId(video), mount: 1, media: null, pending: null, selection: null,
+      nativeMedia: null, mediaVersion: 0,
     };
     if (parent && (!slot || !slot.owner.isConnected)) {
       const parentSlots = slots || new Set();
@@ -593,6 +596,7 @@
   function reportPlayerState(video, reason, seek = null, seekEpisode = null) {
     handleUrlChangeIfAny();
     const now = Date.now();
+    const observationTime = receiptTime();
     const runtime = videoRuntime.get(video) || { lastReportAt: 0, watchedEpisode: null };
     const dreamCast = isDreamCastRelease() || (initialDreamCastDocument && dreamCastNavigatedAway);
     if (dreamCast && !video.closest('#player') && !videoIds.has(video)) return;
@@ -666,12 +670,22 @@
     const mediaChanged = window === window.top
       ? runtime.src !== video.src || sourceChanged
       : video.readyState >= 1 && (sourceChanged || runtime.nativeReloadReady);
+    // An identical source surviving a DOM remount is still the old media.
+    // A native reload on the same element, or a new loaded source, advances
+    // the logical media independently of the mount number.
+    if (routeState && video.readyState >= 1 && (video.currentSrc || video.srcObject)) {
+      const previousMedia = routeState.nativeMedia;
+      if (!previousMedia || previousMedia.url !== video.currentSrc || previousMedia.object !== video.srcObject
+        || (previousMedia.video === video && runtime.nativeReloadReady)) routeState.mediaVersion += 1;
+      routeState.nativeMedia = { video, url: video.currentSrc, object: video.srcObject };
+    }
     if (!runtime.mediaGeneration || mediaChanged) {
       runtime.nativeReloadReady = false;
       runtime.src = video.src;
       runtime.currentSrc = video.currentSrc;
       runtime.srcObject = video.srcObject;
       runtime.mediaGeneration = ++mediaGeneration;
+      runtime.mediaStartedAt = observationTime;
       runtime.watchedEpisode = null;
     }
     const unavailable = route?.pending === true || runtime.nativeMediaEmptied === true
@@ -709,12 +723,15 @@
       player: playerKind(),
       frameUrl: location.href,
       episode: reportedEpisode,
-      frameMediaSlot: routeState ? { id: routeState.id, mount: routeState.mount } : undefined,
+      frameMediaSlot: routeState ? {
+        id: routeState.id, mount: routeState.mount, mediaVersion: routeState.mediaVersion || undefined,
+      } : undefined,
       frameRouteRevision: window !== window.top ? resumeRoute : undefined,
       frameRouteEpisode: route ? true : undefined,
       frameRoutePending: route?.pending === true ? true : undefined,
       playerSequence: dreamCast ? ++dreamCastSequence : undefined,
       mediaGeneration: runtime.mediaGeneration,
+      mediaStartedAt: window !== window.top ? runtime.mediaStartedAt : undefined,
       episodeAuthoritative: dreamCast ? true : undefined,
       currentTime: !unavailable && Number.isFinite(video.currentTime) ? video.currentTime : null,
       duration: !unavailable && Number.isFinite(video.duration) ? video.duration : null,
@@ -732,7 +749,7 @@
       locallyVisible: isLocallyVisible(video),
       seek: unavailable ? null : seek,
       reason,
-      observedAt: now
+      observedAt: observationTime
     }).catch(() => {});
   }
 
@@ -984,7 +1001,9 @@
       const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
       if (episode === null) return;
       observeKodikFrame(fromPlayerFrame);
-      kodikFrameEpisodes.set(fromPlayerFrame, { src, document: fromPlayerFrame.contentDocument, episode });
+      kodikFrameEpisodes.set(fromPlayerFrame, {
+        src, document: fromPlayerFrame.contentDocument, episode, receivedAt: receiptTime(),
+      });
       if (started) reportFrameVisibility();
       return;
     }
@@ -1088,17 +1107,21 @@
   function reportFrameVisibility() {
     const frames = deepQueryAll('iframe')
       .filter((frame) => /^https?:/iu.test(frame.src || '') && frame.src.length <= 2000)
-      .slice(0, 50).map((frame) => ({
-        src: frame.src,
-        visible: isLocallyVisible(frame),
-        kodik: frame.closest('#player_kodik') ? true : undefined,
-        episode: episodeFromKodikFrame(frame)
-          ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
-        rect: {
-          width: Math.round(frame.getBoundingClientRect().width),
-          height: Math.round(frame.getBoundingClientRect().height)
-        }
-      }));
+      .slice(0, 50).map((frame) => {
+        const kodikRelay = kodikRelayForFrame(frame);
+        return {
+          src: frame.src,
+          visible: isLocallyVisible(frame),
+          kodik: frame.closest('#player_kodik') ? true : undefined,
+          kodikRelayAt: kodikRelay?.receivedAt,
+          episode: kodikRelay?.episode
+            ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
+          rect: {
+            width: Math.round(frame.getBoundingClientRect().width),
+            height: Math.round(frame.getBoundingClientRect().height)
+          }
+        };
+      });
     const ownsVideo = Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
     const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle()) : ownsVideo;
     if (!frameVisibilityTimer && shouldPoll) {
@@ -1110,17 +1133,18 @@
     safeSendMessage({
       type: 'frame-visibility',
       visibilitySequence: ++frameVisibilitySequence,
+      documentStartedAt: globalThis.performance?.timeOrigin,
       pageUrl: location.href,
       frames,
-      observedAt: Date.now()
+      observedAt: receiptTime()
     }).catch(() => {});
   }
 
-  function episodeFromKodikFrame(frame) {
+  function kodikRelayForFrame(frame) {
     if (!frame.closest('#player_kodik')) return null;
     observeKodikFrame(frame);
     const known = kodikFrameEpisodes.get(frame);
-    return known?.src === frame.src && known.document === frame.contentDocument ? known.episode : null;
+    return known?.src === frame.src && known.document === frame.contentDocument ? known : null;
   }
 
   function episodeFromFrameHost(frame) {

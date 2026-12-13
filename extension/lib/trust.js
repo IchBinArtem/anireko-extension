@@ -93,9 +93,11 @@
         const episodes = Number.isInteger(frame.episode)
           ? [...current.episodes, frame.episode]
           : current.episodes;
+        const kodikRelayAt = Math.max(current.kodikRelayAt || 0, frame.kodikRelayAt || 0);
         if (child.documentId === targetDocumentId) {
           results.push({ path: [...current.path], visible: frame.visible, episode: uniqueEpisode(episodes),
-            ...(current.kodik || frame.kodik === true ? { kodik: true } : {}) });
+            ...(current.kodik || frame.kodik === true ? { kodik: true } : {}),
+            ...(kodikRelayAt > 0 ? { kodikRelayAt } : {}) });
           if (results.length > 1) return null;
           continue;
         }
@@ -105,6 +107,7 @@
             report: child,
             episodes,
             kodik: current.kodik || frame.kodik === true,
+            kodikRelayAt,
             path: new Set([...current.path, child.documentId]),
           });
         }
@@ -203,6 +206,11 @@
           || title.length < 2 || title.length > 180))) {
       return { ok: false, reason: 'payload_invalid' };
     }
+    const boundary = message.type === 'frame-visibility' ? message.documentStartedAt
+      : message.type === 'player-progress' ? message.mediaStartedAt : null;
+    if (boundary != null && (!Number.isFinite(boundary) || boundary <= 0 || boundary > message.observedAt + 1)) {
+      return { ok: false, reason: 'payload_invalid' };
+    }
     if (message.type === 'frame-visibility' && sender.documentLifecycle && sender.documentLifecycle !== 'active') {
       return { ok: false, reason: 'stale_navigation' };
     }
@@ -213,6 +221,8 @@
         || message.frames.some((frame) => !frame || !httpOrigin(frame.src) || frame.src.length > 2000
           || typeof frame.visible !== 'boolean'
           || (frame.kodik != null && typeof frame.kodik !== 'boolean')
+          || (frame.kodikRelayAt != null && (frame.kodik !== true || !Number.isInteger(frame.episode)
+            || !Number.isFinite(frame.kodikRelayAt) || frame.kodikRelayAt <= 0 || frame.kodikRelayAt > message.observedAt + 1))
           || !Number.isFinite(frame.rect?.width) || frame.rect.width < 0 || frame.rect.width > 10000
           || !Number.isFinite(frame.rect?.height) || frame.rect.height < 0 || frame.rect.height > 10000
           || (frame.episode != null
@@ -224,7 +234,8 @@
       const current = message.currentTime;
       const slot = message.frameMediaSlot;
       if ((slot != null && (Number(sender.frameId || 0) === 0 || typeof slot.id !== 'string' || !/^video-\d{1,12}$/u.test(slot.id)
-          || !Number.isSafeInteger(slot.mount) || slot.mount < 1))
+          || !Number.isSafeInteger(slot.mount) || slot.mount < 1
+          || (slot.mediaVersion != null && (!Number.isSafeInteger(slot.mediaVersion) || slot.mediaVersion < 1))))
         || (duration != null && (!Number.isFinite(duration) || duration < 0 || duration > 86400))
         || (current != null && (!Number.isFinite(current) || current < 0 || current > 86400))
         || (message.episode != null
