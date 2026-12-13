@@ -507,10 +507,12 @@ function kodikClaimConflicts(state, relay, documentId, slot, directRelay, player
   const samePosition = sameDocument
     ? slot.replacesSlotId === owner.slotId && slot.replacesMount === owner.mount
     : relayDocumentReplaced || (relay.frameSlot != null && relay.frameSlot === owner.frameSlot)
+      || (relay.replacesFrameSlot != null && relay.replacesFrameSlot === owner.frameSlot)
       || (Number.isInteger(relay.frameId) && relay.frameId === owner.frameId);
-  // A paused or playing sibling is still the same media after the owner
-  // goes away. Require a later native load or a documented replacement.
-  if (!samePosition && !(player.mediaStartedAt > owner.releasedAt)) return true;
+  // A sibling's own reload cannot make it a replacement. A slot first seen
+  // after departure can qualify with its own real media load.
+  const newPlayer = slot.firstSeenAt > owner.releasedAt && player.mediaStartedAt > owner.releasedAt;
+  if (!samePosition && !newPlayer) return true;
   // A same-label relay can renew ownership only from a new native document
   // speaking directly. A repeat within the same document identifies no slot.
   return relay.episode === owner.episode && (!directRelay || owner.documentId === documentId);
@@ -536,7 +538,8 @@ function releaseKodikOwners(state, documentId, close = null) {
 
 function rememberKodikOwner(state, player, relay) {
   const slot = player.frameMediaSlot;
-  if (!relay?.origin || !slot || player.kodikAwaitingEpisode || player.reason === 'player-close'
+  if (!relay?.origin || !slot || player.locallyVisible !== true || player.frameVisible !== true
+    || player.kodikAwaitingEpisode || player.reason === 'player-close'
     || relay.episode === null || player.kodikBinding?.episode !== relay.episode) return;
   const owner = state.kodikRelayOwners?.[relay.origin];
   if (owner && relay.receivedAt < owner.receivedAt) return;
@@ -565,7 +568,8 @@ function kodikRelayEvidence(state, resolvedFrame, documentId, player, mediaBound
   const relayDocumentId = resolvedFrame.kodikRelayDocumentId;
   const relayReport = state.frameReports?.[relayDocumentId];
   const relay = { episode, receivedAt, origin: resolvedFrame.kodikRelayOrigin,
-    frameId: report?.frameId, frameSlot: resolvedFrame.targetFrameSlot, documentId: relayDocumentId,
+    frameId: report?.frameId, frameSlot: resolvedFrame.targetFrameSlot,
+    replacesFrameSlot: resolvedFrame.replacesTargetFrameSlot, documentId: relayDocumentId,
     documentFrameId: relayReport?.frameId, predecessorDocumentId: relayReport?.kodikPredecessor?.documentId, stale: false };
   const staleChild = childBoundary && !(receivedAt > childBoundary);
   const staleMedia = mediaBoundary && !(receivedAt > mediaBoundary || relayChangedSince(relay, precedingRelay));
@@ -592,7 +596,7 @@ function resolveKodikMedia(player, relayEpisode, previousBinding, previousEpisod
   const generation = player.mediaGeneration;
   const ready = player.kodikNativeReady
     ?? (player.readyState !== 0 && Number.isFinite(player.duration) && player.duration > 0);
-  const knownMedia = Number.isSafeInteger(generation) && ready;
+  const knownMedia = Number.isSafeInteger(generation) && ready && player.locallyVisible === true;
   // A contradictory provisional label cannot lend its existing clock to a relay.
   const binding = previousBinding || (knownMedia && relayEpisode !== null && Number.isInteger(previousEpisode) && relayEpisode !== previousEpisode
     ? { episode: previousEpisode, mount, generation, mediaVersion: player.frameMediaSlot?.mediaVersion } : null);
@@ -4380,7 +4384,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const receipt = latestTopDocumentByTab.get(tabId);
     const topPending = receipt && !sameTopDocument(receipt,
       { documentId: current.topDocumentId, documentToken: current.navigationToken }, current.pageUrl);
-    if (!current.navigationToken || current.sourceOrigin !== messageContext.topOrigin || topPending) {
+    const differentPage = sender.tab?.url && normalizedUrl(sender.tab.url) !== normalizedUrl(current.pageUrl);
+    if (!current.navigationToken || current.sourceOrigin !== messageContext.topOrigin || topPending || differentPage) {
       current.lastRejectReason = 'stale_navigation';
       rememberEarlyDetector(tabId, message, sender, messageContext);
       return;

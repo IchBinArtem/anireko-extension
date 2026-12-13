@@ -519,7 +519,7 @@
     return records.get(source);
   }
 
-  function frameRouteState(video, runtime) {
+  function frameRouteState(video, runtime, observedAt) {
     if (window === window.top) return null;
     if (runtime.frameRoute) return runtime.frameRoute;
     const parent = video.parentNode;
@@ -542,7 +542,7 @@
     }
     const route = runtime.frameRoute = {
       owner: video, id: videoId(video), mount: 1, media: null, pending: null, selection: null,
-      nativeMedia: null, mediaVersion: 0, mountParent: parent,
+      nativeMedia: null, mediaVersion: 0, mountParent: parent, firstSeenAt: observedAt,
     };
     if (parent && (!slot || !slot.owner.isConnected)) {
       const parentSlots = slots || new Set();
@@ -632,7 +632,7 @@
     // The embedded player updates its selected episode button while the
     // outer web component can retain the episode it was initialized with.
     const selection = selectedEmbeddedEpisode();
-    const routeState = frameRouteState(video, runtime);
+    const routeState = frameRouteState(video, runtime, observationTime);
     if (window !== window.top && (!routeState || routeState.owner !== video)) return;
     let route = framePlaybackRoute(video, routeState, selection);
     if (route && !route.pending && selection != null && selection !== route.stale
@@ -752,6 +752,7 @@
       episode: reportedEpisode,
       frameMediaSlot: routeState ? {
         id: routeState.id, mount: routeState.mount, mediaVersion: routeState.mediaVersion || undefined,
+        firstSeenAt: routeState.firstSeenAt,
         sourceId: nativeSourceId(video),
         replacesSlotId: routeState.replaces?.id, replacesMount: routeState.replaces?.mount,
       } : undefined,
@@ -1138,6 +1139,10 @@
   }
 
   const nativeFrameSlots = new WeakMap();
+  const replacedFrameSlots = new WeakMap();
+  const measuredChildFrames = new Set();
+  const childFrameResizeObserver = window !== window.top && typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => reportFrameVisibility()) : null;
   const namedFrameSlots = new Map();
   let nextNativeFrameSlot = 0;
 
@@ -1153,14 +1158,43 @@
     return id;
   }
 
+  function rememberFrameReplacement(record) {
+    const removed = Array.from(record.removedNodes).filter((node) => node.tagName === 'IFRAME');
+    if (removed.length !== 1) return;
+    const [previous] = removed;
+    const previousSlot = nativeFrameSlots.get(previous);
+    if (!previousSlot || previous.isConnected) return;
+    const added = Array.from(record.addedNodes).filter((node) => node.tagName === 'IFRAME');
+    const candidates = added.length || !previous.id ? added : Array.from(record.target.children || [])
+      .filter((node) => node.tagName === 'IFRAME' && node.id === previous.id);
+    if (candidates.length !== 1) return;
+    const [replacement] = candidates;
+    if (replacement.parentNode !== record.target || !replacement.isConnected) return;
+    if (nativeFrameSlotId(replacement) !== previousSlot) replacedFrameSlots.set(replacement, previousSlot);
+  }
+
   function reportFrameVisibility() {
-    const frames = deepQueryAll('iframe')
+    const childFrames = deepQueryAll('iframe')
       .filter((frame) => /^https?:/iu.test(frame.src || '') && frame.src.length <= 2000)
-      .slice(0, 50).map((frame) => {
+      .slice(0, 50);
+    if (childFrameResizeObserver) {
+      for (const frame of measuredChildFrames) {
+        if (childFrames.includes(frame)) continue;
+        childFrameResizeObserver.unobserve(frame);
+        measuredChildFrames.delete(frame);
+      }
+      for (const frame of childFrames) {
+        if (measuredChildFrames.has(frame)) continue;
+        measuredChildFrames.add(frame);
+        childFrameResizeObserver.observe(frame);
+      }
+    }
+    const frames = childFrames.map((frame) => {
         const kodikRelay = kodikRelayForFrame(frame);
         return {
           src: frame.src,
           frameSlotId: nativeFrameSlotId(frame),
+          replacesFrameSlotId: replacedFrameSlots.get(frame),
           visible: isLocallyVisible(frame),
           kodik: frame.closest('#player_kodik') ? true : undefined,
           kodikRelayAt: kodikRelay?.receivedAt,
@@ -1313,6 +1347,7 @@
           if (record.target?.tagName === 'IFRAME') visibilityChanged = true;
           continue;
         }
+        rememberFrameReplacement(record);
         for (const node of record.removedNodes) {
           if (node.nodeType === Node.ELEMENT_NODE
             && (node.matches?.('iframe') || node.querySelector?.('iframe'))) {

@@ -4864,7 +4864,8 @@ test('Kodik logical ownership across native media changes and relay orders', asy
       [['external-signals', 8], ['hidden-early', 8], ['hidden-early-replaced', 9]]],
     ['mount', [8, 8, null, null], [['same-source-remount', null], ['previsibility-remount', 8],
       ['origin-new-slot', 8], ['origin-same-source', null], ['origin-fresh-repeat', null],
-      ['origin-unchanged-after-close', null], ['origin-changed-after-close', 8]]],
+      ['origin-unchanged-after-close', null], ['origin-changed-after-close', null],
+      ['origin-first-seen-after-close', 8]]],
     ['document', [8, 8, 7, 7], [['child-repeated-then-fresh', 7], ['child-early-relay', 8],
       ['origin-new-frame', 8]]],
   ];
@@ -4945,12 +4946,15 @@ test('Kodik logical ownership across native media changes and relay orders', asy
         const newSlot = originCase && replacement === 'mount';
         const slotId = newSlot ? 'video-2' : 'video-1';
         let predecessorGone = false;
+        let newPlayerBornAt;
+        const newPlayer = order === 'origin-first-seen-after-close';
         const sample = time => {
           const report = progress(video, time, replacement === 'mount' ? 2 : 1,
             order === 'hidden-early-replaced' ? 3
               : replacement === 'generation' || order === 'origin-newer-owner-close' ? 2 : 1);
           if (newSlot) report.frameMediaSlot = { id: slotId, mount: 1,
-            sourceId: order === 'origin-same-source' ? 1 : 2 };
+            sourceId: order === 'origin-same-source' ? 1 : 2, firstSeenAt: newPlayer ? newPlayerBornAt : now + 1 };
+          if (newPlayer) report.mediaStartedAt = newPlayerBornAt;
           if (newSlot && predecessorGone && ['origin-new-slot', 'origin-same-source', 'origin-fresh-repeat'].includes(order)) {
             Object.assign(report.frameMediaSlot, { replacesSlotId: 'video-1', replacesMount: 1 });
           }
@@ -4984,11 +4988,16 @@ test('Kodik logical ownership across native media changes and relay orders', asy
           assert.equal(retained.kodikRelayOwners['top:1'].mediaGeneration, 2);
           assert.equal(retained.kodikRelayOwners['top:1'].releasedAt, undefined);
         } else if (order === 'origin-reattached-owner') {
-          await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
+          const close = { ...progress(video, 160), reason: 'player-close', locallyVisible: false };
+          await send(1, document, video, close);
+          const departure = step;
           await send(1, document, video, progress(video, 161), predecessorSample);
           assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
           await send(1, document, video, progress(video, 162));
-          assert.equal((await state()).players['main-video:video-1'].currentTime, 162);
+          await send(1, document, video, close, departure);
+          const reattached = await state();
+          assert.equal(reattached.players['main-video:video-1'].currentTime, 162);
+          assert.equal(reattached.kodikRelayOwners['top:1'].releasedAt, undefined);
         } else if (originCase) {
           if (order === 'origin-new-frame') {
             chrome.tabs.sendMessage = async (_, message, target) => {
@@ -5000,18 +5009,23 @@ test('Kodik logical ownership across native media changes and relay orders', asy
             await visibility(frameId, document, video);
           }
           await relay(7, originalRelayAt);
-          await send(frameId, document, video, sample(25));
+          if (!newPlayer) {
+            await send(frameId, document, video, sample(25));
+            assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
+          }
           const held = await state();
-          assert.equal(held.players[document + ':' + slotId].currentTime ?? null, null);
           assert.equal(held.kodikRelayOwners['top:1'].documentId, 'main-video');
           assert.equal(held.kodikRelayOwners['top:1'].slotId, 'video-1');
           assert.equal(held.kodikRelayOwners['top:2'].documentId, 'sibling-video');
           await relay(order === 'origin-fresh-repeat' ? 7 : 8, now + step + 1);
           if (newSlot) {
-            await send(frameId, document, video, sample(97));
-            assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
+            if (!newPlayer) {
+              await send(frameId, document, video, sample(97));
+              assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
+            }
             await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
             predecessorGone = true;
+            if (newPlayer) newPlayerBornAt = now + step + 1;
           }
         } else if (taggedRelay) {
           if (order === 'child-early-relay') await relay(8, now + step + 1);
