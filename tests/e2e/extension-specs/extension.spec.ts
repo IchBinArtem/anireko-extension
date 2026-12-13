@@ -3035,8 +3035,10 @@ for (const { overlap, reorder, siblingChange } of [
   });
 }
 
-for (const overlap of [false, true]) {
-  test(`Kodik admits a distinct iframe slot after ${overlap ? 'overlapping named' : 'unnamed'} replacement`, async () => {
+for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as const) {
+  const overlap = kind === 'overlapping named';
+  const intermediate = kind === 'intermediate unnamed';
+  test(`Kodik admits a distinct iframe slot after ${kind} replacement`, async () => {
     const page = await context.newPage();
     let popup: Page | undefined;
     try {
@@ -3044,7 +3046,8 @@ for (const overlap of [false, true]) {
       await page.goto(url);
       const tabId = await extensionTabId(url);
       const wrapper = page.frameLocator('#outer-player');
-      const nested = wrapper.frameLocator('iframe[data-current-frame-fixture]');
+      const branch = wrapper.frameLocator('iframe[data-current-frame-fixture]');
+      const nested = intermediate ? branch.frameLocator('#leaf') : branch;
       const video = nested.locator('#nested-video');
       const state = () => storedTabState(tabId);
       const history = () => worker.evaluate(async () => {
@@ -3060,6 +3063,21 @@ for (const overlap of [false, true]) {
         element.setAttribute('data-current-frame-fixture', '');
         if (!useName) element.removeAttribute('id');
       }, overlap);
+      const relay = (episode: number) => intermediate
+        ? wrapper.locator('body').evaluate((_, value) => {
+          parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: value } }, location.origin);
+        }, episode)
+        : video.evaluate((_, { origin, episode: value }) => {
+          parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: value } }, origin);
+        }, { origin: siteBase, episode });
+      if (intermediate) {
+        await wrapper.locator('iframe[data-current-frame-fixture]').evaluate(element => {
+          (element as HTMLIFrameElement).src = '/kodik-branch.html';
+        });
+        await video.evaluate(element => { (element as HTMLVideoElement).dataset.kodikManualRelay = 'true'; });
+        await relay(7);
+        await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(7);
+      }
       await pauseAt(160);
       await expect.poll(history).toEqual([[7, 160]]);
       const initial = await state();
@@ -3122,9 +3140,7 @@ for (const overlap of [false, true]) {
         return Boolean(replacement && replacement.frameId !== actor.frameId && replacement.mediaStartedAt < owner?.releasedAt);
       }).toBe(true);
       expect(await history()).toEqual([[7, 160]]);
-      await video.evaluate((_, origin) => {
-        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
-      }, siteBase);
+      await relay(8);
       await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
       await pauseAt(38);
       await expect.poll(history).toEqual([[7, 160], [8, 38]]);

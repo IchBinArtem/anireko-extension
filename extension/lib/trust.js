@@ -98,11 +98,15 @@
         const kodikRelayOrigin = relayHere && frame.kodikRelayId ? `${report.documentId}:${frame.kodikRelayId}`
           : relayHere ? null : current.kodikRelayOrigin;
         const kodikRelayDocumentId = relayHere ? child.documentId : current.kodikRelayDocumentId;
+        // A replaced ancestor identifies the leaf only along an unbranched
+        // suffix. At a fork, retain the chosen edge but drop earlier evidence.
+        const ancestorFrameSlots = report.frames.length === 1 ? current.ancestorFrameSlots : undefined;
         if (child.documentId === targetDocumentId) {
           results.push({ path: [...current.path], visible: current.visible && frame.visible, episode: uniqueEpisode(episodes),
             ...(current.kodik || frame.kodik === true ? { kodik: true } : {}),
             ...(kodikRelayAt > 0 ? { kodikRelayAt } : {}),
             ...(kodikRelayOrigin ? { kodikRelayOrigin, kodikRelayDocumentId } : {}),
+            ...((current.kodik || frame.kodik === true) && ancestorFrameSlots?.length ? { ancestorFrameSlots } : {}),
             ...(frame.frameSlotId ? { targetFrameSlot: `${report.documentId}:${frame.frameSlotId}` } : {}),
             ...(frame.replacesFrameSlotId ? { replacesTargetFrameSlot: `${report.documentId}:${frame.replacesFrameSlotId}` } : {}) });
           if (results.length > 1) return null;
@@ -117,6 +121,12 @@
             kodikRelayAt,
             kodikRelayOrigin,
             kodikRelayDocumentId,
+            ancestorFrameSlots: frame.frameSlotId
+              ? [...(ancestorFrameSlots || []), {
+                slot: `${report.documentId}:${frame.frameSlotId}`,
+                child: child.documentId,
+                ...(frame.replacesFrameSlotId ? { replaces: `${report.documentId}:${frame.replacesFrameSlotId}` } : {}),
+              }] : undefined,
             visible: current.visible && frame.visible,
             path: new Set([...current.path, child.documentId]),
           });

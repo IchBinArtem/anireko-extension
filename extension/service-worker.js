@@ -504,10 +504,14 @@ function kodikClaimConflicts(state, relay, documentId, slot, directRelay, player
   const relayDocumentReplaced = owner.relayDocumentId && relay.documentId && relay.documentId !== owner.relayDocumentId
     && (relay.predecessorDocumentId === owner.relayDocumentId
       || (Number.isInteger(relay.documentFrameId) && relay.documentFrameId === owner.relayFrameId));
+  const ancestorReplaced = relay.ancestorFrameSlots?.some(edge =>
+    owner.ancestorFrameSlots?.some(prior => edge.replaces === prior.slot
+      || (edge.slot === prior.slot && edge.child !== prior.child)));
   const samePosition = sameDocument
     ? slot.replacesSlotId === owner.slotId && slot.replacesMount === owner.mount
     : relayDocumentReplaced || (relay.frameSlot != null && relay.frameSlot === owner.frameSlot)
       || (relay.replacesFrameSlot != null && relay.replacesFrameSlot === owner.frameSlot)
+      || ancestorReplaced
       || (Number.isInteger(relay.frameId) && relay.frameId === owner.frameId);
   // A sibling's own reload cannot make it a replacement. A slot first seen
   // after departure can qualify with its own real media load.
@@ -550,6 +554,7 @@ function rememberKodikOwner(state, player, relay) {
     episode: relay.episode, receivedAt: relay.receivedAt, documentId: player.documentId,
     slotId: slot.id, mount: slot.mount, sourceId: slot.sourceId ?? (sameOwner ? owner.sourceId : undefined),
     frameId: relay.frameId, frameSlot: relay.frameSlot,
+    ancestorFrameSlots: relay.ancestorFrameSlots,
     relayDocumentId: relay.documentId, relayFrameId: relay.documentFrameId,
     nativeObservedAt: player.observedAt, mediaGeneration: player.mediaGeneration,
   };
@@ -569,6 +574,7 @@ function kodikRelayEvidence(state, resolvedFrame, documentId, player, mediaBound
   const relayReport = state.frameReports?.[relayDocumentId];
   const relay = { episode, receivedAt, origin: resolvedFrame.kodikRelayOrigin,
     frameId: report?.frameId, frameSlot: resolvedFrame.targetFrameSlot,
+    ancestorFrameSlots: resolvedFrame.ancestorFrameSlots,
     replacesFrameSlot: resolvedFrame.replacesTargetFrameSlot, documentId: relayDocumentId,
     documentFrameId: relayReport?.frameId, predecessorDocumentId: relayReport?.kodikPredecessor?.documentId, stale: false };
   const staleChild = childBoundary && !(receivedAt > childBoundary);

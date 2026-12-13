@@ -483,6 +483,8 @@ pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
       }
     </script>
   </body></html>`];
+pages['/kodik-branch.html'] = ['text/html; charset=utf-8', `<!doctype html>
+  <iframe id="leaf" src="http://127.0.0.1:4178/kodik-video.html" width="780" height="420"></iframe>`];
 pages['/kodik-video.html'] = [
   pages['/nested-video.html'][0],
   pages['/nested-video.html'][1].replace('</body>', `<script>
