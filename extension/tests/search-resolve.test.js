@@ -4813,6 +4813,8 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
     if (['new-video', 'sibling-video'].includes(target.documentId)) return { ok: true };
     throw new Error('Could not establish connection. Receiving end does not exist.');
   };
+  // A probe that recently found the predecessor alive cannot defer checking a new document.
+  vm.runInContext("stateByTab['7'].frameReports['old-video'].disconnectCheckAt = Date.now()", context);
   const replacementUrl = video + '?quality=720#play';
   await send(3, 'new-video', replacementUrl, 11, { type: 'frame-visibility', pageUrl: replacementUrl, frames: [] });
   assert.deepEqual(nativeLookups, ['old-video']);
@@ -4853,6 +4855,130 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
     type: 'frame-visibility', pageUrl: video, frames: [], observedAt: recoveredAt,
   });
   assert.ok((await state()).frameReports['old-video']);
+});
+
+test('Kodik logical ownership across native media changes and relay orders', async t => {
+  const cases = [
+    ['same', [null, null, 7, 7]],
+    ['generation', [8, 8, null, null, 8, null, 7]],
+    ['mount', [8, 8, null, null]],
+    ['document', [8, 8, 7, 7]],
+  ];
+  const orders = ['relay-first', 'media-first', 'same-label', 'return',
+    'late-initial-visibility', 'provisional-label', 'zero-then-return'];
+  for (const [replacement, outcomes] of cases) {
+    for (const [index, order] of orders.slice(0, outcomes.length).entries()) {
+      await t.test(`${replacement} / ${order}`, async () => {
+        const { context, storage, chrome } = loadServiceWorker({
+          fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        });
+        const now = Date.now();
+        const top = 'https://anime.example/watch';
+        const video = 'https://media.example/video';
+        const sibling = 'https://media.example/second-player';
+        context.statusIcon = (size, state) => ({ size, key: context.actionIconRenderKey(state) });
+        chrome.tabs.sendMessage = async () => ({ ok: true });
+        let step = 0;
+        const send = async (frameId, id, url, message, at = ++step) => {
+          chrome.runtime.onMessage.listener({
+            documentUrl: url, documentToken: id + '-token-1234567890',
+            observedAt: now + at, ...message,
+          }, { id: chrome.runtime.id, frameId, documentId: id, url, tab: { id: 7, url: top } }, () => {});
+          await new Promise(resolve => setImmediate(resolve));
+          await vm.runInContext("tabQueues['7']", context);
+        };
+        const frame = (src, episode) => ({ src, visible: true, episode, kodik: true,
+          rect: { width: 800, height: 450 } });
+        let sequence = 0;
+        const report = episode => ({ type: 'frame-visibility', pageUrl: top,
+          visibilitySequence: ++sequence, frames: [frame(video, episode), frame(sibling, 4)] });
+        const relay = episode => send(0, 'top', top, report(episode));
+        const visibility = (frameId, id, url) => send(frameId, id, url,
+          { type: 'frame-visibility', pageUrl: url, frames: [] });
+        const progress = (url, time, mount = 1, generation = 1) => ({
+          type: 'player-progress', frameUrl: url, playerInstanceId: `video-${mount}`,
+          frameMediaSlot: { id: 'video-1', mount }, mediaGeneration: generation,
+          currentTime: time, duration: 310, locallyVisible: true, playbackStarted: true,
+          playing: false, paused: true, reason: 'pause',
+        });
+        const state = async () => (await storage.session.get('tab:7'))['tab:7'];
+        await send(0, 'top', top, { type: 'page-observed', url: top });
+        const lateVisibility = order === 'late-initial-visibility' || order === 'provisional-label';
+        const originalRelay = report(lateVisibility ? null : 7);
+        await send(0, 'top', top, originalRelay);
+        await visibility(1, 'main-video', video);
+        const initial = progress(video, 160);
+        if (order === 'provisional-label') initial.episode = 7;
+        await send(1, 'main-video', video, initial);
+        if (lateVisibility) {
+          await relay(7);
+          const firstBinding = (await state()).players['main-video:video-1'].kodikBinding;
+          assert.equal(firstBinding.episode, 7);
+          assert.equal(firstBinding.generation, 1);
+        }
+        await visibility(2, 'sibling-video', sibling);
+        await send(2, 'sibling-video', sibling, progress(sibling, 67));
+        const predecessorSample = step;
+        const document = replacement === 'document' ? 'new-video' : 'main-video';
+        const sample = time => progress(video, time, replacement === 'mount' ? 2 : 1,
+          replacement === 'generation' ? 2 : 1);
+
+        if (replacement === 'document') {
+          await relay(null);
+          await visibility(1, document, video);
+        }
+        if (order === 'relay-first' || order === 'return') await relay(8);
+        if (order === 'same-label') await relay(7);
+        if (order === 'media-first' || order === 'late-initial-visibility') {
+          await send(1, document, video, sample(21));
+          const unconfirmed = await state();
+          const candidate = unconfirmed.players[`${document}:video-1`];
+          if (replacement === 'document') {
+            assert.equal(candidate.episode ?? null, null);
+            assert.notEqual(unconfirmed.player?.documentId, document);
+          } else if (replacement !== 'same') {
+            assert.equal(candidate.currentTime ?? null, null);
+          }
+          await relay(8);
+          if (replacement !== 'document') {
+            assert.equal((await state()).players[`${document}:video-1`].currentTime ?? null, null);
+          }
+        }
+        if (order === 'return') await relay(7);
+        if (order === 'provisional-label') {
+          // A provisional top-DOM label must not bypass relay invalidation.
+          vm.runInContext("stateByTab['7'].players['main-video:video-1'].episodeSignalKind = 'top-dom'", context);
+          await relay(8);
+          assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
+          await send(1, document, video, { ...progress(video, 173), episode: 7 });
+        } else if (order === 'zero-then-return') {
+          await relay(8);
+          await send(1, document, video, { ...sample(0), readyState: 1, reason: 'loadedmetadata' });
+          const zero = (await state()).players['main-video:video-1'];
+          assert.equal(zero.currentTime ?? null, null);
+          assert.equal(zero.kodikBinding.episode, 8);
+          assert.equal(zero.kodikBinding.generation, 2);
+          await relay(7);
+          await send(1, document, video, progress(video, 15, 1, 3));
+          assert.equal((await state()).players['main-video:video-1'].currentTime, 15);
+          await send(1, document, video, progress(video, 173, 1, 3));
+        } else {
+          await send(1, document, video, sample(173));
+        }
+        await send(0, 'top', top, originalRelay);
+        await send(1, 'main-video', video, progress(video, 169), predecessorSample);
+
+        const saved = await state();
+        const main = saved.players[`${document}:video-1`];
+        assert.equal(main.currentTime ?? null, outcomes[index] == null ? null : 173);
+        if (outcomes[index] != null) assert.equal(main.episode, outcomes[index]);
+        assert.equal(saved.players['sibling-video:video-1'].episode, 4);
+        assert.equal(saved.players['sibling-video:video-1'].currentTime, 67);
+        if (replacement === 'mount') assert.equal(main.playerInstanceId, 'video-2');
+        if (replacement === 'document') assert.equal(saved.players['main-video:video-1'], undefined);
+      });
+    }
+  }
 });
 
 test('ordinary retry never publishes a revoked old alias, even temporarily', async () => {

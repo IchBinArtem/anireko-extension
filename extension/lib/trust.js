@@ -222,7 +222,10 @@
     if (message.type === 'player-progress') {
       const duration = message.duration;
       const current = message.currentTime;
-      if ((duration != null && (!Number.isFinite(duration) || duration < 0 || duration > 86400))
+      const slot = message.frameMediaSlot;
+      if ((slot != null && (Number(sender.frameId || 0) === 0 || typeof slot.id !== 'string' || !/^video-\d{1,12}$/u.test(slot.id)
+          || !Number.isSafeInteger(slot.mount) || slot.mount < 1))
+        || (duration != null && (!Number.isFinite(duration) || duration < 0 || duration > 86400))
         || (current != null && (!Number.isFinite(current) || current < 0 || current > 86400))
         || (message.episode != null
           && (!Number.isInteger(message.episode) || message.episode < 1 || message.episode > 5000))

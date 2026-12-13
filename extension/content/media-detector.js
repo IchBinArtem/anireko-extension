@@ -485,13 +485,15 @@
   }
 
   const frameMediaSlots = new WeakMap();
+  const maxFrameMediaSlots = 20;
   const maxPendingSources = 32;
 
   function frameRouteState(video, runtime) {
     if (window === window.top) return null;
     if (runtime.frameRoute) return runtime.frameRoute;
     const parent = video.parentNode;
-    const slot = parent && frameMediaSlots.get(parent);
+    const slots = parent && frameMediaSlots.get(parent);
+    const slot = slots && Array.from(slots).find(candidate => candidate.owner.id === video.id);
     // Only a replacement in the same slot may keep the route binding. A
     // different player (including another still-mounted video) starts fresh.
     const sameNamedSlot = video.id && slot?.owner.id === video.id;
@@ -506,10 +508,23 @@
       : source === slot.media.source);
     if (slot && !slot.owner.isConnected && (sameNamedSlot || sameAnonymousMedia)) {
       slot.owner = video;
+      slot.mount += 1;
       return runtime.frameRoute = slot;
     }
-    const route = runtime.frameRoute = { owner: video, media: null, pending: null, selection: null };
-    if (parent && (!slot || !slot.owner.isConnected)) frameMediaSlots.set(parent, route);
+    const route = runtime.frameRoute = {
+      owner: video, id: videoId(video), mount: 1, media: null, pending: null, selection: null,
+    };
+    if (parent && (!slot || !slot.owner.isConnected)) {
+      const parentSlots = slots || new Set();
+      if (slot) parentSlots.delete(slot);
+      if (parentSlots.size >= maxFrameMediaSlots) {
+        const disconnected = Array.from(parentSlots).find(candidate => !candidate.owner.isConnected);
+        if (!disconnected) return route;
+        parentSlots.delete(disconnected);
+      }
+      parentSlots.add(route);
+      frameMediaSlots.set(parent, parentSlots);
+    }
     return route;
   }
 
@@ -694,6 +709,7 @@
       player: playerKind(),
       frameUrl: location.href,
       episode: reportedEpisode,
+      frameMediaSlot: routeState ? { id: routeState.id, mount: routeState.mount } : undefined,
       frameRouteRevision: window !== window.top ? resumeRoute : undefined,
       frameRouteEpisode: route ? true : undefined,
       frameRoutePending: route?.pending === true ? true : undefined,
