@@ -10,6 +10,7 @@
   const observedShadowRoots = new WeakSet();
   let mediaObserver = null;
   let frameVisibilityTimer = null;
+  let frameVisibilitySequence = 0;
   let nextVideoId = 1;
   let lastEpisode = null;
   let eventEpisode = null;
@@ -35,6 +36,19 @@
   let resumeRoute = 0;
   let resumeRouteUrl = location.href.split('#', 1)[0];
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === 'anireko-refresh-frame-visibility') {
+      if (extensionContextAlive && sender.id === chrome.runtime.id) reportFrameVisibility();
+      return;
+    }
+    if (message?.type === 'anireko-refresh-initial-detector') {
+      if (extensionContextAlive && sender.id === chrome.runtime.id) {
+        reportFrameVisibility();
+        for (const video of connectedVideos) {
+          if (video.isConnected) reportPlayerState(video, 'initial-state-refresh');
+        }
+      }
+      return;
+    }
     if (message?.type === 'anireko-detector-status') {
       if (extensionContextAlive) {
         refreshResumeRoute();
@@ -451,6 +465,11 @@
     }).catch(() => {});
   }
 
+  function receiptTime() {
+    const clock = globalThis.performance;
+    return clock ? clock.timeOrigin + clock.now() : Date.now();
+  }
+
   function videoId(video) {
     if (!videoIds.has(video)) videoIds.set(video, `video-${nextVideoId++}`);
     return videoIds.get(video);
@@ -473,9 +492,138 @@
     return buttons.length === 1 ? recognitionApi.uniqueSelectedEpisode([buttons[0].textContent.trim()]) : null;
   }
 
+  function hasReplacementMedia(video, previous) {
+    return video.readyState >= 1 && (video.srcObject
+      ? video.srcObject !== previous.object
+      : video.currentSrc && video.currentSrc !== previous.source && (!video.src || video.src === video.currentSrc));
+  }
+
+  const frameMediaSlots = new WeakMap();
+  const maxFrameMediaSlots = 20;
+  const maxPendingSources = 32;
+
+  const nativeSourceUrls = new Map();
+  const nativeSourceObjects = new WeakMap();
+  let nextNativeSourceId = 0;
+
+  function nativeSourceId(video) {
+    const source = video.srcObject || video.currentSrc;
+    if (!source || video.readyState === 0) return undefined;
+    const records = video.srcObject ? nativeSourceObjects : nativeSourceUrls;
+    if (!records.has(source)) {
+      // Preserve stable IDs for earlier URLs. After the cap, new URLs
+      // simply cannot prove a cross-slot media change in this document.
+      if (records === nativeSourceUrls && nativeSourceUrls.size >= 128) return undefined;
+      records.set(source, ++nextNativeSourceId);
+    }
+    return records.get(source);
+  }
+
+  function frameRouteState(video, runtime, observedAt) {
+    if (window === window.top) return null;
+    if (runtime.frameRoute) return runtime.frameRoute;
+    const parent = video.parentNode;
+    const slots = parent && frameMediaSlots.get(parent);
+    const slot = slots && Array.from(slots).find(candidate => candidate.owner.id === video.id);
+    // Only a replacement in the same slot may keep the route binding. A
+    // different player (including another still-mounted video) starts fresh.
+    const sameNamedSlot = video.id && slot?.owner.id === video.id;
+    const anonymousReplacement = !video.id && slot && !slot.owner.id && slot.media && !slot.owner.isConnected
+      && Array.from(parent.children).every(child => child === video || child.tagName !== 'VIDEO');
+    const source = video.src || video.currentSrc;
+    // A <source> child or a delayed assignment may not yet have a URL.
+    // Wait for concrete media before either adopting or replacing the slot.
+    if (anonymousReplacement && !video.srcObject && !source) return null;
+    if (slot && !slot.owner.isConnected && (sameNamedSlot || anonymousReplacement)) {
+      slot.owner = video;
+      slot.mount += 1;
+      slot.replaces = null;
+      return runtime.frameRoute = slot;
+    }
+    const route = runtime.frameRoute = {
+      owner: video, id: videoId(video), mount: 1, media: null, pending: null, selection: null,
+      nativeMedia: null, mediaVersion: 0, mountParent: parent, firstSeenAt: observedAt,
+    };
+    if (parent && (!slot || !slot.owner.isConnected)) {
+      const parentSlots = slots || new Set();
+      if (slot) parentSlots.delete(slot);
+      if (parentSlots.size >= maxFrameMediaSlots) {
+        const disconnected = Array.from(parentSlots).find(candidate => !candidate.owner.isConnected);
+        if (!disconnected) return route;
+        parentSlots.delete(disconnected);
+      }
+      parentSlots.add(route);
+      frameMediaSlots.set(parent, parentSlots);
+    }
+    return route;
+  }
+
+  function framePlaybackRoute(video, state, selection) {
+    if (!state) return null;
+    const url = location.href.split('#', 1)[0];
+    const episode = recognitionApi.episodeFromPlayerUrl(url);
+    const previous = state.media;
+    if (!state.pending && previous && previous.url !== url && episode != null && episode !== previous.episode) {
+      state.pending = { sourceOwners: new Map(), objectOwners: new WeakMap() };
+    }
+    const pending = state.pending;
+    if (!pending) {
+      const bound = state.selection;
+      if (bound?.url !== url) {
+        state.selection = null;
+        return null;
+      }
+      const replacement = previous && hasReplacementMedia(video, previous);
+      if (!replacement && selection === bound.episode) bound.confirmedSelection = true;
+      if (previous && video.readyState === 0) return { episode: bound.episode, pending: true };
+      if (replacement) {
+        // A playback sample cannot establish which episode a new source owns.
+        // Keep the old source as the anchor until the episode UI confirms the replacement.
+        const sourceEpisode = video.srcObject ? null : recognitionApi.episodeFromPlayerUrl(video.currentSrc);
+        if (selection != null && selection !== bound.episode
+          && (bound.confirmedSelection || selection !== bound.stale)) {
+          if ((sourceEpisode != null && sourceEpisode !== selection) || video.seeking || !(video.currentTime > 0)) {
+            return { episode: bound.episode, pending: true };
+          }
+          state.selection = null;
+          return null;
+        }
+        const confirmedBySource = sourceEpisode === bound.episode;
+        if (!confirmedBySource || video.seeking || !(video.currentTime > 0)) {
+          return { episode: bound.episode, pending: true };
+        }
+      }
+      return bound;
+    }
+
+    const requested = video.src || video.currentSrc;
+    if (video.srcObject) {
+      if (video.srcObject !== previous.object && !pending.objectOwners.has(video.srcObject)) {
+        pending.objectOwners.set(video.srcObject, url);
+      }
+    } else if (requested && requested !== previous.source && !pending.sourceOwners.has(requested)
+      && pending.sourceOwners.size < maxPendingSources) {
+      pending.sourceOwners.set(requested, url);
+    }
+    // A request belongs to the route where it was first observed. A return
+    // can admit that route's request without accepting it on an intervening route.
+    const sourceOwner = video.srcObject
+      ? pending.objectOwners.get(video.srcObject) : pending.sourceOwners.get(video.currentSrc);
+    const returned = url === previous.url && video.currentSrc === previous.source
+      && video.srcObject === previous.object && video.src === previous.requestedSource;
+    const replaced = sourceOwner === url && hasReplacementMedia(video, previous);
+    if (!returned && !replaced) return { episode, pending: true };
+
+    state.pending = null;
+    const resolved = returned ? previous.episode : episode;
+    state.selection = resolved == null ? null : { url, episode: resolved,
+      stale: selection, previousEpisode: previous.episode, confirmedSelection: selection === resolved };
+    return state.selection;
+  }
   function reportPlayerState(video, reason, seek = null, seekEpisode = null) {
     handleUrlChangeIfAny();
     const now = Date.now();
+    const observationTime = receiptTime();
     const runtime = videoRuntime.get(video) || { lastReportAt: 0, watchedEpisode: null };
     const dreamCast = isDreamCastRelease() || (initialDreamCastDocument && dreamCastNavigatedAway);
     if (dreamCast && !video.closest('#player') && !videoIds.has(video)) return;
@@ -483,10 +631,18 @@
     if (!dreamCast && reason === 'timeupdate' && !rawWatched && !runtime.deferredSeek && now - runtime.lastReportAt < 5000) return;
     // The embedded player updates its selected episode button while the
     // outer web component can retain the episode it was initialized with.
-    const selectedEpisode = selectedEmbeddedEpisode();
-    const sameSource = runtime.reportedSource === video.currentSrc;
+    const selection = selectedEmbeddedEpisode();
+    const routeState = frameRouteState(video, runtime, observationTime);
+    if (window !== window.top && (!routeState || routeState.owner !== video)) return;
+    let route = framePlaybackRoute(video, routeState, selection);
+    if (route && !route.pending && selection != null && selection !== route.stale
+      && selection !== route.previousEpisode && selection !== route.episode) {
+      routeState.selection = route = null;
+    }
+    const selectedEpisode = route ? null : selection;
+    const sameSource = runtime.reportedSource === video.currentSrc && runtime.reportedObject === video.srcObject;
     const retainedSelection = sameSource ? runtime.reportedSelection : null;
-    const episode = selectedEpisode ?? retainedSelection ?? readEpisode(true);
+    const episode = route ? route.episode : selectedEpisode ?? retainedSelection ?? readEpisode(true);
     const changedOnSameSource = selectedEpisode !== null && sameSource && runtime.reportedEpisode !== episode;
     // Both orders of a chip change and currentTime assignment in one task
     // deliver seeking after the label has changed. Never export that jump.
@@ -501,7 +657,7 @@
       }
       return;
     }
-    if ((changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
+    if (!route && (changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
       if (reason === 'seeked' && seek) {
         // A no-op seek can be ahead of the last playing timeupdate.
         const delta = seek.to - seek.from;
@@ -537,30 +693,53 @@
       // lost, but must not supersede an already valid replacement.
       if (video !== current && (video !== dreamCastLastValidVideo || episode !== null)) return;
     }
-    if (runtime.src !== video.src || runtime.currentSrc !== video.currentSrc || runtime.srcObject !== video.srcObject || !runtime.mediaGeneration) {
+    const sourceChanged = runtime.currentSrc !== video.currentSrc || runtime.srcObject !== video.srcObject;
+    const mediaChanged = window === window.top
+      ? runtime.src !== video.src || sourceChanged
+      : video.readyState >= 1 && (sourceChanged || runtime.nativeReloadReady);
+    // An identical source surviving a DOM remount is still the old media.
+    // A native reload on the same element, or a new loaded source, advances
+    // the logical media independently of the mount number.
+    if (routeState && video.readyState >= 1 && (video.currentSrc || video.srcObject)) {
+      const previousMedia = routeState.nativeMedia;
+      if (!previousMedia || previousMedia.url !== video.currentSrc || previousMedia.object !== video.srcObject
+        || (previousMedia.video === video && runtime.nativeReloadReady)) routeState.mediaVersion += 1;
+      routeState.nativeMedia = { video, url: video.currentSrc, object: video.srcObject };
+    }
+    if (!runtime.mediaGeneration || mediaChanged) {
+      runtime.nativeReloadReady = false;
       runtime.src = video.src;
       runtime.currentSrc = video.currentSrc;
       runtime.srcObject = video.srcObject;
       runtime.mediaGeneration = ++mediaGeneration;
+      runtime.mediaStartedAt = observationTime;
       runtime.watchedEpisode = null;
     }
-    const unavailable = dreamCast && (episode === null || video !== dreamCastProof?.video);
-    const reportedEpisode = unavailable ? null : episode;
+    const unavailable = route?.pending === true || runtime.nativeMediaEmptied === true
+      || (dreamCast && (episode === null || video !== dreamCastProof?.video));
+    const reportedEpisode = route?.pending ? episode : unavailable ? null : episode;
     const watched = !unavailable && !runtime.pendingEpisodePlayback && rawWatched;
     // Cheap pre-throttle BEFORE the episode scan: readEpisode() walks the DOM
     // (incl. shadow roots) and must not run on every discarded tick.
-    if (!changedOnSameSource && reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
+    if (!route?.pending && !changedOnSameSource && reason === 'timeupdate' && !watched && now - runtime.lastReportAt < 5000
       && !(unavailable && runtime.dreamCastUnavailable !== true)) return;
     const episodeKey = reportedEpisode === null ? 'unknown' : String(reportedEpisode);
     // The 80% transition is reported immediately; everything else (including
     // post-80% progress) keeps flowing under the regular 5s throttle.
     const watchedTransition = watched && runtime.watchedEpisode !== episodeKey;
-    if (!changedOnSameSource && reason === 'timeupdate' && !watchedTransition && now - runtime.lastReportAt < 5000
+    if (!route?.pending && !changedOnSameSource && reason === 'timeupdate' && !watchedTransition && now - runtime.lastReportAt < 5000
       && !(unavailable && runtime.dreamCastUnavailable !== true)) return;
     runtime.lastReportAt = now;
-    runtime.reportedSource = video.currentSrc;
-    runtime.reportedEpisode = reportedEpisode;
-    runtime.reportedSelection = selectedEpisode ?? retainedSelection;
+    if (!route?.pending) {
+      runtime.reportedSource = video.currentSrc;
+      runtime.reportedObject = video.srcObject;
+      runtime.reportedEpisode = reportedEpisode;
+      runtime.reportedSelection = route?.episode ?? selectedEpisode ?? retainedSelection;
+      if (routeState && video.readyState >= 1 && (video.currentSrc || video.srcObject)) {
+        routeState.media = { url: location.href.split('#', 1)[0], episode: reportedEpisode,
+          source: video.currentSrc, requestedSource: video.src, object: video.srcObject };
+      }
+    }
     runtime.dreamCastUnavailable = unavailable;
     if (dreamCast) dreamCastLastValidVideo = unavailable ? null : video;
     if (watched) runtime.watchedEpisode = episodeKey;
@@ -571,8 +750,18 @@
       player: playerKind(),
       frameUrl: location.href,
       episode: reportedEpisode,
+      frameMediaSlot: routeState ? {
+        id: routeState.id, mount: routeState.mount, mediaVersion: routeState.mediaVersion || undefined,
+        firstSeenAt: routeState.firstSeenAt,
+        sourceId: nativeSourceId(video),
+        replacesSlotId: routeState.replaces?.id, replacesMount: routeState.replaces?.mount,
+      } : undefined,
+      frameRouteRevision: window !== window.top ? resumeRoute : undefined,
+      frameRouteEpisode: route ? true : undefined,
+      frameRoutePending: route?.pending === true ? true : undefined,
       playerSequence: dreamCast ? ++dreamCastSequence : undefined,
       mediaGeneration: runtime.mediaGeneration,
+      mediaStartedAt: window !== window.top ? runtime.mediaStartedAt : undefined,
       episodeAuthoritative: dreamCast ? true : undefined,
       currentTime: !unavailable && Number.isFinite(video.currentTime) ? video.currentTime : null,
       duration: !unavailable && Number.isFinite(video.duration) ? video.duration : null,
@@ -582,7 +771,7 @@
       playing: !unavailable && !video.paused && !video.ended,
       paused: unavailable || video.paused,
       ended: !unavailable && video.ended,
-      seeking: video.seeking,
+      seeking: !unavailable && video.seeking,
       muted: video.muted,
       volume: video.volume,
       playbackRate: Number.isFinite(video.playbackRate) ? video.playbackRate : 1,
@@ -590,7 +779,7 @@
       locallyVisible: isLocallyVisible(video),
       seek: unavailable ? null : seek,
       reason,
-      observedAt: now
+      observedAt: observationTime
     }).catch(() => {});
   }
 
@@ -611,8 +800,15 @@
     connectedVideos.add(video);
     if (boundVideos.has(video)) return;
     boundVideos.add(video);
-    video.addEventListener('emptied', () => {
+    video.addEventListener('loadstart', () => {
+      const frameRoute = videoRuntime.get(video)?.frameRoute;
+      if (frameRoute?.pending || (frameRoute?.media && frameRoute.media.url !== location.href.split('#', 1)[0])) {
+        reportPlayerState(video, 'loadstart');
+      }
+    }, { passive: true });
+    video.addEventListener('emptied', (event) => {
       const runtime = videoRuntimeOf(video);
+      if (window !== window.top && event?.isTrusted) runtime.nativeMediaEmptied = true;
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
       runtime.deferredSeek = null;
@@ -625,7 +821,12 @@
       runtime.sampleRate = video.paused ? 0 : video.playbackRate;
     };
     for (const event of ['loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'ratechange']) {
-      video.addEventListener(event, () => {
+      video.addEventListener(event, (mediaEvent) => {
+        if (window !== window.top && event === 'loadedmetadata' && mediaEvent?.isTrusted) {
+          const runtime = videoRuntimeOf(video);
+          runtime.nativeReloadReady = runtime.nativeMediaEmptied === true;
+          runtime.nativeMediaEmptied = false;
+        }
         if (['play', 'pause', 'ratechange'].includes(event) && !video.seeking && videoRuntimeOf(video).seekFrom == null) sampleClock();
         reportPlayerState(video, event);
       }, { passive: true });
@@ -695,10 +896,16 @@
       if (video) reportPlayerState(video, 'episode-change');
       return;
     }
+    const frameVideo = window !== window.top ? [...connectedVideos].find(video => video.isConnected) : null;
+    const frameRuntime = frameVideo && videoRuntime.get(frameVideo);
+    if (frameRuntime?.frameRoute?.pending || frameRuntime?.frameRoute?.selection) {
+      reportPlayerState(frameVideo, 'episode-change');
+      return;
+    }
     const episode = readEpisode();
     if (episode === null || (episode === lastEpisode && !authoritative)) return;
     lastEpisode = episode;
-    const video = document.querySelector('video');
+    const video = frameVideo ?? document.querySelector('video');
     if (!video) {
       // Shadow-DOM/web-component players: the actual <video> lives in a
       // cross-origin frame that does not know the episode number. The top
@@ -739,6 +946,7 @@
       readyState: video.readyState,
       locallyVisible: isLocallyVisible(video),
       reason: 'episode-change',
+      frameRouteRevision: window !== window.top ? resumeRoute : undefined,
       episodeAuthoritative: authoritative,
       observedAt: Date.now()
     }).catch(() => {});
@@ -754,9 +962,49 @@
   }
 
   const kodikFrameEpisodes = new WeakMap();
+  const kodikRelayIds = new WeakMap();
+  let nextKodikRelayId = 0;
+  const observedKodikFrames = new WeakSet();
+  const completedFrameLoads = new WeakSet();
+  // Light DOM frame loads are observable from before the first iframe exists.
+  // If injected later or across a shadow boundary, require initial-document proof.
+  const tracksInitialFrameLoads = document.readyState === 'loading' && !document.querySelector('iframe');
+  if (tracksInitialFrameLoads) {
+    document.addEventListener('load', event => {
+      if (event.target?.tagName === 'IFRAME') completedFrameLoads.add(event.target);
+    }, { capture: true, passive: true });
+  }
+  function observeKodikFrame(frame) {
+    if (observedKodikFrames.has(frame)) return;
+    observedKodikFrames.add(frame);
+    // An accessible initial about:blank followed by the declared load gives
+    // us evidence an opaque relay belongs to the first real document.
+    const initialDocument = frame.contentDocument?.URL === 'about:blank';
+    const awaitingFirstLoad = tracksInitialFrameLoads && frame.getRootNode() === document
+      && !completedFrameLoads.has(frame);
+    let initialSrc = initialDocument || awaitingFirstLoad ? frame.src : null;
+    const sourceObserver = initialSrc ? new MutationObserver(() => {
+      initialSrc = null;
+      kodikFrameEpisodes.delete(frame);
+      if (started) reportFrameVisibility();
+    }) : null;
+    sourceObserver?.observe(frame, { attributes: true, attributeFilter: ['src', 'srcdoc'] });
+    frame.addEventListener('load', () => {
+      sourceObserver?.disconnect();
+      const known = kodikFrameEpisodes.get(frame);
+      const sameSource = known?.src === frame.src;
+      const sameDocument = known?.document && known.document === frame.contentDocument;
+      const firstOpaqueLoad = sameSource && initialSrc === frame.src
+        && known.document === null && frame.contentDocument === null;
+      initialSrc = null;
+      if (!known || (sameSource && (sameDocument || firstOpaqueLoad))) return;
+      kodikFrameEpisodes.delete(frame);
+      reportFrameVisibility();
+    });
+  }
 
   function reportEpisodeMessage(event) {
-    if (window !== window.top || !event?.source) return;
+    if (!event?.source) return;
     let payload = event.data;
     if (typeof payload === 'string') {
       try {
@@ -767,10 +1015,11 @@
     }
     const eventType = String(payload?.eventType || payload?.type || payload?.event || '').toLowerCase();
     const kodikEpisode = payload?.key === 'kodik_player_current_episode';
-    if (!kodikEpisode && ![
+    if (!started && !kodikEpisode) return;
+    if (!kodikEpisode && (window !== window.top || ![
       'selectepisode', 'episodechangedinfullscreen', 'episodechange',
       'nextepisode', 'prevepisode'
-    ].includes(eventType)) return;
+    ].includes(eventType))) return;
     // Accept the protocol only from an iframe that belongs to the detected
     // player tree. A same-page script must not be able to forge episode state
     // with window.postMessage().
@@ -779,12 +1028,17 @@
     if (!fromPlayerFrame) return;
     if (kodikEpisode) {
       const src = fromPlayerFrame.src;
-      if (!fromPlayerFrame.closest('#player_kodik') || !URL.canParse(src)
-        || event.origin !== new URL(src).origin) return;
+      if (!URL.canParse(src) || event.origin !== new URL(src).origin
+        || !fromPlayerFrame.closest('#player_kodik')) return;
       const episode = recognitionApi.episodeFromEventDetail(payload.value?.episode ?? payload.value);
       if (episode === null) return;
-      kodikFrameEpisodes.set(fromPlayerFrame, { src, episode });
-      reportFrameVisibility();
+      observeKodikFrame(fromPlayerFrame);
+      if (!kodikRelayIds.has(fromPlayerFrame)) kodikRelayIds.set(fromPlayerFrame, ++nextKodikRelayId);
+      kodikFrameEpisodes.set(fromPlayerFrame, {
+        src, document: fromPlayerFrame.contentDocument, episode, receivedAt: receiptTime(),
+        id: kodikRelayIds.get(fromPlayerFrame),
+      });
+      if (started) reportFrameVisibility();
       return;
     }
     const src = fromPlayerFrame.src;
@@ -884,19 +1138,78 @@
     }).catch(() => {});
   }
 
+  const nativeFrameSlots = new WeakMap();
+  const replacedFrameSlots = new WeakMap();
+  let hadFrameFork = false;
+  const measuredChildFrames = new Set();
+  const childFrameResizeObserver = window !== window.top && typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => reportFrameVisibility()) : null;
+  const namedFrameSlots = new Map();
+  let nextNativeFrameSlot = 0;
+
+  function nativeFrameSlotId(frame) {
+    if (nativeFrameSlots.has(frame)) return nativeFrameSlots.get(frame);
+    const previous = frame.id && namedFrameSlots.get(frame.id);
+    const reused = previous && !previous.element.isConnected && previous.parent === frame.parentNode;
+    const id = reused ? previous.id : ++nextNativeFrameSlot;
+    nativeFrameSlots.set(frame, id);
+    if (frame.id && (reused || (!previous && namedFrameSlots.size < 128))) {
+      namedFrameSlots.set(frame.id, { id, element: frame, parent: frame.parentNode });
+    }
+    return id;
+  }
+
+  function rememberFrameReplacement(record) {
+    const removed = Array.from(record.removedNodes).filter((node) => node.tagName === 'IFRAME');
+    if (removed.length !== 1) return;
+    const [previous] = removed;
+    const previousSlot = nativeFrameSlots.get(previous);
+    if (!previousSlot || previous.isConnected) return;
+    const added = Array.from(record.addedNodes).filter((node) => node.tagName === 'IFRAME');
+    const candidates = added.length || !previous.id ? added : Array.from(record.target.children || [])
+      .filter((node) => node.tagName === 'IFRAME' && node.id === previous.id);
+    if (candidates.length !== 1) return;
+    const [replacement] = candidates;
+    if (replacement.parentNode !== record.target || !replacement.isConnected) return;
+    if (nativeFrameSlotId(replacement) !== previousSlot) replacedFrameSlots.set(replacement, previousSlot);
+  }
+
   function reportFrameVisibility() {
-    const frames = deepQueryAll('iframe')
+    const childFrames = deepQueryAll('iframe')
       .filter((frame) => /^https?:/iu.test(frame.src || '') && frame.src.length <= 2000)
-      .slice(0, 50).map((frame) => ({
-        src: frame.src,
-        visible: isLocallyVisible(frame),
-        episode: episodeFromKodikFrame(frame)
-          ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
-        rect: {
-          width: Math.round(frame.getBoundingClientRect().width),
-          height: Math.round(frame.getBoundingClientRect().height)
-        }
-      }));
+      .slice(0, 50);
+    // Later reports may arrive before the first report of the fork.
+    hadFrameFork ||= childFrames.length > 1;
+    if (childFrameResizeObserver) {
+      for (const frame of measuredChildFrames) {
+        if (childFrames.includes(frame)) continue;
+        childFrameResizeObserver.unobserve(frame);
+        measuredChildFrames.delete(frame);
+      }
+      for (const frame of childFrames) {
+        if (measuredChildFrames.has(frame)) continue;
+        measuredChildFrames.add(frame);
+        childFrameResizeObserver.observe(frame);
+      }
+    }
+    const frames = childFrames.map((frame) => {
+        const kodikRelay = kodikRelayForFrame(frame);
+        return {
+          src: frame.src,
+          frameSlotId: nativeFrameSlotId(frame),
+          replacesFrameSlotId: replacedFrameSlots.get(frame),
+          visible: isLocallyVisible(frame),
+          kodik: frame.closest('#player_kodik') ? true : undefined,
+          kodikRelayAt: kodikRelay?.receivedAt,
+          kodikRelayId: kodikRelay?.id,
+          episode: kodikRelay?.episode
+            ?? recognitionApi.episodeFromPlayerUrl(frame.src || '') ?? episodeFromFrameHost(frame),
+          rect: {
+            width: Math.round(frame.getBoundingClientRect().width),
+            height: Math.round(frame.getBoundingClientRect().height)
+          }
+        };
+      });
     const ownsVideo = Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
     const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle()) : ownsVideo;
     if (!frameVisibilityTimer && shouldPoll) {
@@ -907,15 +1220,20 @@
     }
     safeSendMessage({
       type: 'frame-visibility',
+      visibilitySequence: ++frameVisibilitySequence,
+      hadFrameFork: hadFrameFork || undefined,
+      documentStartedAt: globalThis.performance?.timeOrigin,
       pageUrl: location.href,
       frames,
-      observedAt: Date.now()
+      observedAt: receiptTime()
     }).catch(() => {});
   }
 
-  function episodeFromKodikFrame(frame) {
+  function kodikRelayForFrame(frame) {
+    if (!frame.closest('#player_kodik')) return null;
+    observeKodikFrame(frame);
     const known = kodikFrameEpisodes.get(frame);
-    return known?.src === frame.src && frame.closest('#player_kodik') ? known.episode : null;
+    return known?.src === frame.src && known.document === frame.contentDocument ? known : null;
   }
 
   function episodeFromFrameHost(frame) {
@@ -980,9 +1298,23 @@
       reportFrameVisibility();
       return;
     }
-    document.querySelectorAll('video').forEach((video) => reportPlayerState(video, 'frame-navigation'));
+    for (const video of connectedVideos) {
+      if (video.isConnected) reportPlayerState(video, 'frame-navigation');
+    }
     reportEpisodeIfChanged();
     reportVoiceIfChanged();
+  }
+
+  function markNamedVideoReplacement(video) {
+    const predecessor = videoRuntime.get(video)?.frameRoute;
+    if (!video.id || !predecessor?.mountParent) return;
+    const candidates = Array.from(predecessor.mountParent.children)
+      .filter(candidate => candidate.tagName === 'VIDEO' && candidate.isConnected && candidate.id === video.id);
+    if (candidates.length !== 1) return;
+    const successor = videoRuntime.get(candidates[0])?.frameRoute;
+    if (successor && successor !== predecessor && successor.owner === candidates[0]) {
+      successor.replaces = { id: predecessor.id, mount: predecessor.mount };
+    }
   }
 
   function activateObserver(isTop) {
@@ -991,13 +1323,24 @@
       handleUrlChangeIfAny();
       for (const video of connectedVideos) {
         if (video.isConnected) continue;
+        markNamedVideoReplacement(video);
         reportPlayerState(video, 'player-close');
         connectedVideos.delete(video);
       }
+      const route = location.href.split('#', 1)[0];
+      const routedVideos = isTop ? [] : [...connectedVideos].filter(video => {
+        const state = videoRuntime.get(video)?.frameRoute;
+        return state?.owner === video && state.selection?.url === route;
+      });
+      let chipChanged = false;
       let mediaAdded = false;
       let episodeUiAdded = false;
       let visibilityChanged = false;
       for (const record of records) {
+        if (routedVideos.length && !chipChanged && record.type !== 'attributes') {
+          const target = record.type === 'characterData' ? record.target.parentElement : record.target;
+          chipChanged = Boolean(target?.closest?.('button.chip--episode'));
+        }
         if (record.type === 'attributes') {
           if (isDreamCastRelease() && record.target?.closest?.('#player')
             && ['class','src'].includes(record.attributeName)) episodeUiAdded = true;
@@ -1008,6 +1351,7 @@
           if (record.target?.tagName === 'IFRAME') visibilityChanged = true;
           continue;
         }
+        rememberFrameReplacement(record);
         for (const node of record.removedNodes) {
           if (node.nodeType === Node.ELEMENT_NODE
             && (node.matches?.('iframe') || node.querySelector?.('iframe'))) {
@@ -1015,9 +1359,25 @@
           }
         }
         for (const node of record.addedNodes) {
+          if (routedVideos.length && !chipChanged) {
+            chipChanged = Boolean(node.matches?.('button.chip--episode') || node.querySelector?.('button.chip--episode'));
+          }
           const result = inspectAddedNode(node);
           mediaAdded ||= result.media;
           episodeUiAdded ||= result.episodeUi;
+        }
+      }
+      if (chipChanged) {
+        // Record the chip independently of the playback report throttle.
+        const selection = selectedEmbeddedEpisode();
+        for (const video of routedVideos) {
+          const state = videoRuntime.get(video).frameRoute;
+          const bound = state.selection;
+          if (!state.media || !hasReplacementMedia(video, state.media)) {
+            if (selection === bound.episode) bound.confirmedSelection = true;
+          } else if (selection != null && selection !== bound.episode) {
+            reportPlayerState(video, 'episode-selection');
+          }
         }
       }
       // Shadow hosts may have been attached by any mutation batch — rescan
@@ -1090,8 +1450,12 @@
         document.querySelectorAll('video').forEach(bindVideo);
         deepScanForMedia(true);
         reportFrameVisibility();
+        // The parent may commit its navigation after this wrapper starts.
+        if (hasNestedFrame && !hasVideo) setTimeout(reportFrameVisibility, 1000);
         return true;
       };
+      // A child parsed before startup will not appear in a later mutation.
+      if (activateNeutralFrame(false)) return;
       neutralActivationObserver = new MutationObserver((records) => {
         const addedMedia = records.some((record) => [...record.addedNodes].some((node) => (
           node.nodeType === Node.ELEMENT_NODE
@@ -1115,7 +1479,6 @@
       // must listen before the initial DOM already looks player-like.
       document.addEventListener('episodeChange', reportEpisodeEvent, { capture: true, passive: true });
       document.addEventListener('episodechange', reportEpisodeEvent, { capture: true, passive: true });
-      window.addEventListener('message', reportEpisodeMessage, { capture: true, passive: true });
     }
     if (looksLikePlayerDocument) {
       document.addEventListener('change', () => {
@@ -1155,7 +1518,10 @@
   // not used because it is a cross-world-for-csp resource mismatch". Start once
   // the page has parsed and rendered on its own; the timeout covers background
   // tabs, where animation frames do not run.
+  // Dedicated Kodik relays can arrive before a neutral wrapper starts its
+  // observer. Generic episode messages still require the top frame.
   let started = false;
+  window.addEventListener('message', reportEpisodeMessage, { capture: true, passive: true });
   const startOnce = () => {
     if (started) return;
     started = true;

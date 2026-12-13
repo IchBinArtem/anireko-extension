@@ -7,13 +7,13 @@ const test = require('node:test');
 const root = path.join(__dirname, '..');
 const base = 'https://dreamerscast.com/home/release/621-test';
 
-function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = '', playerWidth = 800 } = {}) {
+function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = '', playerWidth = 800, initialKodik = false, neutralChild = false, parserStartup = false } = {}) {
   const listeners = new Map(), navigation = new Map(), windowListeners = new Map(), sent = [];
   const frameListeners = new Map();
   const frame = {
-    src: 'https://player.example/embed', contentWindow: {},
-    contentDocument: { URL: 'https://player.example/embed' },
-    closest: () => null,
+    tagName: 'IFRAME', src: 'https://player.example/embed', contentWindow: {},
+    contentDocument: { URL: initialKodik ? 'about:blank' : 'https://player.example/embed' },
+    closest: selector => initialKodik && selector === '#player_kodik' ? frame : null,
     getRootNode: () => document,
     addEventListener(type, fn) { frameListeners.set(type, fn); },
     getBoundingClientRect: () => ({width:playerWidth,height:450}),
@@ -23,23 +23,27 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
     currentTime:20, duration:1000, paused:false, ended:false, seeking:false, muted:false, volume:1,
     playbackRate:1, hidden:false, closest:() => ({}), getBoundingClientRect:() => ({width:800,height:450}), addEventListener() {}};
   let hints = 0, dismissedHints = 0;
-  const document = {documentElement:{ append() { hints++; } }, title, readyState:'complete',
+  let frameInserted = !parserStartup;
+  const deferredStart = [];
+  const document = {documentElement:{ append() { hints++; } }, title, readyState:parserStartup ? 'loading' : 'complete',
     createElement() {
       return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {}, remove() { dismissedHints++; } };
     },
     removeEventListener() {},
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type,list); },
     querySelectorAll(selector) { if (selector === 'main h1, article h1' && heading) return [{ textContent: heading, closest: () => null }];
-      if (selector === 'iframe' || selector === 'video, iframe') return [frame];
-      if (selector === '#player video' || selector === 'video') return [video];
+      if (selector === 'iframe' || selector === 'video, iframe') return frameInserted ? [frame] : [];
+      if (selector === '#player video' || selector === 'video') return neutralChild ? [] : [video];
       if (selector === '#player .pjs-player-active-pl') return [{textContent:label}]; return []; },
     querySelector(selector) {
+      if (selector === 'iframe') return frameInserted ? frame : null;
+      if (neutralChild) return null;
       if (selector.startsWith('video, iframe,')) return frame;
       return selector === '#player video' || selector === 'video' ? video : null;
     }};
   const window = {addEventListener(type, fn) { windowListeners.set(type, fn); }};
   if (hasNavigation) window.navigation={addEventListener(type, fn) { navigation.set(type,fn); }};
-  window.top = window;
+  window.top = neutralChild ? {} : window;
   let intervalStarts = 0;
   const context = vm.createContext({document,window,location:new URL(pageUrl), crypto: {},
     chrome:{i18n:{getMessage: key => key},runtime:{id:'extension',
@@ -47,7 +51,7 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
       sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
     getComputedStyle:() => ({display:'block',visibility:'visible',opacity:'1'}),
     MutationObserver:class {observe() {} disconnect() {}}, Element:class {}, Node:{ELEMENT_NODE:1},
-    setTimeout() {}, clearTimeout() {}, requestAnimationFrame() {},
+    setTimeout(fn) { if (parserStartup) deferredStart.push(fn); }, clearTimeout() {}, requestAnimationFrame() {},
     setInterval() {return ++intervalStarts;}, clearInterval() {}, queueMicrotask(fn) {fn();}, URL});
   for (const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
@@ -71,7 +75,24 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
     relay(origin, episode, type = 'episodeChange') {
       windowListeners.get('message')({ origin, source: frame.contentWindow, data: { type, episode } });
     },
-    reloadFrame() { frameListeners.get('load')?.(); },
+    kodik(episode, origin = 'https://player.example') {
+      frame.closest = selector => selector === '#player_kodik' ? frame : null;
+      windowListeners.get('message')?.({ origin, source: frame.contentWindow,
+        data: { key: 'kodik_player_current_episode', value: { episode } } });
+    },
+    frameEpisode() {
+      return sent.filter(message => message.type === 'frame-visibility').at(-1)?.frames[0]?.episode ?? null;
+    },
+    insertOpaqueFrame() { frameInserted = true; frame.contentDocument = null; },
+    finishParsing() {
+      document.readyState = 'interactive';
+      for (const listener of listeners.get('DOMContentLoaded') || []) listener();
+      deferredStart.shift()?.();
+    },
+    reloadFrame() {
+      for (const listener of listeners.get('load') || []) listener({ target: frame });
+      frameListeners.get('load')?.();
+    },
     episode(value) { for (const fn of listeners.get('anireko-dreamcast-prototype') || []) fn({detail:JSON.stringify({episode:value})}); },
     navigate(url) {context.location=new URL(url); if (hasNavigation) navigation.get('currententrychange')({isTrusted:true});
       else windowListeners.get('popstate')();},
@@ -307,4 +328,65 @@ test('SPA navigation dismisses a browser hint without making it account-revocabl
   local.navigate(`${base}?episode=2`);
   assert.equal(local.dismissHint(18), 1);
   assert.equal(local.showHint(), 2);
+});
+
+test('Kodik does not reuse an episode across a same-src reload', () => {
+  const accessible = sensor();
+  accessible.kodik(6);
+  assert.equal(accessible.frameEpisode(), 6);
+  accessible.reloadFrame();
+  assert.equal(accessible.frameEpisode(), 6, 'a load for the already observed document preserves its signal');
+  accessible.frame.contentDocument = { URL: accessible.frame.src };
+  accessible.reloadFrame();
+  assert.equal(accessible.frameEpisode(), null);
+  accessible.kodik(8);
+  assert.equal(accessible.frameEpisode(), 8);
+
+  const opaque = sensor();
+  opaque.frame.contentDocument = null;
+  opaque.kodik(9);
+  assert.equal(opaque.frameEpisode(), 9);
+  opaque.reloadFrame();
+  assert.equal(opaque.frameEpisode(), null, 'two opaque documents cannot be treated as the same document');
+  opaque.kodik(10);
+  assert.equal(opaque.frameEpisode(), 10);
+});
+
+test('Kodik retains an early opaque relay only across a witnessed initial load', () => {
+  const f = sensor(true, { initialKodik: true });
+  f.frame.contentDocument = null;
+  f.kodik(6);
+  assert.equal(f.frameEpisode(), 6);
+  f.reloadFrame();
+  assert.equal(f.frameEpisode(), 6, 'the first load follows an observed initial about:blank');
+  f.reloadFrame();
+  assert.equal(f.frameEpisode(), null, 'a later same-src reload has no document identity');
+  f.kodik(8);
+  assert.equal(f.frameEpisode(), 8);
+});
+
+test('a parser-observed opaque Kodik frame keeps its first relay and clears it on a later load', () => {
+  const f = sensor(true, { parserStartup: true, pageUrl: 'https://anime.example/watch' });
+  f.insertOpaqueFrame();
+  f.kodik(6);
+  f.reloadFrame();
+  f.finishParsing();
+  assert.equal(f.frameEpisode(), 6);
+  f.reloadFrame();
+  assert.equal(f.frameEpisode(), null);
+
+  const alreadyLoaded = sensor(true, { parserStartup: true, pageUrl: 'https://anime.example/watch' });
+  alreadyLoaded.insertOpaqueFrame();
+  alreadyLoaded.reloadFrame();
+  alreadyLoaded.kodik(6);
+  alreadyLoaded.reloadFrame();
+  alreadyLoaded.finishParsing();
+  assert.equal(alreadyLoaded.frameEpisode(), null);
+});
+
+test('a neutral iframe with an existing child reports its chain at startup without polling', () => {
+  const f = sensor(true, { pageUrl: 'https://example.test/wrapper', neutralChild: true });
+  const visibility = f.sent.find(message => message.type === 'frame-visibility');
+  assert.equal(visibility?.frames[0]?.src, f.frame.src);
+  assert.equal(f.intervalStarts, 0);
 });

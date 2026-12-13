@@ -443,6 +443,13 @@ pages['/nested-video.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
     <video id="nested-video" src="/episode.mp4" muted style="display:block;width:800px;height:450px"></video>
   </body></html>`];
+pages['/player-wrapper-anime.html'] = [
+  pages['/nested-anime.html'][0],
+  pages['/nested-anime.html'][1].replace('/iframeCVH.html?episode=2', '/player-wrapper.html?episode=2'),
+];
+pages['/player-wrapper.html?episode=2'] = pages['/iframeCVH.html?episode=2'];
+pages['/nested-video.html?replacement=1'] = pages['/nested-video.html'];
+pages['/nested-replacement.html'] = pages['/nested-video.html'];
 pages['/kodik-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
@@ -456,23 +463,39 @@ pages['/earlier-episode.html'] = [
 ];
 pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
-    <iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>
+    <main id="replacement"></main>
     <script>
-      window.addEventListener('message', (event) => {
-        if (event.source === document.querySelector('iframe').contentWindow) {
-          parent.postMessage(event.data, location.origin);
-        }
-      });
+      const fixtureMode = sessionStorage.getItem('kodik-wrapper-fixture');
+      const mount = document.querySelector('main');
+      if (fixtureMode === 'early') {
+        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, location.origin);
+      }
+      if (fixtureMode !== 'held' && fixtureMode !== 'early') {
+        if (fixtureMode === 'direct') mount.id = 'player_kodik';
+        mount.innerHTML = '<iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>';
+      }
+      if (!fixtureMode) {
+        window.addEventListener('message', (event) => {
+          if (event.source === document.querySelector('iframe').contentWindow) {
+            parent.postMessage(event.data, location.origin);
+          }
+        });
+      }
     </script>
   </body></html>`];
+pages['/kodik-branch.html'] = ['text/html; charset=utf-8', `<!doctype html>
+  <iframe id="leaf" src="http://127.0.0.1:4178/kodik-video.html" width="780" height="420"></iframe>`];
 pages['/kodik-video.html'] = [
   pages['/nested-video.html'][0],
   pages['/nested-video.html'][1].replace('</body>', `<script>
-    document.querySelector('video').addEventListener('playing', () => {
+    const video = document.querySelector('video');
+    video.addEventListener('playing', () => {
+      if (video.dataset.kodikManualRelay === 'true') return;
       parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 7 } }, 'http://127.0.0.2:4178');
     });
   </script></body>`),
 ];
+pages['/kodik-preview.html'] = pages['/kodik-video.html'];
 pages['/lazy-nested-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
@@ -495,6 +518,10 @@ pages['/lazy-iframeCVH.html?episode=2'] = ['text/html; charset=utf-8', `<!doctyp
   </body></html>`];
 
 const compactTitle = 'Очень длинное название аниме, которое должно полностью помещаться без обрезки и освобождать место для основной кнопки';
+pages['/shadow-player.html?episode=5'] = pages['/shadow-player.html'];
+pages['/shadow-route-anime.html'] = [pages['/shadow-anime.html'][0],
+  pages['/shadow-anime.html'][1].replace('/shadow-player.html', '/shadow-player.html?episode=5')];
+
 pages['/compact-anime.html'] = [
   pages['/anime.html'][0],
   pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
@@ -1058,8 +1085,9 @@ const server = http.createServer((request, response) => {
     }));
     return;
   }
-  if (request.url === '/episode.mp4' || request.url === '/ad.mp4') {
-    const file = path.join(__dirname, request.url.slice(1));
+  const mediaPath = request.url.split('?')[0];
+  if (mediaPath === '/episode.mp4' || mediaPath === '/ad.mp4') {
+    const file = path.join(__dirname, mediaPath.slice(1));
     const size = fs.statSync(file).size;
     const range = request.headers.range;
     if (range) {

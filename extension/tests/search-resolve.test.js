@@ -4752,6 +4752,418 @@ test('real detector envelope admits top visibility, native video, voice and inte
   assert.equal((await storage.session.get('tab:7'))['tab:7'].topVoice, 'Original');
 });
 
+test('an early Kodik relay cannot relabel a still-visible predecessor clock', async () => {
+  const { context, storage, chrome } = loadServiceWorker({
+    fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  });
+  const now = Date.now();
+  const top = 'https://anime.example/watch';
+  context.statusIcon = (size, state) => ({ size, key: context.actionIconRenderKey(state) });
+  const wrapper = 'https://anime.example/kodik-wrapper';
+  const video = 'https://media.example/video';
+  const send = async (frameId, documentId, url, step, message) => {
+    chrome.runtime.onMessage.listener({
+      documentUrl: url, documentToken: documentId + '-token-1234567890',
+      observedAt: now + step, ...message,
+    }, { id: chrome.runtime.id, frameId, documentId, url, tab: { id: 7, url: top } }, () => {});
+    await new Promise(resolve => setImmediate(resolve));
+    await vm.runInContext("tabQueues['7']", context);
+  };
+  let visibilitySequence = 0;
+  const topReport = episode => ({ type: 'frame-visibility', pageUrl: top, visibilitySequence: ++visibilitySequence,
+    frames: [{ src: wrapper, visible: true, episode, kodik: true, rect: { width: 800, height: 450 } }] });
+  const nativeProgress = (currentTime, mediaGeneration = 1) => ({ type: 'player-progress', frameUrl: video, playerInstanceId: 'native',
+    currentTime, mediaGeneration, duration: 310, locallyVisible: true, playbackStarted: true, playing: true, paused: false, reason: 'timeupdate' });
+  const state = async () => (await storage.session.get('tab:7'))['tab:7'];
+
+  await send(0, 'top', top, 0, { type: 'page-observed', url: top });
+  const oldVisibility = topReport(7);
+  await send(0, 'top', top, 1, oldVisibility);
+  await send(1, 'wrapper', wrapper, 2, { type: 'frame-visibility', pageUrl: wrapper,
+    frames: [{ src: video, visible: true, rect: { width: 800, height: 450 } }] });
+  await send(2, 'old-video', video, 3, { type: 'frame-visibility', pageUrl: video, frames: [] });
+  await send(2, 'old-video', video, 4, nativeProgress(155));
+  assert.equal((await state()).player.currentTime, 155);
+  assert.equal((await state()).player.episode, 7);
+
+  await send(2, 'old-video', video, 5, {
+    ...nativeProgress(0), reason: 'durationchange', duration: null, readyState: 0,
+    playbackStarted: false, playing: false, paused: true,
+  });
+  assert.equal((await state()).player.currentTime ?? null, null);
+  await send(0, 'top', top, 6, topReport(8));
+  assert.equal((await state()).player.episode, 8);
+  assert.equal((await state()).player.currentTime ?? null, null);
+  await send(2, 'old-video', video, 5, nativeProgress(156));
+  await send(2, 'old-video', video, 7, nativeProgress(157));
+  await send(2, 'old-video', video, 8, nativeProgress(158));
+  assert.equal((await state()).player.currentTime ?? null, null);
+  await send(2, 'old-video', video, 9, nativeProgress(11, 2));
+  assert.equal((await state()).player.currentTime, 11);
+  await send(0, 'top', top, 10, oldVisibility);
+  assert.equal((await state()).player.episode, 8);
+  assert.equal((await state()).player.currentTime, 11);
+  await send(2, 'old-video', video, 10, nativeProgress(159));
+  assert.equal((await state()).player.currentTime, 11);
+
+  const nativeLookups = [];
+  chrome.tabs.sendMessage = async (_, message, target) => {
+    if (message.type !== 'anireko-detector-status') return;
+    nativeLookups.push(target.documentId);
+    if (['new-video', 'sibling-video'].includes(target.documentId)) return { ok: true };
+    throw new Error('Could not establish connection. Receiving end does not exist.');
+  };
+  // A probe that recently found the predecessor alive cannot defer checking a new document.
+  vm.runInContext("stateByTab['7'].frameReports['old-video'].disconnectCheckAt = Date.now()", context);
+  const replacementUrl = video + '?quality=720#play';
+  await send(3, 'new-video', replacementUrl, 11, { type: 'frame-visibility', pageUrl: replacementUrl, frames: [] });
+  assert.deepEqual(nativeLookups, ['old-video']);
+  assert.equal((await state()).players['old-video:native'], undefined);
+  const replacementProgress = (time, generation) => ({ ...nativeProgress(time, generation), frameUrl: replacementUrl });
+  await send(3, 'new-video', replacementUrl, 12, replacementProgress(31));
+  assert.equal((await state()).player.documentId, 'new-video');
+  assert.equal((await state()).player.episode, 8);
+  assert.equal((await state()).player.currentTime, 31);
+  await send(0, 'top', top, 13, topReport(null));
+  await send(0, 'top', top, 14, topReport(8));
+  await send(3, 'new-video', replacementUrl, 15, replacementProgress(32));
+  assert.equal((await state()).player.currentTime, 32);
+
+  await send(3, 'new-video', replacementUrl, 16, {
+    ...replacementProgress(0, 2), reason: 'loadedmetadata', playbackStarted: false, playing: false, paused: true,
+  });
+  await send(3, 'new-video', replacementUrl, 17, replacementProgress(0, 2));
+  assert.equal((await state()).player?.currentTime ?? null, null);
+  await send(0, 'top', top, 18, topReport(8));
+  await send(3, 'new-video', replacementUrl, 19, replacementProgress(15, 2));
+  assert.equal((await state()).player?.currentTime ?? null, null);
+  await send(0, 'top', top, 20, topReport(9));
+  await send(3, 'new-video', replacementUrl, 21, { ...replacementProgress(600, 2), duration: 900 });
+  assert.equal((await state()).player.episode, 9);
+  assert.equal((await state()).player.currentTime, 600);
+  await send(2, 'old-video', video, 19, nativeProgress(156));
+  assert.equal((await state()).players['old-video:native'], undefined);
+
+  const siblingUrl = video + '?quality=1080';
+  await send(4, 'sibling-video', siblingUrl, 20, { type: 'frame-visibility', pageUrl: siblingUrl, frames: [] });
+  assert.deepEqual(nativeLookups, ['old-video', 'new-video']);
+  assert.ok((await state()).frameReports['new-video']);
+  assert.ok((await state()).frameReports['sibling-video']);
+  assert.ok((await state()).players['new-video:native']);
+  const recoveredAt = Date.now() + 1_000;
+  await send(2, 'old-video', video, 21, {
+    type: 'frame-visibility', pageUrl: video, frames: [], observedAt: recoveredAt,
+  });
+  assert.ok((await state()).frameReports['old-video']);
+});
+
+test('Kodik logical ownership across native media changes and relay orders', async t => {
+  const cases = [
+    ['same', [null, null, 7, 7], [['origin-reattached-owner', 7], ['origin-newer-owner-close', 8]]],
+    ['generation', [8, 8, null, null, 8, null, 7],
+      [['external-signals', 8], ['hidden-early', 8], ['hidden-early-replaced', 9]]],
+    ['mount', [8, 8, null, null], [['same-source-remount', null], ['previsibility-remount', 8],
+      ['origin-new-slot', 8], ['origin-same-source', null], ['origin-fresh-repeat', null],
+      ['origin-unchanged-after-close', null], ['origin-changed-after-close', null],
+      ['origin-first-seen-after-close', 8]]],
+    ['document', [8, 8, 7, 7], [['child-repeated-then-fresh', 7], ['child-early-relay', 8],
+      ['origin-new-frame', 8]]],
+  ];
+  const orders = ['relay-first', 'media-first', 'same-label', 'return',
+    'late-initial-visibility', 'provisional-label', 'zero-then-return'];
+  for (const [replacement, outcomes, extra = []] of cases) {
+    const scenarios = orders.slice(0, outcomes.length).map((order, index) => [order, outcomes[index]]);
+    for (const [order, expectedEpisode] of [...scenarios, ...extra]) {
+      await t.test(`${replacement} / ${order}`, async () => {
+        const { context, storage, chrome } = loadServiceWorker({
+          fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        });
+        const now = Date.now();
+        const top = 'https://anime.example/watch';
+        const video = 'https://media.example/video';
+        const sibling = 'https://media.example/second-player';
+        context.statusIcon = (size, state) => ({ size, key: context.actionIconRenderKey(state) });
+        chrome.tabs.sendMessage = async () => ({ ok: true });
+        let step = 0;
+        const send = async (frameId, id, url, message, at = ++step) => {
+          chrome.runtime.onMessage.listener({
+            documentUrl: url, documentToken: id + '-token-1234567890',
+            observedAt: now + at, ...message,
+          }, { id: chrome.runtime.id, frameId, documentId: id, url, tab: { id: 7, url: top } }, () => {});
+          await new Promise(resolve => setImmediate(resolve));
+          await vm.runInContext("tabQueues['7']", context);
+        };
+        const hiddenEarly = order.startsWith('hidden-early');
+        const originCase = order.startsWith('origin-');
+        let mainVisible = !hiddenEarly;
+        const frame = (src, episode, kodikRelayAt, kodikRelayId) => ({
+          src, visible: src !== video || mainVisible, episode, kodik: true,
+          kodikRelayAt, kodikRelayId, frameSlotId: originCase && src === video ? 1 : undefined,
+          rect: { width: 800, height: 450 },
+        });
+        let sequence = 0;
+        const report = (episode, relayAt) => ({ type: 'frame-visibility', pageUrl: top,
+          visibilitySequence: ++sequence, frames: [
+            frame(video, episode, relayAt, originCase ? 1 : undefined),
+            frame(sibling, 4, originCase ? now + 1 : undefined, originCase ? 2 : undefined),
+          ] });
+        const relay = (episode, relayAt) => send(0, 'top', top, report(episode, relayAt));
+        const visibility = (frameId, id, url) => send(frameId, id, url,
+          { type: 'frame-visibility', pageUrl: url, frames: [] });
+        const versioned = ['same-source-remount', 'previsibility-remount'].includes(order);
+        const progress = (url, time, mount = 1, generation = 1) => ({
+          type: 'player-progress', frameUrl: url, playerInstanceId: `video-${mount}`,
+          frameMediaSlot: { id: 'video-1', mount,
+            mediaVersion: versioned ? (order === 'same-source-remount' ? 1 : mount) : undefined,
+            sourceId: originCase ? 1 : undefined },
+          mediaGeneration: generation,
+          currentTime: time, duration: 310, locallyVisible: true, playbackStarted: true,
+          playing: false, paused: true, reason: 'pause',
+        });
+        const state = async () => (await storage.session.get('tab:7'))['tab:7'];
+        await send(0, 'top', top, { type: 'page-observed', url: top });
+        const lateVisibility = order === 'late-initial-visibility' || order === 'provisional-label';
+        const taggedRelay = order.startsWith('child-');
+        const originalRelayAt = taggedRelay || hiddenEarly || originCase ? now + 1 : undefined;
+        const originalRelay = report(lateVisibility ? null : 7, originalRelayAt);
+        if (order === 'previsibility-remount') originalRelay.frames.shift();
+        await send(0, 'top', top, originalRelay);
+        await visibility(1, 'main-video', video);
+        const initial = progress(video, 160);
+        if (order === 'provisional-label') initial.episode = 7;
+        await send(1, 'main-video', video, initial);
+        if (lateVisibility) {
+          await relay(7);
+          const firstBinding = (await state()).players['main-video:video-1'].kodikBinding;
+          assert.equal(firstBinding.episode, 7);
+          assert.equal(firstBinding.generation, 1);
+        }
+        await visibility(2, 'sibling-video', sibling);
+        await send(2, 'sibling-video', sibling, progress(sibling, 67));
+        const predecessorSample = step;
+        const document = replacement === 'document' ? 'new-video' : 'main-video';
+        const frameId = order === 'origin-new-frame' ? 4 : 1;
+        const newSlot = originCase && replacement === 'mount';
+        const slotId = newSlot ? 'video-2' : 'video-1';
+        let predecessorGone = false;
+        let newPlayerBornAt;
+        const newPlayer = order === 'origin-first-seen-after-close';
+        const sample = time => {
+          const report = progress(video, time, replacement === 'mount' ? 2 : 1,
+            order === 'hidden-early-replaced' ? 3
+              : replacement === 'generation' || order === 'origin-newer-owner-close' ? 2 : 1);
+          if (newSlot) report.frameMediaSlot = { id: slotId, mount: 1,
+            sourceId: order === 'origin-same-source' ? 1 : 2, firstSeenAt: newPlayer ? newPlayerBornAt : now + 1 };
+          if (newPlayer) report.mediaStartedAt = newPlayerBornAt;
+          if (newSlot && predecessorGone && ['origin-new-slot', 'origin-same-source', 'origin-fresh-repeat'].includes(order)) {
+            Object.assign(report.frameMediaSlot, { replacesSlotId: 'video-1', replacesMount: 1 });
+          }
+          if (newSlot && predecessorGone && order === 'origin-changed-after-close') {
+            report.mediaGeneration += 1;
+            report.mediaStartedAt = now + step + 1;
+          }
+          return report;
+        };
+
+        if (hiddenEarly) {
+          const secondRelayAt = now + step + 1;
+          await relay(8, secondRelayAt);
+          await send(1, document, video, {
+            ...progress(video, 0, 1, 2), readyState: 1, reason: 'loadedmetadata',
+          });
+          if (order === 'hidden-early-replaced') await send(1, document, video, sample(25));
+          mainVisible = true;
+          await relay(8, secondRelayAt);
+          if (order === 'hidden-early-replaced') {
+            assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
+            await relay(9, now + step + 1);
+          }
+        }
+        if (order === 'origin-newer-owner-close') {
+          await relay(8, now + step + 1);
+          await send(1, document, video, sample(38));
+          await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false }, predecessorSample);
+          const retained = await state();
+          assert.equal(retained.players['main-video:video-1'].currentTime, 38);
+          assert.equal(retained.kodikRelayOwners['top:1'].mediaGeneration, 2);
+          assert.equal(retained.kodikRelayOwners['top:1'].releasedAt, undefined);
+        } else if (order === 'origin-reattached-owner') {
+          const close = { ...progress(video, 160), reason: 'player-close', locallyVisible: false };
+          await send(1, document, video, close);
+          const departure = step;
+          await send(1, document, video, progress(video, 161), predecessorSample);
+          assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
+          await send(1, document, video, progress(video, 162));
+          await send(1, document, video, close, departure);
+          const reattached = await state();
+          assert.equal(reattached.players['main-video:video-1'].currentTime, 162);
+          assert.equal(reattached.kodikRelayOwners['top:1'].releasedAt, undefined);
+        } else if (originCase) {
+          if (order === 'origin-new-frame') {
+            chrome.tabs.sendMessage = async (_, message, target) => {
+              if (message.type === 'anireko-detector-status' && target.documentId === 'main-video') {
+                throw new Error('Could not establish connection. Receiving end does not exist.');
+              }
+              return { ok: true };
+            };
+            await visibility(frameId, document, video);
+          }
+          await relay(7, originalRelayAt);
+          if (!newPlayer) {
+            await send(frameId, document, video, sample(25));
+            assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
+          }
+          const held = await state();
+          assert.equal(held.kodikRelayOwners['top:1'].documentId, 'main-video');
+          assert.equal(held.kodikRelayOwners['top:1'].slotId, 'video-1');
+          assert.equal(held.kodikRelayOwners['top:2'].documentId, 'sibling-video');
+          await relay(order === 'origin-fresh-repeat' ? 7 : 8, now + step + 1);
+          if (newSlot) {
+            if (!newPlayer) {
+              await send(frameId, document, video, sample(97));
+              assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
+            }
+            await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
+            predecessorGone = true;
+            if (newPlayer) newPlayerBornAt = now + step + 1;
+          }
+        } else if (taggedRelay) {
+          if (order === 'child-early-relay') await relay(8, now + step + 1);
+          if (order === 'child-repeated-then-fresh') {
+            chrome.tabs.sendMessage = async (_, message, target) => {
+              if (message.type === 'anireko-detector-status' && target.documentId === 'main-video') {
+                throw new Error('Could not establish connection. Receiving end does not exist.');
+              }
+              return { ok: true };
+            };
+            await visibility(3, 'observer-video', 'https://media.example/observer');
+            assert.equal((await state()).players['main-video:video-1'], undefined);
+          }
+          await send(1, document, video, {
+            type: 'frame-visibility', pageUrl: video, frames: [], documentStartedAt: now + step + 1,
+          });
+          if (order === 'child-repeated-then-fresh') {
+            await relay(7, originalRelayAt);
+            await send(1, document, video, sample(21));
+            assert.equal((await state()).players['new-video:video-1'].currentTime ?? null, null);
+            await relay(7, now + step + 1);
+          }
+        } else if (replacement === 'document') {
+          await relay(null);
+          await visibility(1, document, video);
+        }
+        if (['relay-first', 'return', 'same-source-remount'].includes(order)) await relay(8);
+        if (order === 'same-label') await relay(7);
+        if (order === 'previsibility-remount') {
+          await send(1, document, video, sample(21));
+          const entries = Object.values((await state()).players).filter(player => player.documentId === document);
+          assert.equal(entries.length, 1);
+          assert.equal(entries[0].playerInstanceId, 'video-2');
+          await relay(8, now + step + 1);
+        }
+        if (order === 'external-signals') {
+          const signal = (sourceKind, authoritative) => send(0, 'top', top, {
+            type: 'episode-observed', url: top, episode: 7, sourceKind, authoritative,
+          });
+          await signal('document-event', true);
+          await send(1, document, video, sample(21));
+          await signal('top-dom', false);
+          await signal('document-event', true);
+          const unconfirmed = (await state()).players['main-video:video-1'];
+          assert.equal(unconfirmed.episode, null);
+          assert.equal(unconfirmed.currentTime, null);
+          await relay(8);
+        }
+        if (order === 'media-first' || order === 'late-initial-visibility') {
+          await send(1, document, video, sample(21));
+          const unconfirmed = await state();
+          const candidate = unconfirmed.players[`${document}:video-1`];
+          if (replacement === 'document') {
+            assert.equal(candidate.episode ?? null, null);
+            assert.notEqual(unconfirmed.player?.documentId, document);
+          } else if (replacement !== 'same') {
+            assert.equal(candidate.currentTime ?? null, null);
+          }
+          await relay(8);
+          if (replacement !== 'document') {
+            assert.equal((await state()).players[`${document}:video-1`].currentTime ?? null, null);
+          }
+        }
+        if (order === 'return') await relay(7);
+        if (order === 'provisional-label') {
+          // A provisional top-DOM label must not bypass relay invalidation.
+          vm.runInContext("stateByTab['7'].players['main-video:video-1'].episodeSignalKind = 'top-dom'", context);
+          await relay(8);
+          assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
+          await send(1, document, video, { ...progress(video, 173), episode: 7 });
+        } else if (order === 'zero-then-return') {
+          await relay(8);
+          await send(1, document, video, { ...sample(0), readyState: 1, reason: 'loadedmetadata' });
+          const zero = (await state()).players['main-video:video-1'];
+          assert.equal(zero.currentTime ?? null, null);
+          assert.equal(zero.kodikBinding.episode, 8);
+          assert.equal(zero.kodikBinding.generation, 2);
+          await relay(7);
+          await send(1, document, video, progress(video, 15, 1, 3));
+          assert.equal((await state()).players['main-video:video-1'].currentTime, 15);
+          await send(1, document, video, progress(video, 173, 1, 3));
+        } else {
+          await send(frameId, document, video, sample(173));
+        }
+        await send(0, 'top', top, originalRelay);
+        await send(1, 'main-video', video, progress(video, 169), predecessorSample);
+
+        const saved = await state();
+        const main = saved.players[`${document}:${slotId}`];
+        assert.equal(main.currentTime ?? null, expectedEpisode == null ? null : 173);
+        if (expectedEpisode != null) assert.equal(main.episode, expectedEpisode);
+        assert.equal(saved.players['sibling-video:video-1'].episode, 4);
+        assert.equal(saved.players['sibling-video:video-1'].currentTime, 67);
+        if (replacement === 'mount') assert.equal(main.playerInstanceId, 'video-2');
+        if (replacement === 'document') assert.equal(saved.players['main-video:video-1'], undefined);
+      });
+    }
+  }
+});
+
+test('a late top page does not consume another origin’s early detector requests', async () => {
+  const { context, storage, chrome } = loadServiceWorker({
+    fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  });
+  const a = 'https://first.example/watch';
+  const b = 'https://second.example/watch';
+  const wrapper = 'https://player.example/wrapper';
+  const leaf = 'https://player.example/movie';
+  const refreshes = [];
+  context.statusIcon = (size, state) => ({ size, key: context.actionIconRenderKey(state) });
+  chrome.tabs.sendMessage = async (_, message, target) => {
+    if (message.type === 'anireko-refresh-initial-detector') refreshes.push(target.documentId);
+    return { ok: true };
+  };
+  const now = Date.now();
+  let step = 0;
+  const send = async (frameId, id, url, top, message) => {
+    chrome.runtime.onMessage.listener({
+      documentUrl: url, documentToken: id + '-token-1234567890', observedAt: now + ++step, ...message,
+    }, { id: chrome.runtime.id, frameId, documentId: id, url, tab: { id: 7, url: top } }, () => {});
+    await new Promise(resolve => setImmediate(resolve));
+    await vm.runInContext("tabQueues['7']", context);
+  };
+  await send(1, 'wrapper-b', wrapper, b, {
+    type: 'frame-visibility', pageUrl: wrapper,
+    frames: [{ src: leaf, visible: true, rect: { width: 800, height: 450 } }],
+  });
+  await send(2, 'leaf-b', leaf, b, {
+    type: 'player-progress', frameUrl: leaf, reason: 'discovered', locallyVisible: true,
+    playbackStarted: false, paused: true, currentTime: 0, duration: 310,
+  });
+  await send(0, 'top-a', a, a, { type: 'page-observed', url: a });
+  assert.deepEqual(refreshes, []);
+  await send(0, 'top-b', b, b, { type: 'page-observed', url: b });
+  assert.deepEqual(refreshes, ['wrapper-b', 'leaf-b']);
+  assert.equal(Object.keys((await storage.session.get('tab:7'))['tab:7'].players).length, 0);
+});
+
 test('ordinary retry never publishes a revoked old alias, even temporarily', async () => {
   let enteredResolve; const entered = new Promise(resolve => { enteredResolve = resolve; });
   let releaseResolve; const release = new Promise(resolve => { releaseResolve = resolve; });
@@ -6280,4 +6692,39 @@ test('a late tab writer cannot restore foreign resume after the first observed i
   const saved = (await storage.session.get(key))[key];
   assert.equal(saved.player.episode, 3);
   assert.equal(saved.resumeAtOpen, undefined);
+});
+
+test('episode signals cannot relabel a route-bound iframe sample', () => {
+  const { context } = loadServiceWorker({});
+  const player = { player: 'html5', frameUrl: 'https://player.test/watch?episode=10',
+    documentId: 'native-player', frameVisible: true, locallyVisible: true,
+    playbackStarted: true, playing: true, currentTime: 42, duration: 310,
+    episode: 10, frameRouteEpisode: true, observedAt: Date.now() };
+  const state = { player, players: { active: player } };
+  const signals = [
+    { topFrame: true, sourceKind: 'player-message', sourceFrameUrl: 'https://player.test/watch?episode=5' },
+    { topFrame: false, sourceKind: 'document-event', documentId: 'native-player' },
+  ];
+  for (const signal of signals) {
+    assert.equal(context.applyEpisodeSignal(state, { ...signal, episode: 5, authoritative: true }), true);
+    assert.equal(player.episode, 10);
+    assert.equal(player.currentTime, 42);
+  }
+  player.frameRouteEpisode = false;
+  assert.equal(context.applyEpisodeSignal(state, { ...signals[1], episode: 11, authoritative: true }), true);
+  assert.equal(player.episode, 11);
+});
+
+test('a route-bound iframe is selected over playable state from its retired document', () => {
+  const { context } = loadServiceWorker({});
+  const old = { frameId: 7, documentId: 'old', locallyVisible: true,
+    playbackStarted: true, playing: true, currentTime: 280, duration: 310, episode: 5, observedAt: Date.now() - 10 };
+  const pending = { frameId: 7, documentId: 'current', locallyVisible: true, frameVisible: true,
+    playbackStarted: false, playing: false, currentTime: null, duration: null, episode: 10,
+    frameRouteEpisode: true, frameRoutePending: true, observedAt: Date.now() };
+  const other = { ...old, frameId: 8, documentId: 'other', playing: false, frameVisible: false };
+  const state = { players: { old, pending, other } };
+  assert.equal(context.activePlayer(state, { requireConfirmedVisibility: false }), pending);
+  pending.frameVisible = null;
+  assert.equal(context.activePlayer(state, { requireConfirmedVisibility: false }), old);
 });

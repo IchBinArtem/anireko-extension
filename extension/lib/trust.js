@@ -60,13 +60,13 @@
   // (site -> wrapper -> player). Resolve the one fresh document-bound path so
   // visibility and an explicit episode carried by any iframe URL stay joined.
   // URL/document duplicates remain ambiguous instead of authorizing a guess.
-  function resolveFrameContext(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+  function findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, maxAge, includeHidden = false) {
     if (!frameReports || !topDocumentId || !targetDocumentId || !httpOrigin(targetUrl)) return null;
     const now = Date.now();
     const reports = Object.entries(frameReports)
       .filter(([, report]) => report && httpOrigin(report.documentUrl) && Array.isArray(report.frames)
         && Number.isFinite(report.observedAt)
-        && report.observedAt >= now - 20_000 && report.observedAt < now + 60_000)
+        && report.observedAt >= now - maxAge && report.observedAt < now + 60_000)
       .map(([documentId, report]) => ({ documentId, ...report }));
     if (reports.length > 200) return null;
     const root = reports.find((report) => report.documentId === topDocumentId);
@@ -74,7 +74,7 @@
     const targetDocument = uniqueUrlMatch(reports, targetUrl, (report) => report.documentUrl);
     if (targetDocument?.documentId !== targetDocumentId) return null;
 
-    const queue = [{ report: root, episodes: [], path: new Set([root.documentId]) }];
+    const queue = [{ report: root, episodes: [], kodik: false, visible: true, path: new Set([root.documentId]) }];
     const results = [];
     let traversed = 0;
     while (queue.length) {
@@ -93,22 +93,77 @@
         const episodes = Number.isInteger(frame.episode)
           ? [...current.episodes, frame.episode]
           : current.episodes;
+        const relayHere = frame.kodikRelayAt > (current.kodikRelayAt || 0);
+        const kodikRelayAt = relayHere ? frame.kodikRelayAt : current.kodikRelayAt;
+        const kodikRelayOrigin = relayHere && frame.kodikRelayId ? `${report.documentId}:${frame.kodikRelayId}`
+          : relayHere ? null : current.kodikRelayOrigin;
+        const kodikRelayDocumentId = relayHere ? child.documentId : current.kodikRelayDocumentId;
+        // A replaced ancestor identifies the leaf only along an unbranched
+        // suffix. A former fork still cannot identify the original leaf.
+        const ancestorFrameSlots = report.frames.length === 1 && !report.hadFrameFork
+          ? current.ancestorFrameSlots : undefined;
         if (child.documentId === targetDocumentId) {
-          results.push({ visible: frame.visible, episode: uniqueEpisode(episodes) });
+          results.push({ path: [...current.path], visible: current.visible && frame.visible, episode: uniqueEpisode(episodes),
+            ...(current.kodik || frame.kodik === true ? { kodik: true } : {}),
+            ...(kodikRelayAt > 0 ? { kodikRelayAt } : {}),
+            ...(kodikRelayOrigin ? { kodikRelayOrigin, kodikRelayDocumentId } : {}),
+            ...((current.kodik || frame.kodik === true) && ancestorFrameSlots?.length ? { ancestorFrameSlots } : {}),
+            ...(frame.frameSlotId ? { targetFrameSlot: `${report.documentId}:${frame.frameSlotId}` } : {}),
+            ...(frame.replacesFrameSlotId ? { replacesTargetFrameSlot: `${report.documentId}:${frame.replacesFrameSlotId}` } : {}) });
           if (results.length > 1) return null;
           continue;
         }
-        if (frame.visible === true) {
+        if (frame.visible === true || includeHidden) {
           if (queue.length + traversed >= 1000) return null;
           queue.push({
             report: child,
             episodes,
+            kodik: current.kodik || frame.kodik === true,
+            kodikRelayAt,
+            kodikRelayOrigin,
+            kodikRelayDocumentId,
+            ancestorFrameSlots: frame.frameSlotId
+              ? [...(ancestorFrameSlots || []), {
+                slot: `${report.documentId}:${frame.frameSlotId}`,
+                child: child.documentId,
+                ...(frame.replacesFrameSlotId ? { replaces: `${report.documentId}:${frame.replacesFrameSlotId}` } : {}),
+              }] : undefined,
+            visible: current.visible && frame.visible,
             path: new Set([...current.path, child.documentId]),
           });
         }
       }
     }
     return results.length === 1 ? results[0] : null;
+  }
+
+  function resolveFrameContext(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+    const result = findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, 20_000);
+    if (!result) return null;
+    const { path, ...context } = result;
+    return context;
+  }
+
+  // This observation can correlate a relay with media loaded in a hidden
+  // frame. It never authorizes rendering or saving progress.
+  function observeKodikRelay(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+    const path = findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, 20_000, true);
+    return path?.kodik && Number.isInteger(path.episode) && Number.isFinite(path.kodikRelayAt)
+      ? { episode: path.episode, receivedAt: path.kodikRelayAt } : null;
+  }
+
+  function frameVisibilityRefreshTargets(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+    // Older visibility can identify whom to ask for a new report. It cannot
+    // authorize playing or saving progress through that path.
+    const result = findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, Infinity);
+    return result?.visible === true ? result.path : [];
+  }
+
+  function hiddenKodikWrapperToRefresh(frameReports, topDocumentId, targetUrl, targetDocumentId) {
+    const result = findFramePath(frameReports, topDocumentId, targetUrl, targetDocumentId, Infinity);
+    // Only the last hop is hidden. Every ancestor above its wrapper is visible,
+    // so the wrapper can remeasure without authorizing the cached observation.
+    return result?.kodik && !result.visible && result.path.length > 1 ? result.path.at(-1) : null;
   }
 
   function resolveFrameVisibility(frameReports, topDocumentId, targetUrl, targetDocumentId) {
@@ -157,7 +212,13 @@
     if (!sender?.tab?.id || sender.id !== runtimeId) {
       return { ok: false, reason: 'sender_invalid' };
     }
-    const senderOrigin = httpOrigin(sender.url || sender.origin);
+    // Chromium can retain the initial about:blank sender URL for a committed
+    // same-origin wrapper. Its active native document and origin still bind a
+    // visibility report to the normal origin and frame-chain checks below.
+    const committedFrameVisibility = message.type === 'frame-visibility'
+      && sender.url === 'about:blank' && Number(sender.frameId) > 0
+      && sender.documentLifecycle === 'active' && Boolean(sender.documentId);
+    const senderOrigin = httpOrigin(committedFrameVisibility ? sender.origin : sender.url || sender.origin);
     const topOrigin = httpOrigin(sender.tab.url);
     const documentOrigin = httpOrigin(message.documentUrl);
     if (!senderOrigin || !topOrigin || senderOrigin !== documentOrigin) {
@@ -181,10 +242,31 @@
           || title.length < 2 || title.length > 180))) {
       return { ok: false, reason: 'payload_invalid' };
     }
+    const boundary = message.type === 'frame-visibility' ? message.documentStartedAt
+      : message.type === 'player-progress' ? message.mediaStartedAt : null;
+    if (boundary != null && (!Number.isFinite(boundary) || boundary <= 0 || boundary > message.observedAt + 1)) {
+      return { ok: false, reason: 'payload_invalid' };
+    }
+    if ((message.type === 'frame-visibility' || (message.type === 'player-progress' && message.reason === 'initial-state-refresh'))
+      && sender.documentLifecycle && sender.documentLifecycle !== 'active') {
+      return { ok: false, reason: 'stale_navigation' };
+    }
     if (message.type === 'frame-visibility'
-      && (!Array.isArray(message.frames) || message.frames.length > 50
+      && ((message.visibilitySequence != null
+        && (!Number.isSafeInteger(message.visibilitySequence) || message.visibilitySequence < 1))
+        || (message.hadFrameFork != null && typeof message.hadFrameFork !== 'boolean')
+        || !Array.isArray(message.frames) || message.frames.length > 50
         || message.frames.some((frame) => !frame || !httpOrigin(frame.src) || frame.src.length > 2000
           || typeof frame.visible !== 'boolean'
+          || (frame.kodik != null && typeof frame.kodik !== 'boolean')
+          || (frame.kodikRelayAt != null && (frame.kodik !== true || !Number.isInteger(frame.episode)
+            || !Number.isFinite(frame.kodikRelayAt) || frame.kodikRelayAt <= 0 || frame.kodikRelayAt > message.observedAt + 1))
+          || (frame.frameSlotId != null && (!Number.isSafeInteger(frame.frameSlotId) || frame.frameSlotId < 1))
+          || (frame.replacesFrameSlotId != null && (!frame.frameSlotId
+            || !Number.isSafeInteger(frame.replacesFrameSlotId) || frame.replacesFrameSlotId < 1
+            || frame.replacesFrameSlotId === frame.frameSlotId))
+          || (frame.kodikRelayId != null && (!Number.isSafeInteger(frame.kodikRelayId) || frame.kodikRelayId < 1
+            || !Number.isFinite(frame.kodikRelayAt)))
           || !Number.isFinite(frame.rect?.width) || frame.rect.width < 0 || frame.rect.width > 10000
           || !Number.isFinite(frame.rect?.height) || frame.rect.height < 0 || frame.rect.height > 10000
           || (frame.episode != null
@@ -194,7 +276,17 @@
     if (message.type === 'player-progress') {
       const duration = message.duration;
       const current = message.currentTime;
-      if ((duration != null && (!Number.isFinite(duration) || duration < 0 || duration > 86400))
+      const slot = message.frameMediaSlot;
+      if ((slot != null && (Number(sender.frameId || 0) === 0 || typeof slot.id !== 'string' || !/^video-\d{1,12}$/u.test(slot.id)
+          || !Number.isSafeInteger(slot.mount) || slot.mount < 1
+          || (slot.mediaVersion != null && (!Number.isSafeInteger(slot.mediaVersion) || slot.mediaVersion < 1))
+          || (slot.sourceId != null && (!Number.isSafeInteger(slot.sourceId) || slot.sourceId < 1))
+          || (slot.firstSeenAt != null && (!Number.isFinite(slot.firstSeenAt)
+            || slot.firstSeenAt <= 0 || slot.firstSeenAt > message.observedAt))
+          || ((slot.replacesSlotId != null || slot.replacesMount != null)
+            && (typeof slot.replacesSlotId !== 'string' || !/^video-\d{1,12}$/u.test(slot.replacesSlotId)
+              || slot.replacesSlotId === slot.id || !Number.isSafeInteger(slot.replacesMount) || slot.replacesMount < 1))))
+        || (duration != null && (!Number.isFinite(duration) || duration < 0 || duration > 86400))
         || (current != null && (!Number.isFinite(current) || current < 0 || current > 86400))
         || (message.episode != null
           && (!Number.isInteger(message.episode) || message.episode < 1 || message.episode > 5000))
@@ -211,6 +303,9 @@
         || (message.sourceKind === 'player-message'
           && (!httpOrigin(message.sourceFrameUrl) || String(message.sourceFrameUrl).length > 2000))) {
         return { ok: false, reason: 'payload_invalid' };
+      }
+      if (message.sourceKind === 'player-message' && Number(sender.frameId || 0) !== 0) {
+        return { ok: false, reason: 'top_frame_required' };
       }
     }
     if (message.type === 'voice-change'
@@ -244,10 +339,14 @@
 
   global.AniRekoTrust = {
     httpOrigin,
+    looseFrameUrl,
     permissionPattern,
     playerVisibilityConfirmed,
     resolveFrameContext,
     resolveFrameVisibility,
+    frameVisibilityRefreshTargets,
+    observeKodikRelay,
+    hiddenKodikWrapperToRefresh,
     resolvePlayerEpisode,
     validateSensorMessage,
   };

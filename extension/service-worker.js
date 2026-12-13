@@ -19,6 +19,7 @@ const stateByTab = {};
 const tabQueues = {};
 const latestRecognitionByTab = new Map();
 const latestTopDocumentByTab = new Map();
+const pendingInitialDetectorsByTab = new Map();
 const latestDreamCastReceiptByTab = new Map();
 const tabStateFlushAt = {};
 const actionIconRenderKeyByTab = new Map();
@@ -197,6 +198,7 @@ async function disableTab(tabId, writeBinding = captureLocalWrite()) {
   delete tabQueues[String(tabId)];
   latestRecognitionByTab.delete(String(tabId));
   latestTopDocumentByTab.delete(String(tabId));
+  pendingInitialDetectorsByTab.delete(String(tabId));
   latestDreamCastReceiptByTab.delete(String(tabId));
   delete tabStateFlushAt[String(tabId)];
   invalidateActionPresentation(tabId);
@@ -407,6 +409,231 @@ function frameContext(state, frameUrl, documentId) {
   );
 }
 
+function removeFrameReportAndPlayers(state, documentId) {
+  const report = state.frameReports[documentId];
+  const predecessor = report && kodikDocumentPredecessor(state, documentId, report);
+  if (predecessor) {
+    // A sibling can discover the detachment before the replacement reports.
+    // Keep only relay evidence, never the disconnected player or its clock.
+    const retained = { ...state.kodikPredecessorsByFrame,
+      [report.frameId]: { ...predecessor, documentId, removedAt: Date.now() } };
+    state.kodikPredecessorsByFrame = Object.fromEntries(Object.entries(retained)
+      .sort(([, left], [, right]) => right.removedAt - left.removedAt).slice(0, 20));
+  }
+  releaseKodikOwners(state, documentId);
+  delete state.frameReports[documentId];
+  state.documents[documentId] = { ...state.documents[documentId], disconnectedAt: Date.now() };
+  if (state.player?.documentId === documentId) state.player = null;
+  if (state.displayPlayer?.documentId === documentId) state.displayPlayer = null;
+  for (const [key, player] of Object.entries(state.players || {})) {
+    if (player.documentId === documentId) delete state.players[key];
+  }
+}
+
+async function retireDisconnectedFrameReports(state, context, writeBinding) {
+  const now = Date.now();
+  const targetUrl = AniRekoTrust.looseFrameUrl(context.documentUrl);
+  const firstReport = !state.frameReports[context.documentId];
+  for (const [documentId, report] of Object.entries(state.frameReports)) {
+    if (documentId === context.documentId || report.frameId === context.frameId
+      || (!firstReport && now - (report.disconnectCheckAt || 0) < 5000)) continue;
+    const competingPlayer = Object.values(state.players || {}).some(player => player.documentId === documentId);
+    if (!competingPlayer && AniRekoTrust.looseFrameUrl(report.documentUrl) !== targetUrl) continue;
+    // A reloaded wrapper can recreate a child at a different URL with a new
+    // native frame ID. Keep live siblings ambiguous, retire only absent receivers.
+    report.disconnectCheckAt = now;
+    let disconnected = false;
+    try {
+      await chrome.tabs.sendMessage(state.tabId, { type: 'anireko-detector-status' }, { documentId });
+    } catch (error) {
+      disconnected = /receiving end does not exist|no document with id/iu.test(String(error?.message));
+    }
+    requireLocalWrite(writeBinding);
+    if (!stateMatchesLatestReceipt(state.tabId, state)) return false;
+    if (disconnected) removeFrameReportAndPlayers(state, documentId);
+  }
+  return true;
+}
+
+function kodikMediaBinding(player) {
+  if (player?.kodikBinding) return player.kodikBinding;
+  if (!Number.isInteger(player?.kodikPlaybackEpisode)) return null;
+  return { episode: player.kodikPlaybackEpisode, mount: 1,
+    generation: player.kodikPlaybackGeneration ?? player.mediaGeneration };
+}
+
+function trustedKodikEpisode(resolvedFrame) {
+  return resolvedFrame?.kodik === true && resolvedFrame.visible === true
+    && Number.isInteger(resolvedFrame.episode) ? resolvedFrame.episode : null;
+}
+
+function relayChangedSince(relay, predecessor) {
+  return predecessor && relay.episode !== predecessor.episode && relay.receivedAt > predecessor.receivedAt;
+}
+
+function observeUnboundKodikRelay(state, player, mediaBoundary, predecessor) {
+  if (!Object.values(state.frameReports || {}).some(report => report.frames?.some(frame => frame.kodikRelayAt != null))) {
+    return null;
+  }
+  const relay = AniRekoTrust.observeKodikRelay(state.frameReports, state.topDocumentId, player.frameUrl, player.documentId);
+  if (!relay || (mediaBoundary && !(relay.receivedAt > mediaBoundary || relayChangedSince(relay, predecessor)))) return null;
+  return relay;
+}
+
+const MAX_KODIK_RELAY_OWNERS = 50;
+function sameKodikOwner(owner, documentId, slot) {
+  return owner?.documentId === documentId && owner?.slotId === slot?.id;
+}
+
+function kodikClaimConflicts(state, relay, documentId, slot, directRelay, player) {
+  if (!relay.origin) return false;
+  const owner = state.kodikRelayOwners?.[relay.origin];
+  // Retain earlier claims until the top document changes. Evicting a live
+  // claim would let an old relay authorize a second player.
+  if (!owner) return Object.keys(state.kodikRelayOwners || {}).length >= MAX_KODIK_RELAY_OWNERS;
+  const released = Number.isFinite(owner.releasedAt);
+  if (sameKodikOwner(owner, documentId, slot)) {
+    const reattached = player.locallyVisible === true && player.observedAt > owner.releasedAt;
+    return released && slot.mount <= (owner.mount ?? 1) && !reattached;
+  }
+  // A changed label cannot displace a still-mounted owner. Inserting a
+  // replacement alongside it is safe only once the predecessor is gone.
+  if (!released || !slot || !(relay.receivedAt > owner.receivedAt)) return true;
+  const sameDocument = owner.documentId === documentId;
+  if (sameDocument && (!slot.sourceId || !owner.sourceId || slot.sourceId === owner.sourceId)) return true;
+  const relayDocumentReplaced = owner.relayDocumentId && relay.documentId && relay.documentId !== owner.relayDocumentId
+    && (relay.predecessorDocumentId === owner.relayDocumentId
+      || (Number.isInteger(relay.documentFrameId) && relay.documentFrameId === owner.relayFrameId));
+  const ancestorReplaced = relay.ancestorFrameSlots?.some(edge =>
+    owner.ancestorFrameSlots?.some(prior => edge.replaces === prior.slot
+      || (edge.slot === prior.slot && edge.child !== prior.child)));
+  const samePosition = sameDocument
+    ? slot.replacesSlotId === owner.slotId && slot.replacesMount === owner.mount
+    : relayDocumentReplaced || (relay.frameSlot != null && relay.frameSlot === owner.frameSlot)
+      || (relay.replacesFrameSlot != null && relay.replacesFrameSlot === owner.frameSlot)
+      || ancestorReplaced
+      || (Number.isInteger(relay.frameId) && relay.frameId === owner.frameId);
+  // A sibling's own reload cannot make it a replacement. A slot first seen
+  // after departure can qualify with its own real media load.
+  const newPlayer = slot.firstSeenAt > owner.releasedAt && player.mediaStartedAt > owner.releasedAt;
+  if (!samePosition && !newPlayer) return true;
+  // A same-label relay can renew ownership only from a new native document
+  // speaking directly. A repeat within the same document identifies no slot.
+  return relay.episode === owner.episode && (!directRelay || owner.documentId === documentId);
+}
+
+function releaseKodikOwners(state, documentId, close = null) {
+  const observedAt = close?.observedAt ?? Date.now();
+  let changed = false;
+  for (const owner of Object.values(state.kodikRelayOwners || {})) {
+    if (owner.documentId !== documentId) continue;
+    if (close && (!sameKodikOwner(owner, documentId, close.frameMediaSlot)
+      || close.frameMediaSlot.mount !== (owner.mount ?? 1)
+      || (Number.isSafeInteger(owner.mediaGeneration)
+        && (!Number.isSafeInteger(close.mediaGeneration) || close.mediaGeneration < owner.mediaGeneration))
+      || observedAt < (owner.nativeObservedAt ?? 0))) continue;
+    if (!Number.isFinite(owner.releasedAt) || observedAt > owner.releasedAt) {
+      owner.releasedAt = observedAt;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function rememberKodikOwner(state, player, relay) {
+  const slot = player.frameMediaSlot;
+  if (!relay?.origin || !slot || player.locallyVisible !== true || player.frameVisible !== true
+    || player.kodikAwaitingEpisode || player.reason === 'player-close'
+    || relay.episode === null || player.kodikBinding?.episode !== relay.episode) return;
+  const owner = state.kodikRelayOwners?.[relay.origin];
+  if (owner && relay.receivedAt < owner.receivedAt) return;
+  const sameOwner = sameKodikOwner(owner, player.documentId, slot);
+  if (!sameOwner && !(player.currentTime > 0)) return;
+  state.kodikRelayOwners ||= {};
+  state.kodikRelayOwners[relay.origin] = {
+    episode: relay.episode, receivedAt: relay.receivedAt, documentId: player.documentId,
+    slotId: slot.id, mount: slot.mount, sourceId: slot.sourceId ?? (sameOwner ? owner.sourceId : undefined),
+    frameId: relay.frameId, frameSlot: relay.frameSlot,
+    ancestorFrameSlots: relay.ancestorFrameSlots,
+    relayDocumentId: relay.documentId, relayFrameId: relay.documentFrameId,
+    nativeObservedAt: player.observedAt, mediaGeneration: player.mediaGeneration,
+  };
+}
+
+function kodikRelayEvidence(state, resolvedFrame, documentId, player, mediaBoundary, precedingRelay) {
+  const episode = trustedKodikEpisode(resolvedFrame);
+  if (episode === null) return { episode, stale: false };
+  const receivedAt = resolvedFrame.kodikRelayAt;
+  const report = state.frameReports?.[documentId];
+  const predecessor = report?.kodikPredecessor;
+  // Visibility refresh republishes the original relay time. A different
+  // episode can be announced before the replacement document starts.
+  const childBoundary = predecessor && episode === predecessor.episode
+    ? report.documentStartedAt : predecessor?.receivedAt;
+  const relayDocumentId = resolvedFrame.kodikRelayDocumentId;
+  const relayReport = state.frameReports?.[relayDocumentId];
+  const relay = { episode, receivedAt, origin: resolvedFrame.kodikRelayOrigin,
+    frameId: report?.frameId, frameSlot: resolvedFrame.targetFrameSlot,
+    ancestorFrameSlots: resolvedFrame.ancestorFrameSlots,
+    replacesFrameSlot: resolvedFrame.replacesTargetFrameSlot, documentId: relayDocumentId,
+    documentFrameId: relayReport?.frameId, predecessorDocumentId: relayReport?.kodikPredecessor?.documentId, stale: false };
+  const staleChild = childBoundary && !(receivedAt > childBoundary);
+  const staleMedia = mediaBoundary && !(receivedAt > mediaBoundary || relayChangedSince(relay, precedingRelay));
+  return staleChild || staleMedia || kodikClaimConflicts(state, relay, documentId, player.frameMediaSlot,
+    documentId === resolvedFrame.kodikRelayDocumentId, player)
+    ? { episode: null, stale: true } : relay;
+}
+
+function kodikDocumentPredecessor(state, documentId, report) {
+  const resolvedFrame = frameContext(state, report.documentUrl, documentId);
+  const owners = Object.values(state.players || {})
+    .filter(player => player.documentId === documentId)
+    .map(kodikMediaBinding)
+    .filter(binding => Number.isFinite(binding?.relayAt));
+  const owner = owners.sort((left, right) => right.relayAt - left.relayAt)[0];
+  if (owner) return { episode: owner.episode, receivedAt: owner.relayAt };
+  return Number.isFinite(resolvedFrame?.kodikRelayAt)
+    ? { episode: resolvedFrame.episode, receivedAt: resolvedFrame.kodikRelayAt }
+    : report.kodikPredecessor ?? null;
+}
+
+function resolveKodikMedia(player, relayEpisode, previousBinding, previousEpisode = null, relayAt = undefined) {
+  const mount = player.frameMediaSlot?.mount ?? 1;
+  const generation = player.mediaGeneration;
+  const ready = player.kodikNativeReady
+    ?? (player.readyState !== 0 && Number.isFinite(player.duration) && player.duration > 0);
+  const knownMedia = Number.isSafeInteger(generation) && ready && player.locallyVisible === true;
+  // A contradictory provisional label cannot lend its existing clock to a relay.
+  const binding = previousBinding || (knownMedia && relayEpisode !== null && Number.isInteger(previousEpisode) && relayEpisode !== previousEpisode
+    ? { episode: previousEpisode, mount, generation, mediaVersion: player.frameMediaSlot?.mediaVersion } : null);
+  const mediaVersion = player.frameMediaSlot?.mediaVersion;
+  const sameMedia = binding && (mediaVersion != null && binding.mediaVersion != null
+    ? mediaVersion === binding.mediaVersion : mount === binding.mount && generation === binding.generation);
+  const canOwn = relayEpisode !== null && (!binding || (sameMedia === (relayEpisode === binding.episode)));
+  return {
+    binding: knownMedia && canOwn
+      ? { episode: relayEpisode, mount, generation, mediaVersion, relayAt: relayAt ?? binding?.relayAt } : binding,
+    awaiting: Boolean(binding && !sameMedia && !canOwn),
+    hideClock: Boolean(binding && (!canOwn || !knownMedia)),
+    nativeReady: ready,
+  };
+}
+
+function refreshNestedFrameVisibility(state, context) {
+  if (context.topFrame || !Object.values(state.players || {}).some(player =>
+    player.documentId === context.documentId && player.locallyVisible === true && hasVideoEvidence(player))) return;
+  const now = Date.now();
+  const targets = AniRekoTrust.frameVisibilityRefreshTargets(
+    state.frameReports, state.topDocumentId, context.documentUrl, context.documentId
+  );
+  for (const documentId of targets) {
+    const report = state.frameReports[documentId];
+    if (now - Math.max(report.observedAt, report.refreshRequestedAt || 0) < 10_000) continue;
+    report.refreshRequestedAt = now;
+    chrome.tabs.sendMessage(state.tabId, { type: 'anireko-refresh-frame-visibility' }, { documentId }).catch(() => {});
+  }
+}
+
 function hasVideoEvidence(player) {
   return Number.isFinite(player?.duration) && player.duration > 0;
 }
@@ -446,6 +673,7 @@ function applyEpisodeSignal(state, signal) {
   const target = playerEntryForEpisodeSignal(state, signal);
   if (!target) return false;
   const [, player] = target;
+  if (player.kodikFrame || (player.frameRouteEpisode && signal.episode !== player.episode)) return true;
   if (signal.authoritative || player.episode == null) {
     player.episode = signal.episode;
     player.episodeAuthoritative = Boolean(signal.authoritative);
@@ -464,7 +692,7 @@ function queueEpisodeSignal(state, signal) {
 
 async function flushBeforeEpisodeSignal(state, signal, binding) {
   const player = playerEntryForEpisodeSignal(state, signal)?.[1];
-  if (player && player === state.player && player.episode !== signal.episode
+  if (player && !player.kodikFrame && !player.frameRouteEpisode && player === state.player && player.episode !== signal.episode
     && (signal.authoritative || player.episode == null)) {
     await flushTabProgress(state.tabId, binding, false);
   }
@@ -3565,6 +3793,12 @@ function activePlayer(state, { requireConfirmedVisibility = true } = {}) {
       && player.frameUrl === receipt.url && player.playerInstanceId === receipt.playerId
       && player.playerSequence === receipt.sequence && player.mediaGeneration === receipt.mediaGeneration);
   }
+  // A verified route report retires older documents of the same native iframe.
+  // Their last playable sample can otherwise outrank metadata-only progress.
+  const routed = players.filter(player => player.frameRouteEpisode && player.frameVisible === true
+    && player.frameId > 0 && player.documentId);
+  players = players.filter(player => !routed.some(route => route.frameId === player.frameId
+    && route.documentId !== player.documentId && route.observedAt >= player.observedAt));
   // Rank only visible candidates so a rejected frame cannot mask a paused player.
   if (requireConfirmedVisibility) {
     players = players.filter(AniRekoTrust.playerVisibilityConfirmed);
@@ -4076,6 +4310,42 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
   return historyQueue;
 }
 
+function pruneEarlyDetectors(documents) {
+  const cutoff = Date.now() - 5 * 60_000;
+  for (const [documentId, early] of documents) {
+    if (early.observedAt < cutoff) documents.delete(documentId);
+  }
+}
+
+function rememberEarlyDetector(tabId, message, sender, context) {
+  const idlePlayer = message.type === 'player-progress' && !message.playbackStarted;
+  const wrapper = message.type === 'frame-visibility' && message.frames.length > 0;
+  if ((!idlePlayer && !wrapper) || !context.documentId
+    || (sender.documentLifecycle && sender.documentLifecycle !== 'active')) return;
+  const documents = pendingInitialDetectorsByTab.get(tabId) || new Map();
+  pruneEarlyDetectors(documents);
+  if (documents.has(context.documentId) || documents.size < 20) {
+    documents.set(context.documentId, { pageUrl: normalizedUrl(sender.tab.url),
+      topOrigin: context.topOrigin, observedAt: message.observedAt });
+  }
+  pendingInitialDetectorsByTab.set(tabId, documents);
+}
+
+function refreshEarlyDetectors(tabId, state) {
+  const documents = pendingInitialDetectorsByTab.get(tabId);
+  if (!documents) return;
+  pruneEarlyDetectors(documents);
+  // A delayed observation from another top document must not consume this
+  // document's request. Ask the matching children for a fresh observation.
+  for (const [documentId, early] of documents) {
+    if (early.topOrigin === state.sourceOrigin && early.pageUrl === normalizedUrl(state.pageUrl)) {
+      documents.delete(documentId);
+      chrome.tabs.sendMessage(state.tabId, { type: 'anireko-refresh-initial-detector' }, { documentId }).catch(() => {});
+    }
+  }
+  if (documents.size === 0) pendingInitialDetectorsByTab.delete(tabId);
+}
+
 async function updateTabState(message, sender, messageContext, writeBinding = captureLocalWrite()) {
   requireLocalWrite(writeBinding);
   const tabId = String(sender.tab.id);
@@ -4117,12 +4387,21 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.sourceOrigin = messageContext.topOrigin;
     current.topDocumentId = messageContext.documentId;
   } else {
-    if (!current.navigationToken || current.sourceOrigin !== messageContext.topOrigin) {
+    const receipt = latestTopDocumentByTab.get(tabId);
+    const topPending = receipt && !sameTopDocument(receipt,
+      { documentId: current.topDocumentId, documentToken: current.navigationToken }, current.pageUrl);
+    const differentPage = sender.tab?.url && normalizedUrl(sender.tab.url) !== normalizedUrl(current.pageUrl);
+    if (!current.navigationToken || current.sourceOrigin !== messageContext.topOrigin || topPending || differentPage) {
       current.lastRejectReason = 'stale_navigation';
+      rememberEarlyDetector(tabId, message, sender, messageContext);
       return;
     }
     const knownDocument = current.documents[messageContext.documentId];
-    if (knownDocument && knownDocument.token !== messageContext.documentToken) {
+    // A disconnected receiver can become active again on history traversal.
+    // Require a new native visibility report before accepting its media.
+    const awaitingFreshVisibility = knownDocument?.disconnectedAt
+      && (message.type !== 'frame-visibility' || message.observedAt <= knownDocument.disconnectedAt);
+    if (awaitingFreshVisibility || (knownDocument && knownDocument.token !== messageContext.documentToken)) {
       current.lastRejectReason = 'stale_navigation';
       return;
     }
@@ -4224,42 +4503,125 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   }
   if (message.type === 'frame-visibility') {
     current.frameReports ||= {};
+    const previousReport = current.frameReports[messageContext.documentId];
+    if (previousReport && (previousReport.visibilitySequence != null
+      ? !Number.isSafeInteger(message.visibilitySequence) || message.visibilitySequence <= previousReport.visibilitySequence
+      : message.observedAt < previousReport.observedAt)) return;
+    if (!messageContext.topFrame && !await retireDisconnectedFrameReports(current, messageContext, writeBinding)) return;
     for (const [documentId, report] of Object.entries(current.frameReports)) {
       if (documentId !== messageContext.documentId && report.frameId === messageContext.frameId) {
-        delete current.frameReports[documentId];
+        removeFrameReportAndPlayers(current, documentId);
       }
     }
+    const predecessor = current.kodikPredecessorsByFrame?.[messageContext.frameId];
     current.frameReports[messageContext.documentId] = {
       documentUrl: messageContext.documentUrl,
       frameId: messageContext.frameId,
       frames: message.frames || [],
+      hadFrameFork: previousReport?.hadFrameFork || message.hadFrameFork === true || message.frames.length > 1,
       observedAt: message.observedAt,
+      visibilitySequence: message.visibilitySequence,
+      documentStartedAt: message.documentStartedAt ?? previousReport?.documentStartedAt ?? message.observedAt,
+      kodikPredecessor: previousReport?.kodikPredecessor
+        ?? (predecessor?.documentId !== messageContext.documentId ? predecessor : null),
+      disconnectCheckAt: previousReport?.disconnectCheckAt,
     };
     if (messageContext.topFrame) current.frames = message.frames || [];
+    const revealedFrame = previousReport && message.frames.some(frame => frame.visible
+      && previousReport.frames?.some(prior => prior.src === frame.src && !prior.visible));
+    const wrappersToRefresh = new Set();
     for (const player of Object.values(current.players || {})) {
       const resolvedFrame = frameContext(current, player.frameUrl, player.documentId);
       player.frameVisible = resolvedFrame?.visible ?? null;
-      if (player.episodeAuthoritative !== true
-        && (player.episode == null || player.episodeSignalKind === 'iframe-chain')) {
-        if (player === current.player && player.episode !== (resolvedFrame?.episode ?? null)) {
-          await flushTabProgress(tabId, writeBinding, false);
-          if (!stateMatchesLatestReceipt(tabId, current)) return;
+      const kodikFrame = player.kodikFrame === true || resolvedFrame?.kodik === true;
+      player.kodikFrame = kodikFrame;
+      if (revealedFrame && resolvedFrame?.visible !== true) {
+        const wrapper = AniRekoTrust.hiddenKodikWrapperToRefresh(
+          current.frameReports, current.topDocumentId, player.frameUrl, player.documentId
+        );
+        if (wrapper) wrappersToRefresh.add(wrapper);
+      }
+      if (player.frameMediaSlot && player.readyState !== 0 && hasVideoEvidence(player)
+        && !player.kodikObservedRelay && !kodikMediaBinding(player)) {
+        player.kodikObservedRelay = observeUnboundKodikRelay(current, player, player.kodikUnboundAfter, player.kodikPriorRelay);
+      }
+      if (kodikFrame || (!player.frameRouteEpisode && player.episodeAuthoritative !== true
+        && (player.episode == null || player.episodeSignalKind === 'iframe-chain'))) {
+        const priorBinding = kodikMediaBinding(player);
+        const relay = kodikFrame ? kodikRelayEvidence(current, resolvedFrame, player.documentId, player,
+          priorBinding ? null : player.kodikUnboundAfter, player.kodikPriorRelay) : null;
+        const relayEpisode = relay ? relay.episode : resolvedFrame?.episode ?? null;
+        const kodik = relay ? resolveKodikMedia(player, relayEpisode, priorBinding,
+          player.currentTime > 0 ? player.episode : null, relay.receivedAt) : null;
+        const nextEpisode = kodik?.awaiting || relay?.stale ? null : relayEpisode;
+        const labelChanged = player.episode !== nextEpisode;
+        const hidePreviousClock = ((kodik?.hideClock || relay?.stale) && (player.currentTime != null || player.playbackStarted))
+          || (labelChanged && priorBinding);
+        if (labelChanged || hidePreviousClock) {
+          if (player === current.player) {
+            await flushTabProgress(tabId, writeBinding, false);
+            if (!stateMatchesLatestReceipt(tabId, current)) return;
+          }
+          if (hidePreviousClock) {
+            Object.assign(player, {
+              currentTime: null, progress: null, playing: false, paused: true,
+              ended: false, watched: false, playbackStarted: false,
+              lastAdvancedAt: null, resumeSession: null, kodikRelaySince: message.observedAt,
+            });
+          }
         }
-        player.episode = resolvedFrame?.episode ?? null;
-        player.episodeSignalKind = Number.isInteger(resolvedFrame?.episode)
-          ? 'iframe-chain'
-          : null;
+        if (kodik) {
+          player.kodikBinding = kodik.binding;
+          player.kodikAwaitingEpisode = kodik.awaiting || relay.stale;
+          rememberKodikOwner(current, player, relay);
+        }
+        player.episode = nextEpisode;
+        if (kodikFrame) player.episodeAuthoritative = false;
+        player.episodeSignalKind = Number.isInteger(nextEpisode) ? 'iframe-chain' : null;
       }
     }
+    for (const documentId of wrappersToRefresh) {
+      chrome.tabs.sendMessage(sender.tab.id, { type: 'anireko-refresh-frame-visibility' }, { documentId }).catch(() => {});
+    }
+    refreshNestedFrameVisibility(current, messageContext);
     if (!await applyPendingEpisodeSignals(current, writeBinding)) return;
   }
   let updatedPlayerKey = null;
   let previousPlayer = null;
   if (message.type === 'player-progress') {
     const frameKey = sender.documentId || `frame-${sender.frameId ?? 0}`;
-    const playerKey = `${frameKey}:${message.playerInstanceId || 'video'}`;
+    const nativeKey = `${frameKey}:${message.playerInstanceId || 'video'}`;
+    const resolvedFrame = frameContext(current, message.frameUrl, messageContext.documentId);
     current.players ||= {};
+    // The detector only reuses a slot after its previous element disconnects.
+    // Key by native document as well, so sibling frames never inherit a binding.
+    const slotKey = sender.documentId && message.frameMediaSlot && `${frameKey}:${message.frameMediaSlot.id}`;
+    const playerKey = slotKey || nativeKey;
     const previous = current.players[playerKey];
+    const binding = kodikMediaBinding(previous);
+    const mount = message.frameMediaSlot?.mount ?? 1;
+    const previousMount = previous?.frameMediaSlot?.mount ?? 1;
+    const generation = message.mediaGeneration;
+    const kodikFrame = resolvedFrame?.kodik === true || previous?.kodikFrame === true;
+    const relaySince = previous?.kodikRelaySince ?? previous?.kodikEpisodeChangedAt;
+    // A close proves departure independently of whether its clock may still
+    // update the slot. Exact mount and native sample order fence newer owners.
+    const released = message.reason === 'player-close' && message.frameMediaSlot && message.locallyVisible === false
+      && releaseKodikOwners(current, messageContext.documentId, message);
+    const staleMedia = previous && (slotKey || previous.frameMediaSlot || kodikFrame) && (mount < previousMount
+      || (mount === previousMount && message.playerInstanceId !== previous.playerInstanceId)
+      || (mount === previousMount && Number.isSafeInteger(previous.mediaGeneration)
+        && (Number.isSafeInteger(generation) ? generation < previous.mediaGeneration : kodikFrame))
+      || message.observedAt < previous.observedAt || (relaySince && message.observedAt < relaySince));
+    const routeRevision = !messageContext.topFrame && Number.isSafeInteger(message.frameRouteRevision)
+      ? message.frameRouteRevision : null;
+    if (staleMedia || (routeRevision !== null && routeRevision < (previous?.frameRouteRevision ?? 0))) {
+      if (released && stateMatchesLatestReceipt(tabId, current)) {
+        stateByTab[tabId] = current;
+        await setSession(writeBinding, { [storageKey]: current });
+      }
+      return;
+    }
     const dreamCast = messageContext.topFrame && isDreamCastReleaseUrl(message.frameUrl);
     if (dreamCast && (!Number.isSafeInteger(message.mediaGeneration) || message.mediaGeneration < 1
       || !Number.isSafeInteger(message.playerSequence) || message.playerSequence < 1
@@ -4273,16 +4635,45 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       && normalizedUrl(previous.frameUrl) !== normalizedUrl(message.frameUrl);
     const messageAuthoritative = message.episodeAuthoritative === true;
     const documentVoice = current.pendingVoiceByDocument?.[messageContext.documentId] || null;
-    const resolvedFrame = frameContext(current, message.frameUrl, messageContext.documentId);
-    const episodeResolution = AniRekoTrust.resolvePlayerEpisode(
-      message.episode,
-      messageAuthoritative,
-      previous,
-      resolvedFrame?.episode,
-      frameNavigated,
-    );
-    const sameMedia = previous?.mediaGeneration === message.mediaGeneration
-      && (!dreamCast || previous?.episode === episodeResolution.episode);
+    const routeEpisode = AniRekoRecognition.episodeFromPlayerUrl(message.frameUrl);
+    const frameRouteEpisode = routeRevision !== null && message.frameRouteEpisode === true
+      && normalizedUrl(messageContext.documentUrl) === normalizedUrl(message.frameUrl)
+      && routeEpisode === message.episode;
+    const frameRoutePending = frameRouteEpisode && message.frameRoutePending === true;
+    const sameNativeMedia = previous?.playerInstanceId === message.playerInstanceId && previous?.mediaGeneration === generation;
+    const previousVersion = previous?.frameMediaSlot?.mediaVersion;
+    const mediaVersion = message.frameMediaSlot?.mediaVersion;
+    const sameLogicalMedia = mediaVersion != null && previousVersion != null
+      ? mediaVersion === previousVersion : sameNativeMedia;
+    // Keep the native turnover even when a hidden frame cannot yet resolve a relay.
+    const unboundAfter = !binding && slotKey && !sameLogicalMedia
+      && (previous?.frameMediaHadClock || previous?.kodikObservedRelay || previous?.kodikUnboundAfter)
+      ? message.mediaStartedAt ?? message.observedAt : previous?.kodikUnboundAfter;
+    const priorRelay = sameLogicalMedia ? previous?.kodikPriorRelay
+      : previous?.kodikObservedRelay ?? previous?.kodikPriorRelay;
+    const observedRelay = !binding && slotKey
+      ? ((sameLogicalMedia ? previous?.kodikObservedRelay : null)
+        ?? (message.readyState !== 0 && hasVideoEvidence(message) ? observeUnboundKodikRelay(current,
+          { frameUrl: message.frameUrl, documentId: messageContext.documentId }, unboundAfter, priorRelay) : null))
+      : null;
+    const relay = kodikFrame ? kodikRelayEvidence(current, resolvedFrame, messageContext.documentId, message,
+      binding ? null : unboundAfter, priorRelay) : null;
+    let episodeResolution;
+    if (relay) {
+      episodeResolution = { episode: relay.episode, authoritative: false,
+        signalKind: relay.episode === null ? null : 'iframe-chain' };
+    } else if (frameRouteEpisode) {
+      episodeResolution = { episode: routeEpisode, authoritative: false, signalKind: 'frame-route' };
+    } else {
+      episodeResolution = AniRekoTrust.resolvePlayerEpisode(message.episode, messageAuthoritative, previous, resolvedFrame?.episode, frameNavigated);
+    }
+    const kodik = relay ? resolveKodikMedia(message, relay.episode, binding, null, relay.receivedAt) : null;
+    const kodikAwaitingEpisode = kodik?.awaiting === true || relay?.stale === true;
+    // Zero after confirmed metadata can hand off ownership, but it is not
+    // resumable playback and must never overwrite a previous saved position.
+    const unavailableKodikClock = kodikAwaitingEpisode || kodik?.hideClock === true
+      || (kodik?.binding && message.currentTime === 0);
+    const sameMedia = sameNativeMedia && (!dreamCast || previous?.episode === episodeResolution.episode);
     if (previous && current.player === previous && (message.reason === 'player-close'
       || !sameMedia || frameNavigated || previous.episode !== episodeResolution.episode)) {
       await flushTabProgress(current.tabId, writeBinding, false).catch(() => {});
@@ -4291,16 +4682,33 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.players[playerKey] = {
       ...previous,
       ...message,
-      episode: episodeResolution.episode,
+      frameRouteRevision: routeRevision,
+      frameRouteEpisode,
+      frameRoutePending,
+      episode: kodikAwaitingEpisode ? null : episodeResolution.episode,
       episodeAuthoritative: episodeResolution.authoritative,
       episodeSignalKind: episodeResolution.signalKind,
       voice: documentVoice || (frameNavigated ? null : previous?.voice) || null,
       frameId: sender.frameId ?? 0,
       documentId: sender.documentId || null,
       frameVisible: resolvedFrame?.visible ?? null,
-      playbackStarted: Boolean((sameMedia && previous?.playbackStarted) || message.playbackStarted),
-      lastAdvancedAt: sameMedia ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null
+      kodikFrame,
+      kodikAwaitingEpisode,
+      kodikBinding: kodik?.binding ?? null,
+      kodikNativeReady: kodik?.nativeReady,
+      kodikUnboundAfter: unboundAfter,
+      kodikPriorRelay: priorRelay,
+      kodikObservedRelay: observedRelay,
+      frameMediaHadClock: slotKey ? message.currentTime > 0 || (sameLogicalMedia && previous?.frameMediaHadClock === true) : undefined,
+      ...(unavailableKodikClock ? {
+        currentTime: null, progress: null, playing: false, paused: true, ended: false, watched: false, resumeSession: null,
+      } : {}),
+      playbackStarted: !unavailableKodikClock && !frameRoutePending
+        && Boolean((sameMedia && !previous?.frameRoutePending && previous?.playbackStarted) || message.playbackStarted),
+      lastAdvancedAt: sameMedia && !unavailableKodikClock && !frameRoutePending && !previous?.frameRoutePending
+        ? (advanced ? message.observedAt : previous?.lastAdvancedAt || null) : null
     };
+    rememberKodikOwner(current, current.players[playerKey], relay);
     const entries = Object.entries(current.players)
       .sort(([, left], [, right]) => right.observedAt - left.observedAt)
       .slice(0, 20);
@@ -4339,14 +4747,19 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   }
   if (!stateMatchesLatestReceipt(tabId, current)) return;
   const detectedPlayer = activePlayer(current, { requireConfirmedVisibility: false });
-  const trustedPlayer = detectedPlayer && AniRekoTrust.playerVisibilityConfirmed(detectedPlayer)
+  // Before the Kodik relay arrives (including after a same-src reload),
+  // a series observation is unassigned, not a feature-length resume point.
+  const kodikEpisodePending = detectedPlayer?.kodikAwaitingEpisode || (detectedPlayer?.episode == null && detectedPlayer?.frameId > 0
+    && current.match?.type !== 'MOVIE' && current.match?.totalEpisodes !== 1
+    && frameContext(current, detectedPlayer.frameUrl, detectedPlayer.documentId)?.kodik === true);
+  const trustedPlayer = !kodikEpisodePending && detectedPlayer && AniRekoTrust.playerVisibilityConfirmed(detectedPlayer)
     ? detectedPlayer
     : null;
   const dreamCastPage = isDreamCastReleaseUrl(current.pageUrl);
-  current.player = trustedPlayer || (dreamCastPage ? null : activePlayerHint(current));
+  current.player = trustedPlayer || (dreamCastPage || detectedPlayer?.kodikAwaitingEpisode ? null : activePlayerHint(current));
   // Keep the visible player on screen without attributing another frame's
   // episode or voice to it while the highest-ranked candidate is unconfirmed.
-  const visiblePlayer = !trustedPlayer && detectedPlayer && !dreamCastPage ? activePlayer(current) : null;
+  const visiblePlayer = !trustedPlayer && !kodikEpisodePending && detectedPlayer && !dreamCastPage ? activePlayer(current) : null;
   current.displayPlayer = visiblePlayer?.paused === true && visiblePlayer.playbackStarted === true
     ? visiblePlayer
     : null;
@@ -4380,12 +4793,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   const now = Date.now();
   current.updatedAt = now;
   stateByTab[tabId] = current;
+  if (messageContext.topFrame && current.pageUrl) refreshEarlyDetectors(tabId, current);
   // Full-state storage write on every 5s tick was the hottest local path
   // (players + frames + probe serialize). Pure timeupdate ticks flush at most
   // every 10s; events/recognition/watched-transition flush immediately. The
   // popup reads storage, so worst case it shows progress ≤10s stale.
   const routineTick = message.type === 'player-progress'
     && message.reason === 'timeupdate'
+    && Boolean(current.players[updatedPlayerKey]?.kodikAwaitingEpisode) === Boolean(previousPlayer?.kodikAwaitingEpisode)
     && !(message.watched && !previousPlayer?.watched);
   if (!routineTick || now - (tabStateFlushAt[tabId] || 0) >= 10000) {
     tabStateFlushAt[tabId] = now;
@@ -5287,6 +5702,7 @@ async function clearRemovedTab(tabId, writeBinding, id, storageKey, closeKey) {
   delete tabQueues[id];
   latestRecognitionByTab.delete(id);
   latestTopDocumentByTab.delete(id);
+  pendingInitialDetectorsByTab.delete(id);
   latestDreamCastReceiptByTab.delete(id);
   delete tabStateFlushAt[id];
   invalidateActionPresentation(tabId);
