@@ -1080,60 +1080,81 @@ test('natural playback starts a repeat without popup and later confirms already 
   } finally { await popup?.close(); await page.close(); }
 });
 
-test('an idle movie detector recovers when child reports beat top-frame consent', async () => {
-  const page = await context.newPage();
-  try {
-    await worker.evaluate(() => {
-      const runtime = globalThis as any;
-      const authorize = runtime.authorizedDocument;
-      const queue = runtime.queueSensorMessage;
-      const hold: any = { topWaiting: false, idleChildQueued: false };
-      const gate = new Promise<void>(resolve => { hold.release = resolve; });
-      runtime.movieStartupHold = hold;
-      runtime.authorizedDocument = async (messageContext: any) => {
-        const accepted = await authorize(messageContext);
-        if (accepted && messageContext.topFrame && messageContext.documentUrl.endsWith('/movie-anime.html')) {
-          hold.topWaiting = true;
-          await gate;
-        }
-        return accepted;
-      };
-      runtime.queueSensorMessage = (...args: any[]) => {
-        const [message] = args;
-        const queued = queue(...args);
-        if (message.type === 'player-progress' && message.frameUrl.endsWith('/movie-player.html')
-          && message.paused === true && !message.playbackStarted) hold.idleChildQueued = true;
-        return queued;
-      };
-      hold.restore = () => {
-        hold.release();
-        runtime.authorizedDocument = authorize;
-        runtime.queueSensorMessage = queue;
-        delete runtime.movieStartupHold;
-      };
-    });
-    const url = siteBase + '/movie-anime.html';
-    await page.goto(url);
-    const tabId = await extensionTabId(url);
-    await expect.poll(() => worker.evaluate(() => {
-      const hold = (globalThis as any).movieStartupHold;
-      return [hold.topWaiting, hold.idleChildQueued];
-    })).toEqual([true, true]);
-    await worker.evaluate(async id => {
-      const runtime = globalThis as any;
-      await runtime.AniRekoTestHooks.waitForTabWork(id);
-      runtime.movieStartupHold.release();
-    }, tabId);
-    await waitForDetectorReady(tabId);
-    const video = page.frameLocator('#movie-player').locator('#movie-video');
-    expect(await video.evaluate(element => ({
-      paused: (element as HTMLVideoElement).paused, time: (element as HTMLVideoElement).currentTime,
-    }))).toEqual({ paused: true, time: 0 });
-  } finally {
-    await worker.evaluate(() => (globalThis as any).movieStartupHold?.restore()).catch(() => {});
-    await page.close();
-  }
-});
+for (const topology of [
+  { title: 'an idle movie detector recovers when child reports beat top-frame consent',
+    page: '/movie-anime.html', leaf: '/movie-player.html', wrapper: '', reports: 0 },
+  { title: 'an idle nested detector recovers both lost neutral wrapper reports',
+    page: '/nested-anime.html', leaf: '/nested-video.html', wrapper: '/iframeCVH.html', reports: 2 },
+  { title: 'an idle nested detector recovers a lost player-like wrapper report',
+    page: '/player-wrapper-anime.html', leaf: '/nested-video.html', wrapper: '/player-wrapper.html', reports: 1 },
+] as const) {
+  test(topology.title, async () => {
+    const page = await context.newPage();
+    try {
+      await worker.evaluate(fixture => {
+        const runtime = globalThis as any;
+        const authorize = runtime.authorizedDocument;
+        const queue = runtime.queueSensorMessage;
+        const hold: any = { topWaiting: false, idleChildQueued: false, wrapperReports: 0 };
+        const gate = new Promise<void>(resolve => { hold.release = resolve; });
+        runtime.movieStartupHold = hold;
+        runtime.authorizedDocument = async (messageContext: any) => {
+          const accepted = await authorize(messageContext);
+          if (accepted && messageContext.topFrame && messageContext.documentUrl.endsWith(fixture.page)) {
+            hold.topWaiting = true;
+            await gate;
+          }
+          return accepted;
+        };
+        runtime.queueSensorMessage = (...args: any[]) => {
+          const [message] = args;
+          const queued = queue(...args);
+          if (message.type === 'player-progress' && message.frameUrl.endsWith(fixture.leaf)
+            && message.paused === true && !message.playbackStarted) hold.idleChildQueued = true;
+          if (fixture.wrapper && message.type === 'frame-visibility' && new URL(message.pageUrl).pathname === fixture.wrapper
+            && message.frames.length) hold.wrapperReports += 1;
+          return queued;
+        };
+        hold.restore = () => {
+          hold.release();
+          runtime.authorizedDocument = authorize;
+          runtime.queueSensorMessage = queue;
+          delete runtime.movieStartupHold;
+        };
+      }, topology);
+      const url = siteBase + topology.page;
+      await page.goto(url);
+      const tabId = await extensionTabId(url);
+      await expect.poll(() => worker.evaluate(() => {
+        const hold = (globalThis as any).movieStartupHold;
+        return [hold.topWaiting, hold.idleChildQueued];
+      })).toEqual([true, true]);
+      if (topology.wrapper) {
+        await expect.poll(() => worker.evaluate(() => (globalThis as any).movieStartupHold.wrapperReports))
+          .toBeGreaterThanOrEqual(topology.reports);
+      }
+      await worker.evaluate(async id => {
+        const runtime = globalThis as any;
+        await runtime.AniRekoTestHooks.waitForTabWork(id);
+        runtime.movieStartupHold.release();
+      }, tabId);
+      await waitForDetectorReady(tabId);
+      if (topology.wrapper) {
+        await expect.poll(async () => Object.values((await storedTabState(tabId))?.players || {}).some((player: any) =>
+          player.frameUrl.endsWith(topology.leaf) && player.frameVisible === true), { timeout: 20_000 }).toBe(true);
+      }
+      const video = topology.wrapper
+        ? page.frameLocator('#outer-player').frameLocator('#nested-video-frame').locator('#nested-video')
+        : page.frameLocator('#movie-player').locator('#movie-video');
+      expect(await video.evaluate(element => ({
+        paused: (element as HTMLVideoElement).paused, time: (element as HTMLVideoElement).currentTime,
+      }))).toEqual({ paused: true, time: 0 });
+    } finally {
+      await worker.evaluate(() => (globalThis as any).movieStartupHold?.restore()).catch(() => {});
+      await page.close();
+    }
+  });
+}
 
 test('native movie Complete80 then close/reopen starts one repeat without popup and preserves completion', async ({}, testInfo) => {
   test.setTimeout(45000);
@@ -2848,6 +2869,119 @@ test('a live Kodik sibling cannot claim a relay for the existing owner', async (
     await page.close();
   }
 });
+
+for (const { overlap, reorder } of [
+  { overlap: false, reorder: false }, { overlap: true, reorder: false }, { overlap: true, reorder: true },
+]) {
+  test(`Kodik preserves ownership after removing A with an unchanged sibling${reorder ? ' and a late close' : overlap ? ' and an overlapping replacement' : ''}`, async () => {
+    const page = await context.newPage();
+    let popup: Page | undefined;
+    try {
+      const url = siteBase + '/kodik-anime.html';
+      await page.goto(url);
+      const tabId = await extensionTabId(url);
+      const nested = page.frameLocator('#outer-player').frameLocator('#nested-video-frame');
+      const original = nested.locator('[data-owner-fixture]');
+      const history = () => worker.evaluate(async () => {
+        const saved = (await chrome.storage.local.get('watch-history'))['watch-history'];
+        return Object.values(saved?.records || {}).filter((row: any) => row.animeId === 4242)
+          .map((row: any) => [row.episode, Math.round(row.position)]);
+      });
+      const pauseAt = async (selector: string, position: number) => {
+        await setSyntheticPlayback(nested, selector, { currentTime: position, paused: false });
+        await setSyntheticPlayback(nested, selector, { currentTime: position, paused: true });
+      };
+      const settle = () => worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
+      await nested.locator('#nested-video').evaluate(element => element.setAttribute('data-owner-fixture', ''));
+      await pauseAt('[data-owner-fixture]', 160);
+      await expect.poll(history).toEqual([[7, 160]]);
+      await original.evaluate(async element => {
+        const owner = element as HTMLVideoElement;
+        owner.dataset.kodikManualRelay = 'true';
+        const sibling = document.createElement('video');
+        sibling.id = 'unchanged-sibling';
+        sibling.muted = true;
+        sibling.style.cssText = owner.style.cssText;
+        sibling.src = '/episode.mp4?asset=unchanged-sibling';
+        const loaded = new Promise<void>(resolve => sibling.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+        owner.after(sibling);
+        await loaded;
+      });
+      await pauseAt('#unchanged-sibling', 91);
+      await settle();
+      expect(await history()).toEqual([[7, 160]]);
+      if (overlap) {
+        await original.evaluate(async element => {
+          const owner = element as HTMLVideoElement;
+          const replacement = owner.cloneNode() as HTMLVideoElement;
+          replacement.removeAttribute('data-owner-fixture');
+          replacement.setAttribute('data-replacement-fixture', '');
+          replacement.src = '/episode.mp4?asset=overlap-replacement';
+          const loaded = new Promise<void>(resolve => replacement.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+          owner.after(replacement);
+          await loaded;
+        });
+        await pauseAt('[data-replacement-fixture]', 25);
+      }
+      if (reorder) {
+        await worker.evaluate(() => {
+          const runtime = globalThis as any;
+          const queue = runtime.queueSensorMessage;
+          const hold: any = {
+            release: () => { if (hold.pending) queue(...hold.pending); hold.pending = null; },
+            restore: () => { runtime.queueSensorMessage = queue; delete runtime.kodikCloseHold; },
+          };
+          runtime.kodikCloseHold = hold;
+          runtime.queueSensorMessage = (...args: any[]) => {
+            if (!hold.captured && args[0].reason === 'player-close') {
+              hold.captured = true;
+              hold.pending = args;
+              return;
+            }
+            return queue(...args);
+          };
+        });
+        await original.evaluate(element => element.remove());
+        await expect.poll(() => worker.evaluate(() => (globalThis as any).kodikCloseHold.captured)).toBe(true);
+      }
+      await nested.locator('#unchanged-sibling').evaluate((_, origin) => {
+        parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 8 } }, origin);
+      }, siteBase);
+      await expect.poll(async () => (await storedTabState(tabId))?.frames?.[0]?.episode).toBe(8);
+      if (reorder) await worker.evaluate(() => (globalThis as any).kodikCloseHold.release());
+      else await original.evaluate(element => element.remove());
+      await expect.poll(async () => Object.values((await storedTabState(tabId))?.kodikRelayOwners || {})
+        .some((owner: any) => Number.isFinite(owner.releasedAt))).toBe(true);
+      await pauseAt('#unchanged-sibling', 102);
+      await settle();
+      expect(await history()).toEqual([[7, 160]]);
+      if (!overlap) {
+        await nested.locator('#unchanged-sibling').evaluate(async element => {
+          const replacement = element.cloneNode() as HTMLVideoElement;
+          replacement.removeAttribute('id');
+          replacement.setAttribute('data-replacement-fixture', '');
+          replacement.dataset.kodikManualRelay = 'true';
+          replacement.src = '/episode.mp4?asset=actual-later-replacement';
+          const loaded = new Promise<void>(resolve => replacement.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+          element.after(replacement);
+          await loaded;
+        });
+      }
+      await pauseAt('[data-replacement-fixture]', 38);
+      await expect.poll(history).toEqual([[7, 160], [8, 38]]);
+      await pauseAt('#unchanged-sibling', 106);
+      await settle();
+      expect(await history()).toEqual([[7, 160], [8, 38]]);
+      popup = await openPopup(tabId);
+      await expect(popup.locator('#episode')).toHaveText('Серия 8');
+      await expect(popup.locator('#progress-time')).toContainText('0:38');
+    } finally {
+      if (reorder) await worker.evaluate(() => (globalThis as any).kodikCloseHold?.restore()).catch(() => {});
+      await popup?.close();
+      await page.close();
+    }
+  });
+}
 
 test('Kodik saves the previous position before a relayed episode switch', async () => {
   await fetch(apiBase + '/__test/session?on=1&user=18');

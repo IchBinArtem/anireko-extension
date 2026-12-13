@@ -4859,11 +4859,12 @@ test('an early Kodik relay cannot relabel a still-visible predecessor clock', as
 
 test('Kodik logical ownership across native media changes and relay orders', async t => {
   const cases = [
-    ['same', [null, null, 7, 7], [['origin-reattached-owner', 7]]],
+    ['same', [null, null, 7, 7], [['origin-reattached-owner', 7], ['origin-newer-owner-close', 8]]],
     ['generation', [8, 8, null, null, 8, null, 7],
       [['external-signals', 8], ['hidden-early', 8], ['hidden-early-replaced', 9]]],
     ['mount', [8, 8, null, null], [['same-source-remount', null], ['previsibility-remount', 8],
-      ['origin-new-slot', 8], ['origin-same-source', null], ['origin-fresh-repeat', null]]],
+      ['origin-new-slot', 8], ['origin-same-source', null], ['origin-fresh-repeat', null],
+      ['origin-unchanged-after-close', null], ['origin-changed-after-close', 8]]],
     ['document', [8, 8, 7, 7], [['child-repeated-then-fresh', 7], ['child-early-relay', 8],
       ['origin-new-frame', 8]]],
   ];
@@ -4896,7 +4897,8 @@ test('Kodik logical ownership across native media changes and relay orders', asy
         let mainVisible = !hiddenEarly;
         const frame = (src, episode, kodikRelayAt, kodikRelayId) => ({
           src, visible: src !== video || mainVisible, episode, kodik: true,
-          kodikRelayAt, kodikRelayId, rect: { width: 800, height: 450 },
+          kodikRelayAt, kodikRelayId, frameSlotId: originCase && src === video ? 1 : undefined,
+          rect: { width: 800, height: 450 },
         });
         let sequence = 0;
         const report = (episode, relayAt) => ({ type: 'frame-visibility', pageUrl: top,
@@ -4942,11 +4944,20 @@ test('Kodik logical ownership across native media changes and relay orders', asy
         const frameId = order === 'origin-new-frame' ? 4 : 1;
         const newSlot = originCase && replacement === 'mount';
         const slotId = newSlot ? 'video-2' : 'video-1';
+        let predecessorGone = false;
         const sample = time => {
           const report = progress(video, time, replacement === 'mount' ? 2 : 1,
-            order === 'hidden-early-replaced' ? 3 : replacement === 'generation' ? 2 : 1);
+            order === 'hidden-early-replaced' ? 3
+              : replacement === 'generation' || order === 'origin-newer-owner-close' ? 2 : 1);
           if (newSlot) report.frameMediaSlot = { id: slotId, mount: 1,
             sourceId: order === 'origin-same-source' ? 1 : 2 };
+          if (newSlot && predecessorGone && ['origin-new-slot', 'origin-same-source', 'origin-fresh-repeat'].includes(order)) {
+            Object.assign(report.frameMediaSlot, { replacesSlotId: 'video-1', replacesMount: 1 });
+          }
+          if (newSlot && predecessorGone && order === 'origin-changed-after-close') {
+            report.mediaGeneration += 1;
+            report.mediaStartedAt = now + step + 1;
+          }
           return report;
         };
 
@@ -4964,7 +4975,15 @@ test('Kodik logical ownership across native media changes and relay orders', asy
             await relay(9, now + step + 1);
           }
         }
-        if (order === 'origin-reattached-owner') {
+        if (order === 'origin-newer-owner-close') {
+          await relay(8, now + step + 1);
+          await send(1, document, video, sample(38));
+          await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false }, predecessorSample);
+          const retained = await state();
+          assert.equal(retained.players['main-video:video-1'].currentTime, 38);
+          assert.equal(retained.kodikRelayOwners['top:1'].mediaGeneration, 2);
+          assert.equal(retained.kodikRelayOwners['top:1'].releasedAt, undefined);
+        } else if (order === 'origin-reattached-owner') {
           await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
           await send(1, document, video, progress(video, 161), predecessorSample);
           assert.equal((await state()).players['main-video:video-1'].currentTime ?? null, null);
@@ -4992,6 +5011,7 @@ test('Kodik logical ownership across native media changes and relay orders', asy
             await send(frameId, document, video, sample(97));
             assert.equal((await state()).players[document + ':' + slotId].currentTime ?? null, null);
             await send(1, document, video, { ...progress(video, 160), reason: 'player-close', locallyVisible: false });
+            predecessorGone = true;
           }
         } else if (taggedRelay) {
           if (order === 'child-early-relay') await relay(8, now + step + 1);
@@ -5090,6 +5110,44 @@ test('Kodik logical ownership across native media changes and relay orders', asy
       });
     }
   }
+});
+
+test('a late top page does not consume another origin’s early detector requests', async () => {
+  const { context, storage, chrome } = loadServiceWorker({
+    fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  });
+  const a = 'https://first.example/watch';
+  const b = 'https://second.example/watch';
+  const wrapper = 'https://player.example/wrapper';
+  const leaf = 'https://player.example/movie';
+  const refreshes = [];
+  context.statusIcon = (size, state) => ({ size, key: context.actionIconRenderKey(state) });
+  chrome.tabs.sendMessage = async (_, message, target) => {
+    if (message.type === 'anireko-refresh-initial-detector') refreshes.push(target.documentId);
+    return { ok: true };
+  };
+  const now = Date.now();
+  let step = 0;
+  const send = async (frameId, id, url, top, message) => {
+    chrome.runtime.onMessage.listener({
+      documentUrl: url, documentToken: id + '-token-1234567890', observedAt: now + ++step, ...message,
+    }, { id: chrome.runtime.id, frameId, documentId: id, url, tab: { id: 7, url: top } }, () => {});
+    await new Promise(resolve => setImmediate(resolve));
+    await vm.runInContext("tabQueues['7']", context);
+  };
+  await send(1, 'wrapper-b', wrapper, b, {
+    type: 'frame-visibility', pageUrl: wrapper,
+    frames: [{ src: leaf, visible: true, rect: { width: 800, height: 450 } }],
+  });
+  await send(2, 'leaf-b', leaf, b, {
+    type: 'player-progress', frameUrl: leaf, reason: 'discovered', locallyVisible: true,
+    playbackStarted: false, paused: true, currentTime: 0, duration: 310,
+  });
+  await send(0, 'top-a', a, a, { type: 'page-observed', url: a });
+  assert.deepEqual(refreshes, []);
+  await send(0, 'top-b', b, b, { type: 'page-observed', url: b });
+  assert.deepEqual(refreshes, ['wrapper-b', 'leaf-b']);
+  assert.equal(Object.keys((await storage.session.get('tab:7'))['tab:7'].players).length, 0);
 });
 
 test('ordinary retry never publishes a revoked old alias, even temporarily', async () => {

@@ -40,7 +40,7 @@
       if (extensionContextAlive && sender.id === chrome.runtime.id) reportFrameVisibility();
       return;
     }
-    if (message?.type === 'anireko-refresh-initial-player') {
+    if (message?.type === 'anireko-refresh-initial-detector') {
       if (extensionContextAlive && sender.id === chrome.runtime.id) {
         reportFrameVisibility();
         for (const video of connectedVideos) {
@@ -537,11 +537,12 @@
     if (slot && !slot.owner.isConnected && (sameNamedSlot || anonymousReplacement)) {
       slot.owner = video;
       slot.mount += 1;
+      slot.replaces = null;
       return runtime.frameRoute = slot;
     }
     const route = runtime.frameRoute = {
       owner: video, id: videoId(video), mount: 1, media: null, pending: null, selection: null,
-      nativeMedia: null, mediaVersion: 0,
+      nativeMedia: null, mediaVersion: 0, mountParent: parent,
     };
     if (parent && (!slot || !slot.owner.isConnected)) {
       const parentSlots = slots || new Set();
@@ -752,6 +753,7 @@
       frameMediaSlot: routeState ? {
         id: routeState.id, mount: routeState.mount, mediaVersion: routeState.mediaVersion || undefined,
         sourceId: nativeSourceId(video),
+        replacesSlotId: routeState.replaces?.id, replacesMount: routeState.replaces?.mount,
       } : undefined,
       frameRouteRevision: window !== window.top ? resumeRoute : undefined,
       frameRouteEpisode: route ? true : undefined,
@@ -1135,6 +1137,22 @@
     }).catch(() => {});
   }
 
+  const nativeFrameSlots = new WeakMap();
+  const namedFrameSlots = new Map();
+  let nextNativeFrameSlot = 0;
+
+  function nativeFrameSlotId(frame) {
+    if (nativeFrameSlots.has(frame)) return nativeFrameSlots.get(frame);
+    const previous = frame.id && namedFrameSlots.get(frame.id);
+    const reused = previous && !previous.element.isConnected && previous.parent === frame.parentNode;
+    const id = reused ? previous.id : ++nextNativeFrameSlot;
+    nativeFrameSlots.set(frame, id);
+    if (frame.id && (reused || (!previous && namedFrameSlots.size < 128))) {
+      namedFrameSlots.set(frame.id, { id, element: frame, parent: frame.parentNode });
+    }
+    return id;
+  }
+
   function reportFrameVisibility() {
     const frames = deepQueryAll('iframe')
       .filter((frame) => /^https?:/iu.test(frame.src || '') && frame.src.length <= 2000)
@@ -1142,6 +1160,7 @@
         const kodikRelay = kodikRelayForFrame(frame);
         return {
           src: frame.src,
+          frameSlotId: nativeFrameSlotId(frame),
           visible: isLocallyVisible(frame),
           kodik: frame.closest('#player_kodik') ? true : undefined,
           kodikRelayAt: kodikRelay?.receivedAt,
@@ -1248,12 +1267,25 @@
     reportVoiceIfChanged();
   }
 
+  function markNamedVideoReplacement(video) {
+    const predecessor = videoRuntime.get(video)?.frameRoute;
+    if (!video.id || !predecessor?.mountParent) return;
+    const candidates = Array.from(predecessor.mountParent.children)
+      .filter(candidate => candidate.tagName === 'VIDEO' && candidate.isConnected && candidate.id === video.id);
+    if (candidates.length !== 1) return;
+    const successor = videoRuntime.get(candidates[0])?.frameRoute;
+    if (successor && successor !== predecessor && successor.owner === candidates[0]) {
+      successor.replaces = { id: predecessor.id, mount: predecessor.mount };
+    }
+  }
+
   function activateObserver(isTop) {
     if (mediaObserver) return;
     mediaObserver = new MutationObserver((records) => {
       handleUrlChangeIfAny();
       for (const video of connectedVideos) {
         if (video.isConnected) continue;
+        markNamedVideoReplacement(video);
         reportPlayerState(video, 'player-close');
         connectedVideos.delete(video);
       }

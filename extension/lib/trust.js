@@ -102,7 +102,8 @@
           results.push({ path: [...current.path], visible: current.visible && frame.visible, episode: uniqueEpisode(episodes),
             ...(current.kodik || frame.kodik === true ? { kodik: true } : {}),
             ...(kodikRelayAt > 0 ? { kodikRelayAt } : {}),
-            ...(kodikRelayOrigin ? { kodikRelayOrigin, kodikRelayDocumentId } : {}) });
+            ...(kodikRelayOrigin ? { kodikRelayOrigin, kodikRelayDocumentId } : {}),
+            ...(frame.frameSlotId ? { targetFrameSlot: `${report.documentId}:${frame.frameSlotId}` } : {}) });
           if (results.length > 1) return null;
           continue;
         }
@@ -247,6 +248,7 @@
           || (frame.kodik != null && typeof frame.kodik !== 'boolean')
           || (frame.kodikRelayAt != null && (frame.kodik !== true || !Number.isInteger(frame.episode)
             || !Number.isFinite(frame.kodikRelayAt) || frame.kodikRelayAt <= 0 || frame.kodikRelayAt > message.observedAt + 1))
+          || (frame.frameSlotId != null && (!Number.isSafeInteger(frame.frameSlotId) || frame.frameSlotId < 1))
           || (frame.kodikRelayId != null && (!Number.isSafeInteger(frame.kodikRelayId) || frame.kodikRelayId < 1
             || !Number.isFinite(frame.kodikRelayAt)))
           || !Number.isFinite(frame.rect?.width) || frame.rect.width < 0 || frame.rect.width > 10000
@@ -262,7 +264,10 @@
       if ((slot != null && (Number(sender.frameId || 0) === 0 || typeof slot.id !== 'string' || !/^video-\d{1,12}$/u.test(slot.id)
           || !Number.isSafeInteger(slot.mount) || slot.mount < 1
           || (slot.mediaVersion != null && (!Number.isSafeInteger(slot.mediaVersion) || slot.mediaVersion < 1))
-          || (slot.sourceId != null && (!Number.isSafeInteger(slot.sourceId) || slot.sourceId < 1))))
+          || (slot.sourceId != null && (!Number.isSafeInteger(slot.sourceId) || slot.sourceId < 1))
+          || ((slot.replacesSlotId != null || slot.replacesMount != null)
+            && (typeof slot.replacesSlotId !== 'string' || !/^video-\d{1,12}$/u.test(slot.replacesSlotId)
+              || slot.replacesSlotId === slot.id || !Number.isSafeInteger(slot.replacesMount) || slot.replacesMount < 1))))
         || (duration != null && (!Number.isFinite(duration) || duration < 0 || duration > 86400))
         || (current != null && (!Number.isFinite(current) || current < 0 || current > 86400))
         || (message.episode != null
