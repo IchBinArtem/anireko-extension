@@ -4518,6 +4518,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       documentUrl: messageContext.documentUrl,
       frameId: messageContext.frameId,
       frames: message.frames || [],
+      hadFrameFork: previousReport?.hadFrameFork || message.hadFrameFork === true || message.frames.length > 1,
       observedAt: message.observedAt,
       visibilitySequence: message.visibilitySequence,
       documentStartedAt: message.documentStartedAt ?? previousReport?.documentStartedAt ?? message.observedAt,

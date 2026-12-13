@@ -255,6 +255,10 @@ test('nested player visibility requires one unique visible chain from the top do
   replacement.wrapper.frames.push(frame('https://other.example/video', false));
   assert.equal(playerPath().ancestorFrameSlots, undefined);
   assert.equal(playerPath().targetFrameSlot, 'wrapper:1');
+  replacement.wrapper.frames.pop();
+  replacement.wrapper.hadFrameFork = true;
+  assert.equal(playerPath().ancestorFrameSlots, undefined);
+  assert.equal(playerPath().targetFrameSlot, 'wrapper:1');
   assert.equal(trust.resolveFrameVisibility(hiddenLastHop, 'top', 'https://player.example/video?id=42', 'player'), false);
   assert.equal(trust.hiddenKodikWrapperToRefresh(hiddenLastHop, 'top', 'https://player.example/video?id=42', 'player'), 'wrapper');
   hiddenLastHop.top.frames[0].visible = false;

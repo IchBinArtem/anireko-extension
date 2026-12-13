@@ -3035,9 +3035,14 @@ for (const { overlap, reorder, siblingChange } of [
   });
 }
 
-for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as const) {
+for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed',
+  'intermediate fork removing leaf with early relay', 'intermediate fork removing preview with early relay',
+  'intermediate fork removing leaf with late relay', 'intermediate fork removing preview with late relay'] as const) {
   const overlap = kind === 'overlapping named';
-  const intermediate = kind === 'intermediate unnamed';
+  const intermediate = kind.startsWith('intermediate');
+  const fork = kind.includes('fork');
+  const removeLeaf = kind.includes('removing leaf');
+  const earlyRelay = kind.includes('early relay');
   test(`Kodik admits a distinct iframe slot after ${kind} replacement`, async () => {
     const page = await context.newPage();
     let popup: Page | undefined;
@@ -3055,9 +3060,9 @@ for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as c
         return Object.values(saved?.records || {}).filter((row: any) => row.animeId === 4242)
           .map((row: any) => [row.episode, Math.round(row.position)]);
       });
-      const pauseAt = async (position: number) => {
-        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: false });
-        await setSyntheticPlayback(nested, '#nested-video', { currentTime: position, paused: true });
+      const pauseAt = async (position: number, target = nested) => {
+        await setSyntheticPlayback(target, '#nested-video', { currentTime: position, paused: false });
+        await setSyntheticPlayback(target, '#nested-video', { currentTime: position, paused: true });
       };
       await wrapper.locator('#nested-video-frame').evaluate((element, useName) => {
         element.setAttribute('data-current-frame-fixture', '');
@@ -3089,7 +3094,7 @@ for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as c
         const runtime = globalThis as any;
         const originalSend = chrome.tabs.sendMessage;
         const queue = runtime.queueSensorMessage;
-        const hold: any = { generationSeen: false, overlapSeen: false };
+        const hold: any = { generationSeen: false, overlapSeen: false, previewSeen: false };
         const gate = new Promise<void>(resolve => { hold.release = resolve; });
         runtime.iframeReplacementHold = hold;
         chrome.tabs.sendMessage = (async (id: number, message: any, target: any) => {
@@ -3100,6 +3105,8 @@ for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as c
           const [message, sender] = args;
           if (message.type === 'player-progress' && message.frameUrl.endsWith('/kodik-video.html')
             && sender.documentId !== oldDocumentId && message.readyState >= 1) hold.generationSeen = true;
+          if (message.type === 'player-progress' && message.frameUrl.endsWith('/kodik-preview.html')
+            && message.readyState >= 1) hold.previewSeen = true;
           if (message.type === 'frame-visibility' && message.pageUrl.endsWith('/kodik-wrapper.html')
             && message.frames.filter((frame: any) => frame.src.endsWith('/kodik-video.html')).length === 2) {
             hold.overlapSeen = true;
@@ -3122,6 +3129,21 @@ for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as c
       }, overlap);
       await video.evaluate(element => { (element as HTMLVideoElement).dataset.kodikManualRelay = 'true'; });
       await expect.poll(() => worker.evaluate(() => (globalThis as any).iframeReplacementHold.generationSeen)).toBe(true);
+      if (fork && earlyRelay) await relay(8);
+      const preview = branch.frameLocator('#preview');
+      if (fork) {
+        await branch.locator('body').evaluate(body => {
+          const iframe = document.createElement('iframe');
+          iframe.id = 'preview';
+          iframe.src = (body.querySelector('#leaf') as HTMLIFrameElement).src.replace('kodik-video.html', 'kodik-preview.html');
+          iframe.width = '780';
+          iframe.height = '240';
+          body.prepend(iframe);
+          (body.querySelector('#leaf') as HTMLIFrameElement).height = '170';
+        });
+        await preview.locator('#nested-video').evaluate(element => { (element as HTMLVideoElement).dataset.kodikManualRelay = 'true'; });
+        await expect.poll(() => worker.evaluate(() => (globalThis as any).iframeReplacementHold.previewSeen)).toBe(true);
+      }
       if (overlap) {
         await expect.poll(() => worker.evaluate(() => (globalThis as any).iframeReplacementHold.overlapSeen)).toBe(true);
         await wrapper.locator('iframe[data-old-frame-fixture]').evaluate(element => element.remove());
@@ -3140,6 +3162,29 @@ for (const kind of ['unnamed', 'overlapping named', 'intermediate unnamed'] as c
         return Boolean(replacement && replacement.frameId !== actor.frameId && replacement.mediaStartedAt < owner?.releasedAt);
       }).toBe(true);
       expect(await history()).toEqual([[7, 160]]);
+      if (fork) {
+        const branchFrames = async () => {
+          const report = Object.values((await state())?.frameReports || {})
+            .find((entry: any) => entry.documentUrl.endsWith('/kodik-branch.html')) as any;
+          return report?.frames?.length;
+        };
+        await expect.poll(branchFrames).toBe(2);
+        if (!earlyRelay) await relay(8);
+        await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
+        await branch.locator(removeLeaf ? '#leaf' : '#preview').evaluate(element => element.remove());
+        await expect.poll(branchFrames).toBe(1);
+        const survivor = removeLeaf ? preview : nested;
+        await pauseAt(102, survivor);
+        await expect.poll(async () => {
+          const players = Object.values((await state())?.players || {}) as any[];
+          return players.some(player => player.frameUrl.endsWith(removeLeaf ? '/kodik-preview.html' : '/kodik-video.html')
+            && player.reason === 'pause' && (player.kodikAwaitingEpisode || player.currentTime >= 102));
+        }).toBe(true);
+        expect(await history()).toEqual([[7, 160]]);
+        popup = await openPopup(tabId);
+        await expect(popup.locator('#playback-row')).toBeHidden();
+        return;
+      }
       await relay(8);
       await expect.poll(async () => (await state())?.frames?.[0]?.episode).toBe(8);
       await pauseAt(38);

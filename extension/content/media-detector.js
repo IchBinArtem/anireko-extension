@@ -1140,6 +1140,7 @@
 
   const nativeFrameSlots = new WeakMap();
   const replacedFrameSlots = new WeakMap();
+  let hadFrameFork = false;
   const measuredChildFrames = new Set();
   const childFrameResizeObserver = window !== window.top && typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => reportFrameVisibility()) : null;
@@ -1177,6 +1178,8 @@
     const childFrames = deepQueryAll('iframe')
       .filter((frame) => /^https?:/iu.test(frame.src || '') && frame.src.length <= 2000)
       .slice(0, 50);
+    // Later reports may arrive before the first report of the fork.
+    hadFrameFork ||= childFrames.length > 1;
     if (childFrameResizeObserver) {
       for (const frame of measuredChildFrames) {
         if (childFrames.includes(frame)) continue;
@@ -1218,6 +1221,7 @@
     safeSendMessage({
       type: 'frame-visibility',
       visibilitySequence: ++frameVisibilitySequence,
+      hadFrameFork: hadFrameFork || undefined,
       documentStartedAt: globalThis.performance?.timeOrigin,
       pageUrl: location.href,
       frames,

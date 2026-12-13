@@ -99,8 +99,9 @@
           : relayHere ? null : current.kodikRelayOrigin;
         const kodikRelayDocumentId = relayHere ? child.documentId : current.kodikRelayDocumentId;
         // A replaced ancestor identifies the leaf only along an unbranched
-        // suffix. At a fork, retain the chosen edge but drop earlier evidence.
-        const ancestorFrameSlots = report.frames.length === 1 ? current.ancestorFrameSlots : undefined;
+        // suffix. A former fork still cannot identify the original leaf.
+        const ancestorFrameSlots = report.frames.length === 1 && !report.hadFrameFork
+          ? current.ancestorFrameSlots : undefined;
         if (child.documentId === targetDocumentId) {
           results.push({ path: [...current.path], visible: current.visible && frame.visible, episode: uniqueEpisode(episodes),
             ...(current.kodik || frame.kodik === true ? { kodik: true } : {}),
@@ -253,6 +254,7 @@
     if (message.type === 'frame-visibility'
       && ((message.visibilitySequence != null
         && (!Number.isSafeInteger(message.visibilitySequence) || message.visibilitySequence < 1))
+        || (message.hadFrameFork != null && typeof message.hadFrameFork !== 'boolean')
         || !Array.isArray(message.frames) || message.frames.length > 50
         || message.frames.some((frame) => !frame || !httpOrigin(frame.src) || frame.src.length > 2000
           || typeof frame.visible !== 'boolean'

@@ -495,6 +495,7 @@ pages['/kodik-video.html'] = [
     });
   </script></body>`),
 ];
+pages['/kodik-preview.html'] = pages['/kodik-video.html'];
 pages['/lazy-nested-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
