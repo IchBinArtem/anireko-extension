@@ -4237,7 +4237,8 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
     const eligible = Boolean(player.playbackStarted && (previousSession?.eligible
       || seconds >= 60 || player.currentTime - start >= 60));
     event.playerReference.resumeSession = { episode: player.episode, start, seconds, eligible };
-    const resumeVoice = player.voice || event.topVoice || recognition.voice || existing.voice || null;
+    // A previous viewing of this episode cannot identify the current audio.
+    const resumeVoice = player.voice || event.topVoice || recognition.voice || null;
     const observation = { animeId: matchedAnimeId, episode: player.episode, position: player.currentTime, duration: player.duration,
       voice: resumeVoice, completed: Boolean(player.watched), lastWatchedAt: player.observedAt };
     history.records[recordKey] = {
@@ -4634,7 +4635,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const frameNavigated = Boolean(previous?.frameUrl)
       && normalizedUrl(previous.frameUrl) !== normalizedUrl(message.frameUrl);
     const messageAuthoritative = message.episodeAuthoritative === true;
-    const documentVoice = current.pendingVoiceByDocument?.[messageContext.documentId] || null;
+    const documentVoice = current.pendingVoiceByDocument?.[messageContext.documentId];
     const routeEpisode = AniRekoRecognition.episodeFromPlayerUrl(message.frameUrl);
     const frameRouteEpisode = routeRevision !== null && message.frameRouteEpisode === true
       && normalizedUrl(messageContext.documentUrl) === normalizedUrl(message.frameUrl)
@@ -4688,7 +4689,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       episode: kodikAwaitingEpisode ? null : episodeResolution.episode,
       episodeAuthoritative: episodeResolution.authoritative,
       episodeSignalKind: episodeResolution.signalKind,
-      voice: documentVoice || (frameNavigated ? null : previous?.voice) || null,
+      voice: documentVoice !== undefined ? documentVoice : (frameNavigated ? null : previous?.voice || null),
       frameId: sender.frameId ?? 0,
       documentId: sender.documentId || null,
       frameVisible: resolvedFrame?.visible ?? null,

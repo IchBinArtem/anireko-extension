@@ -417,6 +417,9 @@
     return 'html5';
   }
 
+  const VOICE_UI = '.b-translators__list, [data-this-translator], [class*="translation"], [class*="translator"], '
+    + 'select[name*="translation"], [class*="singleValue"], [class*="single-value" i], [role="combobox"]';
+
   function readVoiceLabel() {
     // Providers can keep an active translation in each inactive panel.
     // A checked option has no layout box of its own, so check the select.
@@ -464,11 +467,11 @@
   function reportVoiceIfChanged() {
     handleUrlChangeIfAny();
     const voice = readVoiceLabel();
-    if (!voice || voice === lastVoice) return;
+    if (voice === lastVoice) return;
     lastVoice = voice;
     safeSendMessage({
       type: 'voice-change',
-      voice,
+      voice: voice || null,
       frameUrl: location.href,
       observedAt: Date.now()
     }).catch(() => {});
@@ -1351,9 +1354,9 @@
         // or a new active class on the translation itself.
         const target = record.type === 'characterData' ? record.target.parentElement : record.target;
         if (!voiceUiChanged) {
-          voiceUiChanged = Boolean(target?.closest?.('.b-translators__list')
+          voiceUiChanged = Boolean(target?.closest?.(VOICE_UI)
             || (record.type === 'attributes' && ['class', 'style', 'hidden'].includes(record.attributeName)
-              && target?.querySelector?.('.b-translators__list')));
+              && target?.querySelector?.(VOICE_UI)));
         }
         if (routedVideos.length && !chipChanged && record.type !== 'attributes') {
           chipChanged = Boolean(target?.closest?.('button.chip--episode'));
@@ -1370,14 +1373,17 @@
         }
         rememberFrameReplacement(record);
         for (const node of record.removedNodes) {
+          if (!voiceUiChanged && node.nodeType === Node.ELEMENT_NODE) {
+            voiceUiChanged = node.matches(VOICE_UI) || Boolean(node.querySelector(VOICE_UI));
+          }
           if (node.nodeType === Node.ELEMENT_NODE
             && (node.matches?.('iframe') || node.querySelector?.('iframe'))) {
             visibilityChanged = true;
           }
         }
         for (const node of record.addedNodes) {
-          if (!voiceUiChanged && node.firstElementChild) {
-            voiceUiChanged = node.matches('.b-translators__list') || Boolean(node.querySelector('.b-translators__list'));
+          if (!voiceUiChanged && node.nodeType === Node.ELEMENT_NODE) {
+            voiceUiChanged = node.matches(VOICE_UI) || Boolean(node.firstElementChild && node.querySelector(VOICE_UI));
           }
           if (routedVideos.length && !chipChanged) {
             chipChanged = Boolean(node.matches?.('button.chip--episode') || node.querySelector?.('button.chip--episode'));

@@ -5787,6 +5787,11 @@ for (const control of ['click', 'select', 'reload', 'provider'] as const) test('
     return fixture.posts.filter((row: any) => row.command === 'progress').at(-1);
   };
   const original = control === 'provider' ? 'FumoDub' : 'AniTime Voice';
+  const savedVoices = () => worker.evaluate(async () => {
+    const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+    return Object.values(history?.records ?? {}).filter((row: any) => row.episode === 2)
+      .map((row: any) => [row.voice, row.lastLaunch?.voice, Math.round(row.position)]);
+  });
   const alternate = control === 'provider' ? 'Dream Cast' : 'Alternate Voice';
   for (const [name, position] of [[original, 80], [alternate, 80], [original, 160]] as const) {
     if (control === 'reload' && name === 'Alternate Voice') {
@@ -5794,11 +5799,28 @@ for (const control of ['click', 'select', 'reload', 'provider'] as const) test('
       await waitForDetectorReady(tabId);
     }
     if (control === 'provider') {
-      await page.evaluate(label => {
-        for (const panel of document.querySelectorAll<HTMLElement>('div[data-provider]')) {
-          panel.hidden = panel.querySelector('li')!.textContent !== label;
-        }
-      }, name);
+      if (position === 160) {
+        // The new provider is visible but has not selected a translation yet.
+        await page.evaluate(() => {
+          document.querySelector<HTMLElement>('[data-provider="videohub"]')!.hidden = true;
+          const next = document.querySelector<HTMLElement>('[data-provider="kodik"]')!;
+          next.hidden = false;
+          next.innerHTML = '<div class="translation"><span>FumoDub</span></div>';
+        });
+        await expect.poll(async () => (await storedTabState(tabId))?.voice).toBeNull();
+        await setSyntheticPlayback(player, '#main-video', { currentTime: 120, paused: false });
+        await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+        await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: 120 });
+        expect((await latestSave()).voice || null).toBeNull();
+        await expect.poll(savedVoices).toEqual([[null, null, 120]]);
+        await page.locator('.translation span').evaluate(node => node.classList.add('selected'));
+      } else {
+        await page.evaluate(label => {
+          for (const panel of document.querySelectorAll<HTMLElement>('div[data-provider]')) {
+            panel.hidden = panel.querySelector('li')!.textContent !== label;
+          }
+        }, name);
+      }
       await expect.poll(async () => (await storedTabState(tabId))?.voice).toBe(name);
     } else if (control === 'select') {
       await translations.selectOption({ label: name });
@@ -5817,11 +5839,7 @@ for (const control of ['click', 'select', 'reload', 'provider'] as const) test('
     await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
     await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: position, voice: name });
     if (control === 'provider') {
-      await expect.poll(() => worker.evaluate(async () => {
-        const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
-        return Object.values(history?.records ?? {}).filter((row: any) => row.episode === 2)
-          .map((row: any) => [row.voice, row.lastLaunch?.voice, Math.round(row.position)]);
-      })).toEqual([[name, name, position]]);
+      await expect.poll(savedVoices).toEqual([[name, name, position]]);
     }
   }
   const popup = await openPopup(tabId);
