@@ -1355,6 +1355,9 @@
         const target = record.type === 'characterData' ? record.target.parentElement : record.target;
         if (!voiceUiChanged) {
           voiceUiChanged = Boolean(target?.closest?.(VOICE_UI)
+            || (record.type === 'attributes' && (
+              ['role', 'name', 'data-this-translator'].includes(record.attributeName)
+              || (record.attributeName === 'class' && /translat(?:or|ion)|single-?value/i.test(record.oldValue || ''))))
             || (record.type === 'attributes' && ['class', 'style', 'hidden'].includes(record.attributeName)
               && target?.querySelector?.(VOICE_UI)));
         }
@@ -1427,7 +1430,8 @@
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['episode', 'data-episode', 'class', 'style', 'hidden', 'src']
+      attributeOldValue: true,
+      attributeFilter: ['episode', 'data-episode', 'class', 'style', 'hidden', 'src', 'role', 'name', 'data-this-translator']
     });
   }
 

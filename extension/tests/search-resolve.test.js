@@ -6245,7 +6245,7 @@ test('manual sync never reuses a same-title history record bound to another anim
   assert.equal(selected, null);
 });
 
-for (const [label, episode] of [['saved movie', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12],
+for (const [label, episode] of [['saved movie', null], ['saved movie without voice', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12],
   ['paused live episode', 5], ['paused live episode on adopted history', 5]]) {
   test(`manual sync seeds the first cycle from a ${label} position`, async () => {
     const posts = [];
@@ -6277,11 +6277,16 @@ for (const [label, episode] of [['saved movie', null], ['saved terminal episode'
     state.player = live ? naturalPlayer(120, Date.now(), { episode, paused: true, playing: false, voice: 'Live' })
       : { player: 'iframe-shell', episode, playbackStarted: false };
     if (episode === null) state.match.type = 'MOVIE';
+    const savedVoice = label === 'saved movie without voice' ? null : 'Saved';
+    if (savedVoice === null) {
+      state.player.voice = 'Different player';
+      state.topVoice = state.voice = 'Different provider';
+    }
     const position = episode === null ? 600 : live || label === 'saved unfinished repeat' ? 120 : 1200;
     await storage.local.set({ 'watch-history': { records: {
       [`known anime::${episode ?? 'full'}`]: { title: 'Known anime',
         ...(episode === null ? { animeId: 101 } : {}), episode, position, duration: 1200,
-        completed: episode !== null, voice: 'Saved', lastWatchedAt: Date.now() },
+        completed: episode !== null, voice: savedVoice, lastWatchedAt: Date.now() },
     }, days: {} } });
     if (episode === 12) {
       const confirmation = await context.syncPopupCurrent({ tabId: 71, expectedUserId: 18 });
@@ -6295,7 +6300,7 @@ for (const [label, episode] of [['saved movie', null], ['saved terminal episode'
     assert.equal(posts[0].finish, label === 'saved terminal episode' ? true : undefined);
     assert.equal(posts[0].episode, episode);
     assert.equal(posts[0].position_sec, position);
-    assert.equal(posts[0].voice, live ? 'Live' : 'Saved');
+    assert.equal(posts[0].voice, live ? 'Live' : savedVoice);
   });
 }
 test('manual sync reports a failed cycle write and preserves the pending command', async () => {

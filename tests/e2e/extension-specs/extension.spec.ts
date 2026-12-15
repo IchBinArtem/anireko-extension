@@ -5813,7 +5813,19 @@ for (const control of ['click', 'select', 'reload', 'provider'] as const) test('
         await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: 120 });
         expect((await latestSave()).voice || null).toBeNull();
         await expect.poll(savedVoices).toEqual([[null, null, 120]]);
-        await page.locator('.translation span').evaluate(node => node.classList.add('selected'));
+        const label = page.locator('[data-provider="kodik"] span');
+        await label.evaluate(node => {
+          node.parentElement!.removeAttribute('class');
+          node.textContent = 'Озвучка: FumoDub';
+          node.className = 'singleValue';
+        });
+        await expect.poll(async () => (await storedTabState(tabId))?.voice).toBe('FumoDub');
+        await label.evaluate(node => node.removeAttribute('class'));
+        await expect.poll(async () => (await storedTabState(tabId))?.voice).toBeNull();
+        await label.evaluate(node => {
+          node.parentElement!.className = 'translation';
+          node.className = 'selected';
+        });
       } else {
         await page.evaluate(label => {
           for (const panel of document.querySelectorAll<HTMLElement>('div[data-provider]')) {

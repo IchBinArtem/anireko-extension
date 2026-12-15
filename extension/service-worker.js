@@ -4038,7 +4038,7 @@ function historyPlayerForManualSync(state, history) {
     playing: false,
     paused: true,
     ended: selected.record.completed === true,
-    voice: selected.record.voice || state.player?.voice || state.voice || null,
+    voice: selected.record.voice || null,
     reason: 'manual-history-sync',
     observedAt: Number(selected.record.lastWatchedAt) || Date.now(),
   };
@@ -4126,14 +4126,15 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
       && (event.match.type === 'MOVIE' || event.match.completionMetadataReady === true)
       && AniRekoAutoMark.desiredStatus(event.match, player.episode) === 'completed';
     const finish = canComplete && (!liveUsable || position === Math.round(player.duration));
+    const voice = player.voice || (liveUsable ? event.topVoice : null) || null;
     const result = await executeWatchCapability(start.capabilityId, writeBinding, undefined, liveEvent, {
       episode: player.episode ?? null, position_sec: position,
-      duration_sec: Math.round(player.duration), voice: player.voice || event.topVoice || null,
+      duration_sec: Math.round(player.duration), voice,
       ...(finish ? { finish: true } : {}),
     });
     if (!result.ok) return failed;
     if (!watchDocumentCurrent(event, writeBinding)) return noWrite;
-    state.progressSync = { key: `${event.match.animeId}:${player.episode ?? 'full'}`, at: Date.now(), position, voice: player.voice || event.topVoice || null };
+    state.progressSync = { key: `${event.match.animeId}:${player.episode ?? 'full'}`, at: Date.now(), position, voice };
     const complete = canComplete && !finish && result.payload.actions.find(action => action.command === 'complete');
     if (complete && (!liveUsable || progressEventCurrent(event, writeBinding))) {
       const completion = await executeWatchCapability(complete.capabilityId, writeBinding, undefined, liveEvent);
