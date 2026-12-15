@@ -5745,7 +5745,7 @@ test('clean extension storage tracks locally after privacy consent without an ac
   }
 });
 
-for (const control of ['click', 'select', 'reload'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
+for (const control of ['click', 'select', 'reload', 'provider'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
       'privacy-consent': { version: 1, acceptedAt: Date.now() },
@@ -5768,17 +5768,39 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
     element.replaceChildren(select);
     element.classList.remove('active');
   });
+  if (control === 'provider') await voice.evaluate(element => {
+    // Both providers keep an active translation, even when their panel is hidden.
+    const list = element.parentElement!;
+    const panel = document.createElement('div');
+    list.before(panel);
+    panel.append(list);
+    element.textContent = 'Dream Cast';
+    const other = panel.cloneNode(true) as HTMLElement;
+    other.querySelector('li')!.textContent = 'FumoDub';
+    panel.dataset.provider = 'videohub';
+    other.dataset.provider = 'kodik';
+    panel.after(other);
+  });
   const translations = voice.locator('select');
   const latestSave = async () => {
     const fixture = await (await fetch(apiBase + '/__test/cycle-history')).json();
     return fixture.posts.filter((row: any) => row.command === 'progress').at(-1);
   };
-  for (const [name, position] of [['AniTime Voice', 80], ['Alternate Voice', 80], ['AniTime Voice', 160]] as const) {
+  const original = control === 'provider' ? 'FumoDub' : 'AniTime Voice';
+  const alternate = control === 'provider' ? 'Dream Cast' : 'Alternate Voice';
+  for (const [name, position] of [[original, 80], [alternate, 80], [original, 160]] as const) {
     if (control === 'reload' && name === 'Alternate Voice') {
       await page.reload();
       await waitForDetectorReady(tabId);
     }
-    if (control === 'select') {
+    if (control === 'provider') {
+      await page.evaluate(label => {
+        for (const panel of document.querySelectorAll<HTMLElement>('div[data-provider]')) {
+          panel.hidden = panel.querySelector('li')!.textContent !== label;
+        }
+      }, name);
+      await expect.poll(async () => (await storedTabState(tabId))?.voice).toBe(name);
+    } else if (control === 'select') {
       await translations.selectOption({ label: name });
     } else {
       await voice.evaluate((element, label) => { element.textContent = label; }, name);
@@ -5794,11 +5816,18 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
     }).toEqual({ position, voice: name });
     await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
     await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: position, voice: name });
+    if (control === 'provider') {
+      await expect.poll(() => worker.evaluate(async () => {
+        const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+        return Object.values(history?.records ?? {}).filter((row: any) => row.episode === 2)
+          .map((row: any) => [row.voice, row.lastLaunch?.voice, Math.round(row.position)]);
+      })).toEqual([[name, name, position]]);
+    }
   }
   const popup = await openPopup(tabId);
   await expect(popup.locator('#resume')).toContainText('Серия 2 · 2:40');
-  await expect(popup.locator('#resume')).toContainText('AniTime Voice');
-  await expect(popup.locator('#resume')).not.toContainText('Alternate Voice');
+  await expect(popup.locator('#resume')).toContainText(original);
+  await expect(popup.locator('#resume')).not.toContainText(alternate);
   await popup.close();
   if (control === 'click') {
     await page.reload();

@@ -418,6 +418,12 @@
   }
 
   function readVoiceLabel() {
+    // Providers can keep an active translation in each inactive panel.
+    // A checked option has no layout box of its own, so check the select.
+    const visible = node => {
+      const control = node.tagName === 'OPTION' ? node.closest('select') : node;
+      return control && control.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false;
+    };
     const selectors = [
       '.b-translators__list .active',
       '[data-this-translator].active',
@@ -427,10 +433,11 @@
       'select[class*="translation"] option:checked'
     ];
     for (const selector of selectors) {
-      const value = recognitionApi.normalizeVoiceLabel(
-        document.querySelector(selector)?.textContent || ''
-      );
-      if (value) return value;
+      for (const node of document.querySelectorAll(selector)) {
+        if (!visible(node)) continue;
+        const value = recognitionApi.normalizeVoiceLabel(node.textContent || '');
+        if (value) return value;
+      }
     }
     // React Select and similar controls keep the chosen value next to a
     // role=combobox input. Accept it only when the text explicitly says that
@@ -439,10 +446,12 @@
       '[class*="singleValue"], [class*="single-value" i]'
     ));
     for (const valueNode of labeledValues) {
+      if (!visible(valueNode)) continue;
       const value = recognitionApi.normalizeVoiceLabel(valueNode.textContent || '', true);
       if (value) return value;
     }
     for (const input of document.querySelectorAll('[role="combobox"]')) {
+      if (!visible(input)) continue;
       let container = input.parentElement;
       for (let depth = 0; container && depth < 4; depth += 1, container = container.parentElement) {
         const value = recognitionApi.normalizeVoiceLabel(container.textContent || '', true);
@@ -1335,10 +1344,18 @@
       let chipChanged = false;
       let mediaAdded = false;
       let episodeUiAdded = false;
+      let voiceUiChanged = false;
       let visibilityChanged = false;
       for (const record of records) {
+        // A provider switch can change only the wrapper, without a click
+        // or a new active class on the translation itself.
+        const target = record.type === 'characterData' ? record.target.parentElement : record.target;
+        if (!voiceUiChanged) {
+          voiceUiChanged = Boolean(target?.closest?.('.b-translators__list')
+            || (record.type === 'attributes' && ['class', 'style', 'hidden'].includes(record.attributeName)
+              && target?.querySelector?.('.b-translators__list')));
+        }
         if (routedVideos.length && !chipChanged && record.type !== 'attributes') {
-          const target = record.type === 'characterData' ? record.target.parentElement : record.target;
           chipChanged = Boolean(target?.closest?.('button.chip--episode'));
         }
         if (record.type === 'attributes') {
@@ -1359,6 +1376,9 @@
           }
         }
         for (const node of record.addedNodes) {
+          if (!voiceUiChanged && node.firstElementChild) {
+            voiceUiChanged = node.matches('.b-translators__list') || Boolean(node.querySelector('.b-translators__list'));
+          }
           if (routedVideos.length && !chipChanged) {
             chipChanged = Boolean(node.matches?.('button.chip--episode') || node.querySelector?.('button.chip--episode'));
           }
@@ -1387,7 +1407,7 @@
       // сбрасывать мемоизацию так же, как мутация атрибута.
       if (episodeUiAdded) invalidateEpisodeAttrCache();
       if (episodeUiAdded) reportEpisodeIfChanged();
-      if (episodeUiAdded) reportVoiceIfChanged();
+      if (episodeUiAdded || voiceUiChanged) reportVoiceIfChanged();
       // Metadata can hydrate or disappear independently of player mutations.
       // The signature suppresses unchanged rescans and repeated network work.
       if (isTop) reportTopMetadata();
