@@ -471,8 +471,22 @@ test('insecure HTTP accepts the current resume route and discards a delayed SPA 
     await expect.poll(async () => (await status().catch(() => null))?.ok).toBe(true);
     const first = await status();
     expect(Number.isSafeInteger(first.resumeRoute)).toBe(true);
-    await show(first);
-    await expect(toast).toHaveCount(1);
+    // Playwright normally emulates focus even for a background target.
+    const session = await context.newCDPSession(page);
+    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    const other = await context.newPage();
+    try {
+      await other.bringToFront();
+      await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(false);
+      await show(first);
+      await expect(toast).toHaveCount(0);
+      await page.bringToFront();
+      await expect(toast).toBeVisible();
+      await other.bringToFront();
+      await expect(toast).toHaveCount(0);
+      await page.bringToFront();
+      await expect(toast).toBeVisible();
+    } finally { await other.close(); await session.detach(); }
     await page.evaluate(() => history.pushState({}, '', '/second'));
     const second = await status();
     expect(second.documentToken).toBe(first.documentToken);

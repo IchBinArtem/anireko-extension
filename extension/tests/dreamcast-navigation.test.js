@@ -22,12 +22,13 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
   const video = {tagName:'VIDEO', isConnected:true, src:'blob:one', currentSrc:'blob:one', readyState:4,
     currentTime:20, duration:1000, paused:false, ended:false, seeking:false, muted:false, volume:1,
     playbackRate:1, hidden:false, closest:() => ({}), getBoundingClientRect:() => ({width:800,height:450}), addEventListener() {}};
-  let hints = 0, dismissedHints = 0;
+  let hints = 0, dismissedHints = 0, focused = true, now = 0;
+  const timers = new Map();
   let frameInserted = !parserStartup;
   const deferredStart = [];
-  const document = {documentElement:{ append() { hints++; } }, title, readyState:parserStartup ? 'loading' : 'complete',
+  const document = {documentElement:{ append() { hints++; } }, hasFocus: () => focused, title, readyState:parserStartup ? 'loading' : 'complete',
     createElement() {
-      return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {}, remove() { dismissedHints++; } };
+      return { setAttribute() {}, append() {}, attachShadow: () => ({ append() {} }), addEventListener() {}, removeEventListener() {}, remove() { dismissedHints++; } };
     },
     removeEventListener() {},
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type,list); },
@@ -41,21 +42,29 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
       if (selector.startsWith('video, iframe,')) return frame;
       return selector === '#player video' || selector === 'video' ? video : null;
     }};
-  const window = {addEventListener(type, fn) { windowListeners.set(type, fn); }};
+  const window = {addEventListener(type, fn) { windowListeners.set(type, fn); }, removeEventListener(type) { windowListeners.delete(type); }};
   if (hasNavigation) window.navigation={addEventListener(type, fn) { navigation.set(type,fn); }};
   window.top = neutralChild ? {} : window;
   let intervalStarts = 0;
-  const context = vm.createContext({document,window,location:new URL(pageUrl), crypto: {},
+  const context = vm.createContext({document,window,location:new URL(pageUrl), crypto: {}, performance: {timeOrigin: Date.now(), now: () => now},
     chrome:{i18n:{getMessage: key => key},runtime:{id:'extension',
       onMessage:{addListener(fn) { windowListeners.set('extension-message', fn); }},
       sendMessage(message) { sent.push(message); return Promise.resolve(); }}},
     getComputedStyle:() => ({display:'block',visibility:'visible',opacity:'1'}),
     MutationObserver:class {observe() {} disconnect() {}}, Element:class {}, Node:{ELEMENT_NODE:1},
-    setTimeout(fn) { if (parserStartup) deferredStart.push(fn); }, clearTimeout() {}, requestAnimationFrame() {},
+    setTimeout(fn, delay) { if (parserStartup) deferredStart.push(fn); timers.set(fn, delay); return fn; },
+    clearTimeout(fn) { timers.delete(fn); }, requestAnimationFrame() {},
     setInterval() {return ++intervalStarts;}, clearInterval() {}, queueMicrotask(fn) {fn();}, URL});
   for (const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
   return {sent, video, frame, get intervalStarts() { return intervalStarts; }, setLabel(value) {label=value;},
+    focus(value, elapsed = 0) {
+      now += elapsed;
+      focused = value;
+      windowListeners.get(value ? 'focus' : 'blur')?.();
+      return hints;
+    },
+    timerDelays() { return [...timers.values()]; },
     captureHint(accountBacked = false, userId) {
       let status;
       windowListeners.get('extension-message')({ type: 'anireko-detector-status' }, null, value => { status = value; });
@@ -118,6 +127,24 @@ test('opaque iframe messages can set an absolute episode but cannot reuse an unv
   f.relay('https://player.example', 6);
   f.relay('https://player.example', undefined, 'nextEpisode');
   assert.deepEqual(f.sent.filter(message => message.sourceKind === 'player-message').map(message => message.episode), [6]);
+});
+
+test('resume hint counts only focused time and cannot return after account revocation', () => {
+  const f = sensor();
+  f.focus(false);
+  const initial = f.timerDelays();
+  assert.equal(f.showHint(true), 0);
+  assert.deepEqual(f.timerDelays(), initial);
+  assert.equal(f.focus(true, 60000), 1);
+  assert.deepEqual(f.timerDelays(), [...initial, 8000]);
+  f.focus(false, 2500);
+  assert.deepEqual(f.timerDelays(), initial);
+  assert.equal(f.focus(true, 60000), 2);
+  assert.deepEqual(f.timerDelays(), [...initial, 5500]);
+  f.focus(false);
+  f.dismissHint();
+  assert.equal(f.focus(true), 2);
+  assert.deepEqual(f.timerDelays(), initial);
 });
 
 test('resume hints reset on SPA navigation and stay suppressed after a hash-only change', async () => {

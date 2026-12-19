@@ -71,6 +71,7 @@
     }
     if (message?.type !== 'anireko-disable-detector') return;
     extensionContextAlive = false;
+    revokeResumeHint?.(undefined, true);
     mediaObserver?.disconnect();
     if (frameVisibilityTimer) clearInterval(frameVisibilityTimer);
   });
@@ -172,32 +173,65 @@
     }
     root.append(style, card);
     let timer = null;
-    const dismiss = () => {
+    let remaining = 8000;
+    let startedAt = 0;
+    let mounted = false;
+    const pause = () => {
+      if (timer === null) return;
       clearTimeout(timer);
+      timer = null;
+      remaining -= performance.now() - startedAt;
+    };
+    const dismiss = (animate = false) => {
+      pause();
       document.removeEventListener('play', onPlay, true);
-      host.remove();
+      document.removeEventListener('visibilitychange', updateVisibility);
+      window.removeEventListener('focus', updateVisibility);
+      window.removeEventListener('blur', updateVisibility);
+      card.removeEventListener('mouseleave', schedule);
+      if (animate && mounted) {
+        card.classList.remove('shown');
+        setTimeout(() => host.remove(), 220);
+      } else host.remove();
+      mounted = false;
       if (revokeResumeHint === revoke) revokeResumeHint = null;
     };
     const revoke = (userId, navigation = false) => {
       if (navigation || (hint.accountBacked === true && (userId === undefined || userId === hint.userId))) dismiss();
     };
     revokeResumeHint = revoke;
-    const remove = () => {
-      clearTimeout(timer);
-      document.removeEventListener('play', onPlay, true);
-      card.classList.remove('shown');
-      setTimeout(dismiss, 220);
+    const onPlay = () => dismiss(true);
+    const schedule = () => {
+      if (!mounted || timer !== null) return;
+      startedAt = performance.now();
+      timer = setTimeout(() => dismiss(true), remaining);
     };
-    const onPlay = () => remove();
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(remove, 8000); };
+    const updateVisibility = () => {
+      refreshResumeRoute();
+      if (revokeResumeHint !== revoke) return;
+      const active = !document.hidden && document.hasFocus();
+      if (active === mounted) return;
+      mounted = active;
+      if (!active) {
+        pause();
+        host.remove();
+        return;
+      }
+      document.documentElement.append(host);
+      requestAnimationFrame(() => {
+        if (mounted) card.classList.add('shown');
+      });
+      schedule();
+    };
     // Clicking anywhere on the card dismisses it; the × stays as the visible hint.
-    card.addEventListener('click', remove);
-    card.addEventListener('mouseenter', () => clearTimeout(timer));
+    card.addEventListener('click', () => dismiss(true));
+    card.addEventListener('mouseenter', pause);
     card.addEventListener('mouseleave', schedule);
     document.addEventListener('play', onPlay, true);
-    document.documentElement.append(host);
-    requestAnimationFrame(() => card.classList.add('shown'));
-    schedule();
+    document.addEventListener('visibilitychange', updateVisibility);
+    window.addEventListener('focus', updateVisibility);
+    window.addEventListener('blur', updateVisibility);
+    updateVisibility();
   }
 
   // Reloading an unpacked extension invalidates the content-script context in
