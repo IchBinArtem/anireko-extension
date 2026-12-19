@@ -58,7 +58,12 @@
     }
     if (message?.type === 'anireko-dismiss-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
-        revokeResumeHint?.(message.userId);
+        refreshResumeRoute();
+        if (message.pageRoute !== undefined) {
+          if (message.pageRoute !== resumeRouteUrl) return;
+          resumeHintShown = true;
+          revokeResumeHint?.(undefined, true);
+        } else revokeResumeHint?.(message.userId);
       }
       return;
     }
@@ -81,6 +86,11 @@
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
   let revokeResumeHint = null;
+  if (window.top === window) document.addEventListener('play', () => {
+    refreshResumeRoute();
+    resumeHintShown = true;
+    revokeResumeHint?.(undefined, true);
+  }, true);
   function refreshResumeRoute() {
     const route = location.href.split('#', 1)[0];
     if (route === resumeRouteUrl) return;
@@ -182,33 +192,36 @@
       timer = null;
       remaining -= performance.now() - startedAt;
     };
+    const remove = () => {
+      host.remove();
+      if (revokeResumeHint === revoke) revokeResumeHint = null;
+    };
     const dismiss = (animate = false) => {
       pause();
-      document.removeEventListener('play', onPlay, true);
       document.removeEventListener('visibilitychange', updateVisibility);
       window.removeEventListener('focus', updateVisibility);
       window.removeEventListener('blur', updateVisibility);
       card.removeEventListener('mouseleave', schedule);
       if (animate && mounted) {
         card.classList.remove('shown');
-        setTimeout(() => host.remove(), 220);
-      } else host.remove();
+        setTimeout(remove, 220);
+      } else remove();
       mounted = false;
-      if (revokeResumeHint === revoke) revokeResumeHint = null;
     };
     const revoke = (userId, navigation = false) => {
       if (navigation || (hint.accountBacked === true && (userId === undefined || userId === hint.userId))) dismiss();
     };
     revokeResumeHint = revoke;
-    const onPlay = () => dismiss(true);
     const schedule = () => {
       if (!mounted || timer !== null) return;
+      if (remaining <= 0) return dismiss();
       startedAt = performance.now();
       timer = setTimeout(() => dismiss(true), remaining);
     };
     const updateVisibility = () => {
       refreshResumeRoute();
       if (revokeResumeHint !== revoke) return;
+      if (remaining <= 0) return dismiss();
       const active = !document.hidden && document.hasFocus();
       if (active === mounted) return;
       mounted = active;
@@ -227,7 +240,6 @@
     card.addEventListener('click', () => dismiss(true));
     card.addEventListener('mouseenter', pause);
     card.addEventListener('mouseleave', schedule);
-    document.addEventListener('play', onPlay, true);
     document.addEventListener('visibilitychange', updateVisibility);
     window.addEventListener('focus', updateVisibility);
     window.addEventListener('blur', updateVisibility);

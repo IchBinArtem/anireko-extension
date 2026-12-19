@@ -983,6 +983,15 @@ function watchProjectionPending(stored, userId, snapshot) {
 // user does not have to open the popup. Built only from local data (browser
 // history and the account's cached cycle and bulk progress) — no extra request.
 const RESUME_HINT_PREF_KEY = 'resume-hint';
+function cancelPageHint(tabId, state) {
+  const hint = state?.resumeAtOpen;
+  if (!hint || hint.navigationToken !== state.navigationToken || hint.pageDismissed) return;
+  hint.pageDismissed = true;
+  chrome.tabs.sendMessage(Number(tabId), { type: 'anireko-dismiss-resume-hint',
+    documentToken: hint.navigationToken, pageRoute: state.pageUrl?.split('#', 1)[0] },
+  { frameId: 0 }).catch(() => {});
+}
+
 async function maybeSendResumeHint(tabId, state, writeBinding) {
   const token = state?.navigationToken;
   if (!token || state.resumeHintToken === token || !confirmedAnimeMatch(state.match)) return;
@@ -1039,7 +1048,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
     if (!localWriteCurrent(writeBinding) || reply?.ok !== true || reply.documentToken !== token
       || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
       || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
-      || current.navigationToken !== token || current.player?.playing
+      || current.navigationToken !== token || current.player?.playing || current.resumeAtOpen?.pageDismissed
       || (best.source !== 'browser' && !accountStillCurrent())) return;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
       userId: current.resumeAtOpen.userId, resumeRoute: reply.resumeRoute,
@@ -4796,6 +4805,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   current.updatedAt = now;
   stateByTab[tabId] = current;
   if (messageContext.topFrame && current.pageUrl) refreshEarlyDetectors(tabId, current);
+  // Playback inside an iframe never dispatches play on the top document.
+  if (trustedPlayer?.playing) cancelPageHint(tabId, current);
   // Full-state storage write on every 5s tick was the hottest local path
   // (players + frames + probe serialize). Pure timeupdate ticks flush at most
   // every 10s; events/recognition/watched-transition flush immediately. The
@@ -5390,6 +5401,13 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         case 'set-resume-hint':
           if (typeof message.enabled !== 'boolean') return { ok: false, status: 400, payload: null };
           await setLocal(writeBinding, { [RESUME_HINT_PREF_KEY]: message.enabled });
+          if (!message.enabled) {
+            const stored = await chrome.storage.session.get(null);
+            for (const [id, state] of Object.entries(stateByTab)) cancelPageHint(id, state);
+            for (const [key, state] of Object.entries(stored)) {
+              if (/^tab:\d+$/u.test(key) && !stateByTab[key.slice(4)]) cancelPageHint(key.slice(4), state);
+            }
+          }
           return { ok: true, status: 200, payload: { localWriteRevision } };
         case 'mark-resume-sync':
           if ((await activeSyncAccount(writeBinding))?.userId !== message.expectedUserId) {

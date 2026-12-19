@@ -5474,14 +5474,22 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   await page.waitForTimeout(400);
   await page.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'resume-hint-ru.png'),
     clip: { x: 0, y: 0, width: 1280, height: 720 } });
-  // Starting the video means the user has resumed: the hint goes away.
-  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
-  await page.evaluate(() => document.dispatchEvent(new Event('play')));
+  // The iframe starts while the hint is suspended. No synthetic top-level play.
+  const session = await context.newCDPSession(page);
+  await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  const other = await context.newPage();
+  await other.bringToFront();
   await expect(hint).toHaveCount(0);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
   // While the video plays, the popup keeps where the user stopped when the page
   // opened (23:06), not the live position that the player card already shows.
   const playingTab = await extensionTabId(`${siteBase}/anime.html`);
   await expect.poll(async () => (await storedTabState(playingTab))?.player?.playing ?? null).toBe(true);
+  await page.bringToFront();
+  await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+  await expect(hint).toHaveCount(0, { timeout: 1000 });
+  await other.close();
+  await session.detach();
   const playingPopup = await openPopup(playingTab);
   await expect(playingPopup.locator('#resume')).toBeVisible();
   await expect(playingPopup.locator('#resume')).toContainText('23:06');
@@ -5500,13 +5508,23 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   await control.waitForTimeout(300);
   await controlHint.click();
   await expect(controlHint).toHaveCount(0);
+  await seed();
+  await control.reload();
+  await expect(controlHint).toHaveCount(1, { timeout: 10_000 });
+  const controlSession = await context.newCDPSession(control);
+  await controlSession.send('Emulation.setFocusEmulationEnabled', { enabled: false });
   const tabId = await extensionTabId(`${siteBase}/anime.html`);
   const popup = await openPopup(tabId);
+  await expect(controlHint).toHaveCount(0);
   await expect(popup.locator('#resume-hint-setting')).toBeChecked();
   await openSettings(popup);
   await popup.locator('#resume-hint-option').click();
   await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
   await popup.close();
+  await control.bringToFront();
+  await expect.poll(() => control.evaluate(() => document.hasFocus())).toBe(true);
+  await expect(controlHint).toHaveCount(0, { timeout: 1000 });
+  await controlSession.detach();
   await control.close();
   try {
     await seed();

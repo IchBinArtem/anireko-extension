@@ -129,6 +129,13 @@ test('opaque iframe messages can set an absolute episode but cannot reuse an unv
   assert.deepEqual(f.sent.filter(message => message.sourceKind === 'player-message').map(message => message.episode), [6]);
 });
 
+test('an overdue timer cannot flash a resume hint on refocus', () => {
+  const f = sensor();
+  assert.equal(f.showHint(), 1);
+  f.focus(false, 8500);
+  assert.equal(f.focus(true), 1);
+});
+
 test('resume hint counts only focused time and cannot return after account revocation', () => {
   const f = sensor();
   f.focus(false);
