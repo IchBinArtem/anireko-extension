@@ -5779,6 +5779,25 @@ test('clean extension storage tracks locally after privacy consent without an ac
   }
 });
 
+test('the voice survives hidden translation controls and clears when they are removed', async () => {
+  const page = await context.newPage();
+  try {
+    await page.goto(`${siteBase}/anime.html`);
+    const tabId = await extensionTabId(`${siteBase}/anime.html`);
+    await waitForDetectorReady(tabId);
+    const savedVoice = async () => (await storedTabState(tabId))?.voice;
+    await expect.poll(savedVoice).toBe('AniTime Voice');
+    const list = page.locator('.b-translators__list');
+    await list.evaluate(node => { (node as HTMLElement).style.opacity = '0'; });
+    await page.waitForTimeout(500);
+    expect(await savedVoice()).toBe('AniTime Voice');
+    await list.evaluate(node => node.remove());
+    await expect.poll(savedVoice).toBeNull();
+  } finally {
+    await page.close();
+  }
+});
+
 for (const control of ['click', 'select', 'reload', 'provider'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({

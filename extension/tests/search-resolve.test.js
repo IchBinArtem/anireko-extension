@@ -183,6 +183,29 @@ test('a known replacement session cannot show an in-page resume hint from the ol
   assert.equal(local.resumeAtOpen?.userId, null);
 });
 
+test('playback or turning hints off while the page hint is being prepared cancels it', async () => {
+  for (const [moment, cancel] of [['before the hint exists', true], ['while the page is asked', false], ['never', null]]) {
+    const { context, storage, chrome } = loadServiceWorker({});
+    await storage.local.set({ 'watch-history': { records: { recent: {
+      animeId: 101, episode: 3, position: 240, duration: 900, lastWatchedAt: Date.now(), voice: 'Browser voice',
+    } } } });
+    const state = { navigationToken: 'document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
+      match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' } };
+    vm.runInContext('stateByTab', context)[1] = state;
+    const shown = [];
+    chrome.tabs.sendMessage = async (_id, message) => {
+      if (message.type === 'anireko-resume-hint') shown.push(message);
+      if (message.type !== 'anireko-detector-status') return undefined;
+      if (cancel === false) context.cancelPageHint(1, state);
+      return { ok: true, documentUrl: state.pageUrl, documentToken: state.navigationToken, resumeRoute: 0 };
+    };
+    if (cancel) context.cancelPageHint(1, state);
+    await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
+    assert.equal(shown.length, cancel === null ? 1 : 0, moment);
+    assert.equal(state.resumeAtOpen?.episode, 3, 'the popup still knows where the user stopped');
+  }
+});
+
 test('a restarted worker revokes an account hint stored for the previous session', async () => {
   const { context, storage, chrome } = loadServiceWorker({});
   const messages = [];

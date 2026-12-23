@@ -86,9 +86,10 @@
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
   let revokeResumeHint = null;
-  if (window.top === window) document.addEventListener('play', () => {
+  if (window.top === window) document.addEventListener('play', (event) => {
     refreshResumeRoute();
-    resumeHintShown = true;
+    // A silent preview or ad is not the episode: it must not use up the hint.
+    if (!event.target?.muted) resumeHintShown = true;
     revokeResumeHint?.(undefined, true);
   }, true);
   function refreshResumeRoute() {
@@ -466,13 +467,15 @@
   const VOICE_UI = '.b-translators__list, [data-this-translator], [class*="translation"], [class*="translator"], '
     + 'select[name*="translation"], [class*="singleValue"], [class*="single-value" i], [role="combobox"]';
 
-  function readVoiceLabel() {
+  // A checked option has no layout box of its own, so check the select.
+  function voiceControlVisible(node) {
+    const control = node.tagName === 'OPTION' ? node.closest('select') : node;
+    return control && control.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false;
+  }
+
+  function readVoiceLabel(includeHidden = false) {
     // Providers can keep an active translation in each inactive panel.
-    // A checked option has no layout box of its own, so check the select.
-    const visible = node => {
-      const control = node.tagName === 'OPTION' ? node.closest('select') : node;
-      return control && control.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false;
-    };
+    const visible = node => includeHidden || voiceControlVisible(node);
     const selectors = [
       '.b-translators__list .active',
       '[data-this-translator].active',
@@ -514,6 +517,10 @@
     handleUrlChangeIfAny();
     const voice = readVoiceLabel();
     if (voice === lastVoice) return;
+    // Player controls hide while the video plays. The audio is still the same
+    // unless another translation control took their place.
+    if (!voice && readVoiceLabel(true) === lastVoice
+      && !Array.from(document.querySelectorAll(VOICE_UI)).some(voiceControlVisible)) return;
     lastVoice = voice;
     safeSendMessage({
       type: 'voice-change',

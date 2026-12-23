@@ -984,6 +984,8 @@ function watchProjectionPending(stored, userId, snapshot) {
 // history and the account's cached cycle and bulk progress) — no extra request.
 const RESUME_HINT_PREF_KEY = 'resume-hint';
 function cancelPageHint(tabId, state) {
+  // The hint may still be on its way when playback starts or it is turned off.
+  if (state) state.hintCancelledToken = state.navigationToken;
   const hint = state?.resumeAtOpen;
   if (!hint || hint.navigationToken !== state.navigationToken || hint.pageDismissed) return;
   hint.pageDismissed = true;
@@ -1042,13 +1044,14 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   await setSession(writeBinding, { [`tab:${tabId}`]: current });
   requireLocalWrite(writeBinding);
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || current.player?.playing) return;
+  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || current.player?.playing
+    || current.hintCancelledToken === token) return;
   try {
     const reply = await chrome.tabs.sendMessage(tabId, { type: 'anireko-detector-status' }, { documentId });
     if (!localWriteCurrent(writeBinding) || reply?.ok !== true || reply.documentToken !== token
       || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
       || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
-      || current.navigationToken !== token || current.player?.playing || current.resumeAtOpen?.pageDismissed
+      || current.navigationToken !== token || current.player?.playing || current.hintCancelledToken === token
       || (best.source !== 'browser' && !accountStillCurrent())) return;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
       userId: current.resumeAtOpen.userId, resumeRoute: reply.resumeRoute,

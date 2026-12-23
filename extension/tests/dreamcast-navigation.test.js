@@ -64,6 +64,7 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
       windowListeners.get(value ? 'focus' : 'blur')?.();
       return hints;
     },
+    play(muted) { for (const fn of listeners.get('play') || []) fn({ target: { muted } }); },
     timerDelays() { return [...timers.values()]; },
     captureHint(accountBacked = false, userId) {
       let status;
@@ -127,6 +128,15 @@ test('opaque iframe messages can set an absolute episode but cannot reuse an unv
   f.relay('https://player.example', 6);
   f.relay('https://player.example', undefined, 'nextEpisode');
   assert.deepEqual(f.sent.filter(message => message.sourceKind === 'player-message').map(message => message.episode), [6]);
+});
+
+test('a silent preview keeps the resume hint available, playback with sound does not', () => {
+  const preview = sensor();
+  preview.play(true);
+  assert.equal(preview.showHint(), 1);
+  const episode = sensor();
+  episode.play(false);
+  assert.equal(episode.showHint(), 0);
 });
 
 test('an overdue timer cannot flash a resume hint on refocus', () => {
