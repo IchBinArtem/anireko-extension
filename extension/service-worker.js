@@ -4809,7 +4809,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   stateByTab[tabId] = current;
   if (messageContext.topFrame && current.pageUrl) refreshEarlyDetectors(tabId, current);
   // Playback inside an iframe never dispatches play on the top document.
-  if (trustedPlayer?.playing) cancelPageHint(tabId, current);
+  // A short silent preview is not the episode and leaves the hint available.
+  if (trustedPlayer?.playing && (!trustedPlayer.muted || trustedPlayer.duration >= 300)) cancelPageHint(tabId, current);
   // Full-state storage write on every 5s tick was the hottest local path
   // (players + frames + probe serialize). Pure timeupdate ticks flush at most
   // every 10s; events/recognition/watched-transition flush immediately. The

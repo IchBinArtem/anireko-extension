@@ -64,7 +64,7 @@ function sensor(hasNavigation = true, { pageUrl = base, title = '', heading = ''
       windowListeners.get(value ? 'focus' : 'blur')?.();
       return hints;
     },
-    play(muted) { for (const fn of listeners.get('play') || []) fn({ target: { muted } }); },
+    play(muted, duration = 30) { for (const fn of listeners.get('play') || []) fn({ target: { muted, duration } }); },
     timerDelays() { return [...timers.values()]; },
     captureHint(accountBacked = false, userId) {
       let status;
@@ -134,9 +134,15 @@ test('a silent preview keeps the resume hint available, playback with sound does
   const preview = sensor();
   preview.play(true);
   assert.equal(preview.showHint(), 1);
+  const beforeAd = preview.timerDelays();
+  preview.play(true);
+  assert.deepEqual(preview.timerDelays(), beforeAd, 'a silent ad does not dismiss a hint on screen');
   const episode = sensor();
   episode.play(false);
   assert.equal(episode.showHint(), 0);
+  const mutedEpisode = sensor();
+  mutedEpisode.play(true, 1400);
+  assert.equal(mutedEpisode.showHint(), 0);
 });
 
 test('an overdue timer cannot flash a resume hint on refocus', () => {

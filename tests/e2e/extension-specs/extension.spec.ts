@@ -5788,9 +5788,30 @@ test('the voice survives hidden translation controls and clears when they are re
     const savedVoice = async () => (await storedTabState(tabId))?.voice;
     await expect.poll(savedVoice).toBe('AniTime Voice');
     const list = page.locator('.b-translators__list');
-    await list.evaluate(node => { (node as HTMLElement).style.opacity = '0'; });
+    const setStyle = (target: typeof list, name: string, value: string) => target.evaluate(
+      (node, [key, next]) => (node as HTMLElement).style.setProperty(key, next), [name, value] as const);
+    // Another faded panel and an unrelated search box say nothing about the audio.
+    await list.evaluate(node => {
+      const other = document.createElement('div');
+      other.className = 'translation';
+      other.style.opacity = '0';
+      other.innerHTML = '<span class="selected">Dream Cast</span>';
+      node.before(other);
+      node.insertAdjacentHTML('beforebegin', '<div><input role="combobox" aria-label="Поиск"></div>');
+    });
+    await setStyle(list, 'opacity', '0');
     await page.waitForTimeout(500);
     expect(await savedVoice()).toBe('AniTime Voice');
+    await setStyle(list, 'opacity', '1');
+    // A collapsed list hides the selected item, not the choice.
+    await setStyle(list.locator('.active'), 'display', 'none');
+    await page.waitForTimeout(500);
+    expect(await savedVoice()).toBe('AniTime Voice');
+    // The old provider panel left the layout and nothing replaced it.
+    await setStyle(list, 'display', 'none');
+    await expect.poll(savedVoice).toBeNull();
+    await setStyle(list, 'display', 'block');
+    await expect.poll(savedVoice).toBe('AniTime Voice');
     await list.evaluate(node => node.remove());
     await expect.poll(savedVoice).toBeNull();
   } finally {

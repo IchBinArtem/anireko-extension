@@ -88,8 +88,9 @@
   let revokeResumeHint = null;
   if (window.top === window) document.addEventListener('play', (event) => {
     refreshResumeRoute();
-    // A silent preview or ad is not the episode: it must not use up the hint.
-    if (!event.target?.muted) resumeHintShown = true;
+    // A short silent preview or ad is not the episode: it leaves the hint alone.
+    if (event.target?.muted && !(event.target.duration >= 300)) return;
+    resumeHintShown = true;
     revokeResumeHint?.(undefined, true);
   }, true);
   function refreshResumeRoute() {
@@ -464,18 +465,24 @@
     return 'html5';
   }
 
-  const VOICE_UI = '.b-translators__list, [data-this-translator], [class*="translation"], [class*="translator"], '
-    + 'select[name*="translation"], [class*="singleValue"], [class*="single-value" i], [role="combobox"]';
+  const TRANSLATION_UI = '.b-translators__list, [data-this-translator], [class*="translation"], [class*="translator"], '
+    + 'select[name*="translation"]';
+  // Generic controls may hold a voice, but also a search box or a quality list.
+  const VOICE_UI = TRANSLATION_UI + ', [class*="singleValue"], [class*="single-value" i], [role="combobox"]';
 
-  // A checked option has no layout box of its own, so check the select.
-  function voiceControlVisible(node) {
-    const control = node.tagName === 'OPTION' ? node.closest('select') : node;
-    return control && control.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false;
+  // A checked option has no layout box of its own, and a collapsed list hides
+  // its selected item, so check the control that holds the choice.
+  function voiceControlVisible(node, allowTransparent = false) {
+    const control = node.tagName === 'OPTION' ? node.closest('select')
+      : node.parentElement?.closest('.b-translators__list, [class*="translation"], [class*="translator"]') || node;
+    return control && control.checkVisibility?.(allowTransparent ? {}
+      : { visibilityProperty: true, opacityProperty: true }) !== false;
   }
 
-  function readVoiceLabel(includeHidden = false) {
+  // With a known voice, look only for that choice in controls that faded out.
+  function readVoiceLabel(known = '') {
     // Providers can keep an active translation in each inactive panel.
-    const visible = node => includeHidden || voiceControlVisible(node);
+    const visible = node => voiceControlVisible(node, Boolean(known));
     const selectors = [
       '.b-translators__list .active',
       '[data-this-translator].active',
@@ -488,7 +495,7 @@
       for (const node of document.querySelectorAll(selector)) {
         if (!visible(node)) continue;
         const value = recognitionApi.normalizeVoiceLabel(node.textContent || '');
-        if (value) return value;
+        if (value && (!known || value === known)) return value;
       }
     }
     // React Select and similar controls keep the chosen value next to a
@@ -500,14 +507,14 @@
     for (const valueNode of labeledValues) {
       if (!visible(valueNode)) continue;
       const value = recognitionApi.normalizeVoiceLabel(valueNode.textContent || '', true);
-      if (value) return value;
+      if (value && (!known || value === known)) return value;
     }
     for (const input of document.querySelectorAll('[role="combobox"]')) {
       if (!visible(input)) continue;
       let container = input.parentElement;
       for (let depth = 0; container && depth < 4; depth += 1, container = container.parentElement) {
         const value = recognitionApi.normalizeVoiceLabel(container.textContent || '', true);
-        if (value) return value;
+        if (value && (!known || value === known)) return value;
       }
     }
     return '';
@@ -517,10 +524,10 @@
     handleUrlChangeIfAny();
     const voice = readVoiceLabel();
     if (voice === lastVoice) return;
-    // Player controls hide while the video plays. The audio is still the same
-    // unless another translation control took their place.
-    if (!voice && readVoiceLabel(true) === lastVoice
-      && !Array.from(document.querySelectorAll(VOICE_UI)).some(voiceControlVisible)) return;
+    // Player controls fade out while the video plays. The audio is still the
+    // same unless their panel left the layout or another control replaced it.
+    if (!voice && readVoiceLabel(lastVoice)
+      && !Array.from(document.querySelectorAll(TRANSLATION_UI)).some(node => voiceControlVisible(node))) return;
     lastVoice = voice;
     safeSendMessage({
       type: 'voice-change',
