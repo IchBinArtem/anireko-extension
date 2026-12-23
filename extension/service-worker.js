@@ -1044,14 +1044,14 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   await setSession(writeBinding, { [`tab:${tabId}`]: current });
   requireLocalWrite(writeBinding);
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || current.player?.playing
+  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || watchingPlayer(current.player)
     || current.hintCancelledToken === token) return;
   try {
     const reply = await chrome.tabs.sendMessage(tabId, { type: 'anireko-detector-status' }, { documentId });
     if (!localWriteCurrent(writeBinding) || reply?.ok !== true || reply.documentToken !== token
       || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
       || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
-      || current.navigationToken !== token || current.player?.playing || current.hintCancelledToken === token
+      || current.navigationToken !== token || watchingPlayer(current.player) || current.hintCancelledToken === token
       || (best.source !== 'browser' && !accountStillCurrent())) return;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
       userId: current.resumeAtOpen.userId, resumeRoute: reply.resumeRoute,
@@ -1061,6 +1061,11 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
       lastLaunch: lastLaunch && { episode: lastLaunch.episode, position: lastLaunch.position, at: lastLaunch.at },
     }, { frameId: 0 });
   } catch { /* the page went away or has no detector */ }
+}
+
+// A short muted video is a page preview, not an episode being watched.
+function watchingPlayer(player) {
+  return Boolean(player?.playing && (!player.muted || player.duration >= 300));
 }
 
 function confirmedAnimeMatch(match) {
@@ -4810,7 +4815,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   if (messageContext.topFrame && current.pageUrl) refreshEarlyDetectors(tabId, current);
   // Playback inside an iframe never dispatches play on the top document.
   // A short silent preview is not the episode and leaves the hint available.
-  if (trustedPlayer?.playing && (!trustedPlayer.muted || trustedPlayer.duration >= 300)) cancelPageHint(tabId, current);
+  if (watchingPlayer(trustedPlayer)) cancelPageHint(tabId, current);
   // Full-state storage write on every 5s tick was the hottest local path
   // (players + frames + probe serialize). Pure timeupdate ticks flush at most
   // every 10s; events/recognition/watched-transition flush immediately. The

@@ -5803,6 +5803,12 @@ test('the voice survives hidden translation controls and clears when they are re
     await page.waitForTimeout(500);
     expect(await savedVoice()).toBe('AniTime Voice');
     await setStyle(list, 'opacity', '1');
+    // The shown choice wins over an inactive provider in the same block.
+    await list.evaluate(node => node.insertAdjacentHTML('afterbegin',
+      '<div id="inactive-provider" style="display:none"><span class="active">Dream Cast</span></div>'));
+    await page.waitForTimeout(500);
+    expect(await savedVoice()).toBe('AniTime Voice');
+    await page.locator('#inactive-provider').evaluate(node => node.remove());
     // A collapsed list hides the selected item, not the choice.
     await setStyle(list.locator('.active'), 'display', 'none');
     await page.waitForTimeout(500);

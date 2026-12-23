@@ -491,11 +491,17 @@
       'select[name*="translation"] option:checked',
       'select[class*="translation"] option:checked'
     ];
-    for (const selector of selectors) {
-      for (const node of document.querySelectorAll(selector)) {
-        if (!visible(node)) continue;
-        const value = recognitionApi.normalizeVoiceLabel(node.textContent || '');
-        if (value && (!known || value === known)) return value;
+    // Several providers can share one translation block. A choice shown on the
+    // page wins over one hidden in a collapsed list or an inactive panel.
+    const shown = node => (node.tagName === 'OPTION' ? node.closest('select') : node)
+      ?.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false;
+    for (const accepts of [node => visible(node) && shown(node), visible]) {
+      for (const selector of selectors) {
+        for (const node of document.querySelectorAll(selector)) {
+          if (!accepts(node)) continue;
+          const value = recognitionApi.normalizeVoiceLabel(node.textContent || '');
+          if (value && (!known || value === known)) return value;
+        }
       }
     }
     // React Select and similar controls keep the chosen value next to a

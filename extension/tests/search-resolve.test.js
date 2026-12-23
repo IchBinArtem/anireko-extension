@@ -206,6 +206,34 @@ test('playback or turning hints off while the page hint is being prepared cancel
   }
 });
 
+test('a short silent preview does not block the page hint, an episode does', async () => {
+  for (const [player, expected] of [
+    [{ playing: true, muted: true, duration: 20 }, 1],
+    [{ playing: true, muted: true, duration: 1400 }, 0],
+    [{ playing: true, muted: false, duration: 20 }, 0],
+    [{ playing: false, muted: false, duration: 1400 }, 1],
+  ]) {
+    const { context, storage, chrome } = loadServiceWorker({});
+    await storage.local.set({ 'watch-history': { records: { recent: {
+      animeId: 101, episode: 3, position: 240, duration: 900, lastWatchedAt: Date.now(), voice: 'Browser voice',
+    } } } });
+    for (const startsLater of [false, true]) {
+      const state = { navigationToken: 'document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
+        match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' }, player: startsLater ? null : player };
+      vm.runInContext('stateByTab', context)[1] = state;
+      let shown = 0;
+      chrome.tabs.sendMessage = async (_id, message) => {
+        if (message.type === 'anireko-resume-hint') shown += 1;
+        if (message.type !== 'anireko-detector-status') return undefined;
+        state.player = player;
+        return { ok: true, documentUrl: state.pageUrl, documentToken: state.navigationToken, resumeRoute: 0 };
+      };
+      await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
+      assert.equal(shown, expected, JSON.stringify({ player, startsLater }));
+    }
+  }
+});
+
 test('a restarted worker revokes an account hint stored for the previous session', async () => {
   const { context, storage, chrome } = loadServiceWorker({});
   const messages = [];
