@@ -105,6 +105,12 @@
         values.push(rawValue);
       }
     }
+    // This player carries the episode only in its path: /player/<release>/<episode>.
+    // Other hosts put voice or file ids in the same place, so the host is exact.
+    if (url.hostname === 'yummyplayer.me') {
+      const match = /^\/player\/\d+\/(\d{1,4})\/?$/u.exec(url.pathname);
+      if (match) values.push(match[1]);
+    }
     if (!values.length) return null;
     const episodes = values.map(episodeFromEventDetail);
     if (episodes.some((episode) => episode === null)) return null;
