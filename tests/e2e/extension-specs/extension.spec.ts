@@ -5808,7 +5808,15 @@ test('the voice survives hidden translation controls and clears when they are re
       '<div id="inactive-provider" style="display:none"><span class="active">Dream Cast</span></div>'));
     await page.waitForTimeout(500);
     expect(await savedVoice()).toBe('AniTime Voice');
+    // The same holds when the shown choice is a labeled React Select value.
+    await setStyle(list.locator('.b-translator__item'), 'display', 'none');
+    await list.evaluate(node => node.insertAdjacentHTML('beforeend',
+      '<div id="labeled-voice" class="css-singleValue">Озвучка AniLibria</div>'));
+    await expect.poll(savedVoice).toBe('AniLibria');
+    await page.locator('#labeled-voice').evaluate(node => node.remove());
     await page.locator('#inactive-provider').evaluate(node => node.remove());
+    await setStyle(list.locator('.b-translator__item'), 'display', 'block');
+    await expect.poll(savedVoice).toBe('AniTime Voice');
     // A collapsed list hides the selected item, not the choice.
     await setStyle(list.locator('.active'), 'display', 'none');
     await page.waitForTimeout(500);

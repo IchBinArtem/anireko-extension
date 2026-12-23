@@ -503,18 +503,16 @@
           if (value && (!known || value === known)) return value;
         }
       }
+      // React Select and similar controls keep the chosen value next to a
+      // role=combobox input. Accept it only when the text explicitly says that
+      // it is a voice/dub/translation label, so unrelated selectors are ignored.
+      for (const node of document.querySelectorAll('[class*="singleValue"], [class*="single-value" i]')) {
+        if (!accepts(node)) continue;
+        const value = recognitionApi.normalizeVoiceLabel(node.textContent || '', true);
+        if (value && (!known || value === known)) return value;
+      }
     }
-    // React Select and similar controls keep the chosen value next to a
-    // role=combobox input. Accept it only when the text explicitly says that
-    // it is a voice/dub/translation label, so unrelated selectors are ignored.
-    const labeledValues = Array.from(document.querySelectorAll(
-      '[class*="singleValue"], [class*="single-value" i]'
-    ));
-    for (const valueNode of labeledValues) {
-      if (!visible(valueNode)) continue;
-      const value = recognitionApi.normalizeVoiceLabel(valueNode.textContent || '', true);
-      if (value && (!known || value === known)) return value;
-    }
+    // The text around a combobox can include hidden choices, so it comes last.
     for (const input of document.querySelectorAll('[role="combobox"]')) {
       if (!visible(input)) continue;
       let container = input.parentElement;
