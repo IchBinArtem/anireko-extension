@@ -85,7 +85,8 @@ test('extension fixture cleanup attempts all owned roots and preserves foreign s
 async function setSyntheticPlayback(
   frame: ReturnType<Page['frameLocator']>,
   selector: string,
-  state: { currentTime: number; paused: boolean }
+  // `exact` corrects even a few frames of drift, at the cost of a seek event after the pause.
+  state: { currentTime: number; paused: boolean; exact?: boolean }
 ) {
   await frame.locator(selector).evaluate((video, next) => {
     return new Promise<void>((resolve, reject) => {
@@ -95,8 +96,7 @@ async function setSyntheticPlayback(
           media.muted = true;
           if (!next.paused) await media.play();
           else media.pause();
-          // A pause must hold the exact position, even after a few frames of drift.
-          if (Math.abs(media.currentTime - next.currentTime) > (next.paused ? 0 : 0.05)) {
+          if (Math.abs(media.currentTime - next.currentTime) > (next.exact ? 0 : 0.05)) {
             await new Promise<void>((seeked) => {
               media.addEventListener('seeked', () => seeked(), { once: true });
               media.currentTime = next.currentTime;
@@ -3320,7 +3320,7 @@ test('connects playback through a visible two-level cross-origin iframe chain', 
   }).toEqual({ frameVisible: true, playbackStarted: true, episode: 2 });
 
   // The popup reads a live snapshot, so hold the verified 50% position while it opens.
-  await setSyntheticPlayback(nestedPlayer, '#nested-video', { currentTime: 155, paused: true });
+  await setSyntheticPlayback(nestedPlayer, '#nested-video', { currentTime: 155, paused: true, exact: true });
   await waitForPlayerProgress(tabId, 0.5);
   const popup = await openPopup(tabId);
   await expect(popup.locator('#playback-row')).toBeVisible();
