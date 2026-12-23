@@ -95,7 +95,8 @@ async function setSyntheticPlayback(
           media.muted = true;
           if (!next.paused) await media.play();
           else media.pause();
-          if (Math.abs(media.currentTime - next.currentTime) > 0.05) {
+          // A pause must hold the exact position, even after a few frames of drift.
+          if (Math.abs(media.currentTime - next.currentTime) > (next.paused ? 0 : 0.05)) {
             await new Promise<void>((seeked) => {
               media.addEventListener('seeked', () => seeked(), { once: true });
               media.currentTime = next.currentTime;
