@@ -308,7 +308,7 @@
         return { ok: false, reason: 'top_frame_required' };
       }
     }
-    if (message.type === 'voice-change'
+    if (message.type === 'voice-change' && message.voice !== null
       && (typeof message.voice !== 'string' || message.voice.length < 1 || message.voice.length > 100)) {
       return { ok: false, reason: 'payload_invalid' };
     }

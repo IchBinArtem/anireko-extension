@@ -252,6 +252,8 @@ a.taste-match[href]:hover { background: var(--surface-3); }
   display: grid; place-items: center; align-self: start; grid-row: 1 / span 3;
   width: 30px; height: 30px; border-radius: 9px; color: var(--info); background: var(--info-soft); font-size: 13px;
 }
+#playback-icon { color: var(--success); background: var(--success-soft); }
+#playback-icon.paused { color: var(--warn); background: var(--warn-soft); }
 .viewing-label { grid-column: 2; color: var(--text-3); font-size: 11px; }
 .viewing-position { grid-column: 2; color: var(--text); font-size: 13.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .viewing-meta, .resume-meta { color: var(--text-2); font-size: 12px; font-weight: 400; }

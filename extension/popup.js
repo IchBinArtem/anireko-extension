@@ -1162,7 +1162,9 @@
     if (playerReady) {
       const voice = displayVoice(value);
       const rate = Number.isFinite(player.playbackRate) ? player.playbackRate : 1;
-      document.getElementById('playback-icon').textContent = player.playing ? '▶' : '❚❚';
+      const icon = document.getElementById('playback-icon');
+      icon.textContent = player.watched ? '✓' : player.playing ? '▶' : '❚❚';
+      icon.classList.toggle('paused', !player.watched && !player.playing);
       document.getElementById('playback-episode').textContent = episode == null ? '' : `${t('episodeLabel', String(episode))} · `;
       document.getElementById('playback-voice').textContent = voice ? `${voice} · ` : '';
       set('status', t(player.watched ? 'statusWatched' : player.playing ? 'statusWatching' : 'statusPaused'));
