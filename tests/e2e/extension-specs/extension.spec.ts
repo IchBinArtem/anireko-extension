@@ -85,7 +85,8 @@ test('extension fixture cleanup attempts all owned roots and preserves foreign s
 async function setSyntheticPlayback(
   frame: ReturnType<Page['frameLocator']>,
   selector: string,
-  state: { currentTime: number; paused: boolean }
+  // `exact` corrects even a few frames of drift, at the cost of a seek event after the pause.
+  state: { currentTime: number; paused: boolean; exact?: boolean }
 ) {
   await frame.locator(selector).evaluate((video, next) => {
     return new Promise<void>((resolve, reject) => {
@@ -95,7 +96,7 @@ async function setSyntheticPlayback(
           media.muted = true;
           if (!next.paused) await media.play();
           else media.pause();
-          if (Math.abs(media.currentTime - next.currentTime) > 0.05) {
+          if (Math.abs(media.currentTime - next.currentTime) > (next.exact ? 0 : 0.05)) {
             await new Promise<void>((seeked) => {
               media.addEventListener('seeked', () => seeked(), { once: true });
               media.currentTime = next.currentTime;
@@ -167,11 +168,13 @@ async function storedTabState(tabId: number) {
 
 declare const stateByTab: Record<string, { player?: { episode: number; currentTime: number; reason: string } }>;
 
-async function waitForPlayerProgress(tabId: number, expectedProgress: number) {
+// A playing video moves on before its state is read, so allow about 1.5 s of the
+// 310 s fixture. A paused or frozen video must match exactly.
+async function waitForPlayerProgress(tabId: number, expectedProgress: number, { playing = false } = {}) {
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
     return state?.player?.progress ?? null;
-  }).toBeCloseTo(expectedProgress, 4);
+  }).toBeCloseTo(expectedProgress, playing ? 2 : 4);
 }
 
 async function waitForDetectorReady(tabId: number) {
@@ -471,8 +474,22 @@ test('insecure HTTP accepts the current resume route and discards a delayed SPA 
     await expect.poll(async () => (await status().catch(() => null))?.ok).toBe(true);
     const first = await status();
     expect(Number.isSafeInteger(first.resumeRoute)).toBe(true);
-    await show(first);
-    await expect(toast).toHaveCount(1);
+    // Playwright normally emulates focus even for a background target.
+    const session = await context.newCDPSession(page);
+    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    const other = await context.newPage();
+    try {
+      await other.bringToFront();
+      await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(false);
+      await show(first);
+      await expect(toast).toHaveCount(0);
+      await page.bringToFront();
+      await expect(toast).toBeVisible();
+      await other.bringToFront();
+      await expect(toast).toHaveCount(0);
+      await page.bringToFront();
+      await expect(toast).toBeVisible();
+    } finally { await other.close(); await session.detach(); }
     await page.evaluate(() => history.pushState({}, '', '/second'));
     const second = await status();
     expect(second.documentToken).toBe(first.documentToken);
@@ -3291,7 +3308,7 @@ test('connects playback through a visible two-level cross-origin iframe chain', 
     currentTime: 155,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 0.5);
+  await waitForPlayerProgress(tabId, 0.5, { playing: true });
 
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
@@ -3303,7 +3320,7 @@ test('connects playback through a visible two-level cross-origin iframe chain', 
   }).toEqual({ frameVisible: true, playbackStarted: true, episode: 2 });
 
   // The popup reads a live snapshot, so hold the verified 50% position while it opens.
-  await setSyntheticPlayback(nestedPlayer, '#nested-video', { currentTime: 155, paused: true });
+  await setSyntheticPlayback(nestedPlayer, '#nested-video', { currentTime: 155, paused: true, exact: true });
   await waitForPlayerProgress(tabId, 0.5);
   const popup = await openPopup(tabId);
   await expect(popup.locator('#playback-row')).toBeVisible();
@@ -3338,7 +3355,7 @@ test('activates a neutral wrapper when its nested player appears after the settl
     currentTime: 155,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 0.5);
+  await waitForPlayerProgress(tabId, 0.5, { playing: true });
   await expect.poll(async () => (await storedTabState(tabId))?.player?.frameVisible ?? null)
     .toBe(true);
   await page.close();
@@ -3363,7 +3380,7 @@ test('falls back to player URL episode and labeled combobox voice', async () => 
     currentTime: 60,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 60 / 310);
+  await waitForPlayerProgress(tabId, 60 / 310, { playing: true });
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
     return {
@@ -4208,7 +4225,7 @@ test('detects a shadow-DOM web-component player and joins the host episode attri
   });
   // Episode is only an attribute on the <fake-player> host in the top page;
   // the frame itself reports episode=null and must be backfilled.
-  await waitForPlayerProgress(tabId, 60 / 310);
+  await waitForPlayerProgress(tabId, 60 / 310, { playing: true });
   await expect.poll(async () => (await storedTabState(tabId))?.player?.episode ?? null).toBe(3);
 
   // A top-page script cannot forge player state with postMessage.
@@ -4391,7 +4408,7 @@ test('tracks a full-length movie without any episode markup', async () => {
     currentTime: 60,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 60 / 310);
+  await waitForPlayerProgress(tabId, 60 / 310, { playing: true });
   // A jump alone is not watching: let it actually play, then pause (flushes).
   const movie = page.frameLocator('#movie-player').locator('#movie-video');
   await expect.poll(() => movie.evaluate((video: HTMLVideoElement) => video.currentTime),
@@ -4737,7 +4754,7 @@ test('syncs resume progress on pause (episode, position, voice — no URL)', asy
     currentTime: 100,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 100 / 310);
+  await waitForPlayerProgress(tabId, 100 / 310, { playing: true });
   expect(await readProgress()).toHaveLength(0);
   await page.frameLocator('#main-player').locator('#main-video')
     .evaluate((video) => (video as HTMLVideoElement).pause());
@@ -4918,7 +4935,7 @@ test('a short earlier episode stays local and leaves the server resume on episod
     const player = page.frameLocator('#main-player');
     await player.locator('#episode-select').selectOption({ label: '1 серия' });
     await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: false });
-    await waitForPlayerProgress(tabId, 19 / 310);
+    await waitForPlayerProgress(tabId, 19 / 310, { playing: true });
     await setSyntheticPlayback(player, '#main-video', { currentTime: 19, paused: true });
     await expect.poll(async () => (await storedTabState(tabId))?.player?.playing).toBe(false);
     popup = await openPopup(tabId);
@@ -4967,7 +4984,7 @@ for (const refreshBeforeWatched of [false, true]) {
       expect(await currentOnServer()).toMatchObject({ episode: 1, position_sec: 1371, kind: 'watching' });
       const playAt = async (position: number) => {
         await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: position, paused: false });
-        await waitForPlayerProgress(tabId, position / 310);
+        await waitForPlayerProgress(tabId, position / 310, { playing: true });
       };
       await playAt(200);
       expect((await storedTabState(tabId))?.player).toMatchObject({ playing: true, watched: false });
@@ -5008,7 +5025,7 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     const before = { session: (await popupReadGate('session')).reads, history: (await popupReadGate('history')).reads };
     const frame = page.frameLocator('#main-player');
     await setSyntheticPlayback(frame, '#main-video', { currentTime: 80, paused: false });
-    await waitForPlayerProgress(tabId, 80 / 310);
+    await waitForPlayerProgress(tabId, 80 / 310, { playing: true });
     await expect.poll(async () => (await popupReadGate('history')).reads).toBe(before.history + 1);
     expect((await popupReadGate('session')).reads - before.session).toBeLessThanOrEqual(1);
     await frame.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
@@ -5018,7 +5035,7 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('watch-recovery-v1'))['watch-recovery-v1']?.rejected)).toBe(403);
     await setSyntheticPlayback(frame, '#main-video', { currentTime: 160, paused: false });
-    await waitForPlayerProgress(tabId, 160 / 310);
+    await waitForPlayerProgress(tabId, 160 / 310, { playing: true });
     await frame.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
     await worker.evaluate(() => (globalThis as any).AniRekoTestHooks.recoverPendingWatchNow());
     await page.close();
@@ -5031,7 +5048,7 @@ test('playback reuses a fresh account and history and does not retry POST 403', 
     await expect(popup.locator('#watch-save-warning')).toHaveCount(0);
     await popup.close();
     await setSyntheticPlayback(reopened.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
-    await waitForPlayerProgress(repeatId, 80 / 310);
+    await waitForPlayerProgress(repeatId, 80 / 310, { playing: true });
     await reopened.frameLocator('#main-player').locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
     await expect.poll(async () => (await storedTabState(repeatId))?.player?.playing).toBe(false);
     await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), repeatId);
@@ -5074,7 +5091,7 @@ test('a rejected position retries once when another episode starts on a new docu
     await fetch(apiBase + '/__test/cycle-history?resume=active&firstWatch=1&reject=1');
     const video = page.frameLocator('#main-player');
     await setSyntheticPlayback(video, '#main-video', { currentTime: 80, paused: false });
-    await waitForPlayerProgress(tabId, 80 / 310);
+    await waitForPlayerProgress(tabId, 80 / 310, { playing: true });
     await video.locator('#main-video').evaluate(element => (element as HTMLVideoElement).pause());
     await expect.poll(rejectedPosts).toBe(1);
     await expect.poll(() => worker.evaluate(async () =>
@@ -5119,7 +5136,7 @@ test('writes ordered positions to one cycle and saves the attested live position
     let sessionAfterPause = null;
     for (const position of [100, 200]) {
       await setSyntheticPlayback(player, '#main-video', { currentTime: position, paused: false });
-      await waitForPlayerProgress(tabId, position / 310);
+      await waitForPlayerProgress(tabId, position / 310, { playing: true });
       // The first play observation loads the existing cycle used by the pause save.
       if (historyAfterPause === null) {
         await worker.evaluate(id => (globalThis as any).AniRekoTestHooks.waitForTabWork(id), tabId);
@@ -5235,7 +5252,7 @@ test('keeps the visible episodic player active when a hidden short video is also
     currentTime: 155,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 0.5);
+  await waitForPlayerProgress(tabId, 0.5, { playing: true });
   await page.frameLocator('#hidden-player').locator('body').evaluate(() => {
     window.parent.postMessage({ eventType: 'selectEpisode', data: '77' }, '*');
   });
@@ -5261,7 +5278,7 @@ test('popup keeps paused display-only episode and progress across session update
     currentTime: 155,
     paused: false,
   });
-  await waitForPlayerProgress(tabId, 0.5);
+  await waitForPlayerProgress(tabId, 0.5, { playing: true });
   const state = await storedTabState(tabId);
   // Keep the synthetic popup projection independent of the live tab's reports.
   const popupTabId = 2_000_000_000;
@@ -5460,14 +5477,22 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   await page.waitForTimeout(400);
   await page.screenshot({ path: path.join(__dirname, '..', 'test-results', 'screens', 'resume-hint-ru.png'),
     clip: { x: 0, y: 0, width: 1280, height: 720 } });
-  // Starting the video means the user has resumed: the hint goes away.
-  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
-  await page.evaluate(() => document.dispatchEvent(new Event('play')));
+  // The iframe starts while the hint is suspended. No synthetic top-level play.
+  const session = await context.newCDPSession(page);
+  await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  const other = await context.newPage();
+  await other.bringToFront();
   await expect(hint).toHaveCount(0);
+  await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 5, paused: false });
   // While the video plays, the popup keeps where the user stopped when the page
   // opened (23:06), not the live position that the player card already shows.
   const playingTab = await extensionTabId(`${siteBase}/anime.html`);
   await expect.poll(async () => (await storedTabState(playingTab))?.player?.playing ?? null).toBe(true);
+  await page.bringToFront();
+  await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+  await expect(hint).toHaveCount(0, { timeout: 1000 });
+  await other.close();
+  await session.detach();
   const playingPopup = await openPopup(playingTab);
   await expect(playingPopup.locator('#resume')).toBeVisible();
   await expect(playingPopup.locator('#resume')).toContainText('23:06');
@@ -5486,13 +5511,23 @@ test('shows where you stopped on the anime page once, hides it on play, and can 
   await control.waitForTimeout(300);
   await controlHint.click();
   await expect(controlHint).toHaveCount(0);
+  await seed();
+  await control.reload();
+  await expect(controlHint).toHaveCount(1, { timeout: 10_000 });
+  const controlSession = await context.newCDPSession(control);
+  await controlSession.send('Emulation.setFocusEmulationEnabled', { enabled: false });
   const tabId = await extensionTabId(`${siteBase}/anime.html`);
   const popup = await openPopup(tabId);
+  await expect(controlHint).toHaveCount(0);
   await expect(popup.locator('#resume-hint-setting')).toBeChecked();
   await openSettings(popup);
   await popup.locator('#resume-hint-option').click();
   await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(false);
   await popup.close();
+  await control.bringToFront();
+  await expect.poll(() => control.evaluate(() => document.hasFocus())).toBe(true);
+  await expect(controlHint).toHaveCount(0, { timeout: 1000 });
+  await controlSession.detach();
   await control.close();
   try {
     await seed();
@@ -5682,7 +5717,7 @@ test('disabling account sync keeps anime and live progress visible on a new page
   const tabId = await extensionTabId(`${siteBase}/anime.html`);
   await waitForDetectorReady(tabId);
   await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 80, paused: false });
-  await waitForPlayerProgress(tabId, 80 / 310);
+  await waitForPlayerProgress(tabId, 80 / 310, { playing: true });
   const popup = await openPopup(tabId);
   await expect(popup.locator('#sync-status')).toContainText('включена');
   await openSettings(popup);
@@ -5731,7 +5766,7 @@ test('clean extension storage tracks locally after privacy consent without an ac
     await Promise.all([popup.waitForEvent('close'), popup.locator('#privacy-accept').click()]);
     await waitForDetectorReady(tabId);
     await setSyntheticPlayback(page.frameLocator('#main-player'), '#main-video', { currentTime: 160, paused: false });
-    await waitForPlayerProgress(tabId, 160 / 310);
+    await waitForPlayerProgress(tabId, 160 / 310, { playing: true });
     popup = await openPopup(tabId);
     await expect(popup.locator('#title')).toBeVisible();
     await expect(popup.locator('#title')).toHaveText('Расхититель гробниц');
@@ -5745,7 +5780,61 @@ test('clean extension storage tracks locally after privacy consent without an ac
   }
 });
 
-for (const control of ['click', 'select', 'reload'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
+test('the voice survives hidden translation controls and clears when they are removed', async () => {
+  const page = await context.newPage();
+  try {
+    await page.goto(`${siteBase}/anime.html`);
+    const tabId = await extensionTabId(`${siteBase}/anime.html`);
+    await waitForDetectorReady(tabId);
+    const savedVoice = async () => (await storedTabState(tabId))?.voice;
+    await expect.poll(savedVoice).toBe('AniTime Voice');
+    const list = page.locator('.b-translators__list');
+    const setStyle = (target: typeof list, name: string, value: string) => target.evaluate(
+      (node, [key, next]) => (node as HTMLElement).style.setProperty(key, next), [name, value] as const);
+    // Another faded panel and an unrelated search box say nothing about the audio.
+    await list.evaluate(node => {
+      const other = document.createElement('div');
+      other.className = 'translation';
+      other.style.opacity = '0';
+      other.innerHTML = '<span class="selected">Dream Cast</span>';
+      node.before(other);
+      node.insertAdjacentHTML('beforebegin', '<div><input role="combobox" aria-label="Поиск"></div>');
+    });
+    await setStyle(list, 'opacity', '0');
+    await page.waitForTimeout(500);
+    expect(await savedVoice()).toBe('AniTime Voice');
+    await setStyle(list, 'opacity', '1');
+    // The shown choice wins over an inactive provider in the same block.
+    await list.evaluate(node => node.insertAdjacentHTML('afterbegin',
+      '<div id="inactive-provider" style="display:none"><span class="active">Dream Cast</span></div>'));
+    await page.waitForTimeout(500);
+    expect(await savedVoice()).toBe('AniTime Voice');
+    // The same holds when the shown choice is a labeled React Select value.
+    await setStyle(list.locator('.b-translator__item'), 'display', 'none');
+    await list.evaluate(node => node.insertAdjacentHTML('beforeend',
+      '<div id="labeled-voice" class="css-singleValue">Озвучка AniLibria</div>'));
+    await expect.poll(savedVoice).toBe('AniLibria');
+    await page.locator('#labeled-voice').evaluate(node => node.remove());
+    await page.locator('#inactive-provider').evaluate(node => node.remove());
+    await setStyle(list.locator('.b-translator__item'), 'display', 'block');
+    await expect.poll(savedVoice).toBe('AniTime Voice');
+    // A collapsed list hides the selected item, not the choice.
+    await setStyle(list.locator('.active'), 'display', 'none');
+    await page.waitForTimeout(500);
+    expect(await savedVoice()).toBe('AniTime Voice');
+    // The old provider panel left the layout and nothing replaced it.
+    await setStyle(list, 'display', 'none');
+    await expect.poll(savedVoice).toBeNull();
+    await setStyle(list, 'display', 'block');
+    await expect.poll(savedVoice).toBe('AniTime Voice');
+    await list.evaluate(node => node.remove());
+    await expect.poll(savedVoice).toBeNull();
+  } finally {
+    await page.close();
+  }
+});
+
+for (const control of ['click', 'select', 'reload', 'provider'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
       'privacy-consent': { version: 1, acceptedAt: Date.now() },
@@ -5768,17 +5857,73 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
     element.replaceChildren(select);
     element.classList.remove('active');
   });
+  if (control === 'provider') await voice.evaluate(element => {
+    // Both providers keep an active translation, even when their panel is hidden.
+    const list = element.parentElement!;
+    const panel = document.createElement('div');
+    list.before(panel);
+    panel.append(list);
+    element.textContent = 'Dream Cast';
+    const other = panel.cloneNode(true) as HTMLElement;
+    other.querySelector('li')!.textContent = 'FumoDub';
+    panel.dataset.provider = 'videohub';
+    other.dataset.provider = 'kodik';
+    panel.after(other);
+  });
   const translations = voice.locator('select');
   const latestSave = async () => {
     const fixture = await (await fetch(apiBase + '/__test/cycle-history')).json();
     return fixture.posts.filter((row: any) => row.command === 'progress').at(-1);
   };
-  for (const [name, position] of [['AniTime Voice', 80], ['Alternate Voice', 80], ['AniTime Voice', 160]] as const) {
+  const original = control === 'provider' ? 'FumoDub' : 'AniTime Voice';
+  const savedVoices = () => worker.evaluate(async () => {
+    const history = (await chrome.storage.local.get('watch-history'))['watch-history'];
+    return Object.values(history?.records ?? {}).filter((row: any) => row.episode === 2)
+      .map((row: any) => [row.voice, row.lastLaunch?.voice, Math.round(row.position)]);
+  });
+  const alternate = control === 'provider' ? 'Dream Cast' : 'Alternate Voice';
+  for (const [name, position] of [[original, 80], [alternate, 80], [original, 160]] as const) {
     if (control === 'reload' && name === 'Alternate Voice') {
       await page.reload();
       await waitForDetectorReady(tabId);
     }
-    if (control === 'select') {
+    if (control === 'provider') {
+      if (position === 160) {
+        // The new provider is visible but has not selected a translation yet.
+        await page.evaluate(() => {
+          document.querySelector<HTMLElement>('[data-provider="videohub"]')!.hidden = true;
+          const next = document.querySelector<HTMLElement>('[data-provider="kodik"]')!;
+          next.hidden = false;
+          next.innerHTML = '<div class="translation"><span>FumoDub</span></div>';
+        });
+        await expect.poll(async () => (await storedTabState(tabId))?.voice).toBeNull();
+        await setSyntheticPlayback(player, '#main-video', { currentTime: 120, paused: false });
+        await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
+        await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: 120 });
+        expect((await latestSave()).voice || null).toBeNull();
+        await expect.poll(savedVoices).toEqual([[null, null, 120]]);
+        const label = page.locator('[data-provider="kodik"] span');
+        await label.evaluate(node => {
+          node.parentElement!.removeAttribute('class');
+          node.textContent = 'Озвучка: FumoDub';
+          node.className = 'singleValue';
+        });
+        await expect.poll(async () => (await storedTabState(tabId))?.voice).toBe('FumoDub');
+        await label.evaluate(node => node.removeAttribute('class'));
+        await expect.poll(async () => (await storedTabState(tabId))?.voice).toBeNull();
+        await label.evaluate(node => {
+          node.parentElement!.className = 'translation';
+          node.className = 'selected';
+        });
+      } else {
+        await page.evaluate(label => {
+          for (const panel of document.querySelectorAll<HTMLElement>('div[data-provider]')) {
+            panel.hidden = panel.querySelector('li')!.textContent !== label;
+          }
+        }, name);
+      }
+      await expect.poll(async () => (await storedTabState(tabId))?.voice).toBe(name);
+    } else if (control === 'select') {
       await translations.selectOption({ label: name });
     } else {
       await voice.evaluate((element, label) => { element.textContent = label; }, name);
@@ -5794,11 +5939,14 @@ for (const control of ['click', 'select', 'reload'] as const) test('returning to
     }).toEqual({ position, voice: name });
     await player.locator('#main-video').evaluate(video => (video as HTMLVideoElement).pause());
     await expect.poll(latestSave).toMatchObject({ episode: 2, position_sec: position, voice: name });
+    if (control === 'provider') {
+      await expect.poll(savedVoices).toEqual([[name, name, position]]);
+    }
   }
   const popup = await openPopup(tabId);
   await expect(popup.locator('#resume')).toContainText('Серия 2 · 2:40');
-  await expect(popup.locator('#resume')).toContainText('AniTime Voice');
-  await expect(popup.locator('#resume')).not.toContainText('Alternate Voice');
+  await expect(popup.locator('#resume')).toContainText(original);
+  await expect(popup.locator('#resume')).not.toContainText(alternate);
   await popup.close();
   if (control === 'click') {
     await page.reload();

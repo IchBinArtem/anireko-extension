@@ -983,6 +983,17 @@ function watchProjectionPending(stored, userId, snapshot) {
 // user does not have to open the popup. Built only from local data (browser
 // history and the account's cached cycle and bulk progress) — no extra request.
 const RESUME_HINT_PREF_KEY = 'resume-hint';
+function cancelPageHint(tabId, state) {
+  // The hint may still be on its way when playback starts or it is turned off.
+  if (state) state.hintCancelledToken = state.navigationToken;
+  const hint = state?.resumeAtOpen;
+  if (!hint || hint.navigationToken !== state.navigationToken || hint.pageDismissed) return;
+  hint.pageDismissed = true;
+  chrome.tabs.sendMessage(Number(tabId), { type: 'anireko-dismiss-resume-hint',
+    documentToken: hint.navigationToken, pageRoute: state.pageUrl?.split('#', 1)[0] },
+  { frameId: 0 }).catch(() => {});
+}
+
 async function maybeSendResumeHint(tabId, state, writeBinding) {
   const token = state?.navigationToken;
   if (!token || state.resumeHintToken === token || !confirmedAnimeMatch(state.match)) return;
@@ -1033,13 +1044,14 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
   await setSession(writeBinding, { [`tab:${tabId}`]: current });
   requireLocalWrite(writeBinding);
   // Already watching, or turned off: no toast on the page.
-  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || current.player?.playing) return;
+  if (stored[RESUME_HINT_PREF_KEY] === false || !route || !documentId || watchingPlayer(current.player)
+    || current.hintCancelledToken === token) return;
   try {
     const reply = await chrome.tabs.sendMessage(tabId, { type: 'anireko-detector-status' }, { documentId });
     if (!localWriteCurrent(writeBinding) || reply?.ok !== true || reply.documentToken !== token
       || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
       || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
-      || current.navigationToken !== token || current.player?.playing
+      || current.navigationToken !== token || watchingPlayer(current.player) || current.hintCancelledToken === token
       || (best.source !== 'browser' && !accountStillCurrent())) return;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
       userId: current.resumeAtOpen.userId, resumeRoute: reply.resumeRoute,
@@ -1049,6 +1061,11 @@ async function maybeSendResumeHint(tabId, state, writeBinding) {
       lastLaunch: lastLaunch && { episode: lastLaunch.episode, position: lastLaunch.position, at: lastLaunch.at },
     }, { frameId: 0 });
   } catch { /* the page went away or has no detector */ }
+}
+
+// A short muted video is a page preview, not an episode being watched.
+function watchingPlayer(player) {
+  return Boolean(player?.playing && (!player.muted || player.duration >= 300));
 }
 
 function confirmedAnimeMatch(match) {
@@ -4038,7 +4055,7 @@ function historyPlayerForManualSync(state, history) {
     playing: false,
     paused: true,
     ended: selected.record.completed === true,
-    voice: selected.record.voice || state.player?.voice || state.voice || null,
+    voice: selected.record.voice || null,
     reason: 'manual-history-sync',
     observedAt: Number(selected.record.lastWatchedAt) || Date.now(),
   };
@@ -4126,14 +4143,15 @@ async function syncCurrentOrHistoryFromPopup(state, options = {}, writeBinding =
       && (event.match.type === 'MOVIE' || event.match.completionMetadataReady === true)
       && AniRekoAutoMark.desiredStatus(event.match, player.episode) === 'completed';
     const finish = canComplete && (!liveUsable || position === Math.round(player.duration));
+    const voice = player.voice || (liveUsable ? event.topVoice : null) || null;
     const result = await executeWatchCapability(start.capabilityId, writeBinding, undefined, liveEvent, {
       episode: player.episode ?? null, position_sec: position,
-      duration_sec: Math.round(player.duration), voice: player.voice || event.topVoice || null,
+      duration_sec: Math.round(player.duration), voice,
       ...(finish ? { finish: true } : {}),
     });
     if (!result.ok) return failed;
     if (!watchDocumentCurrent(event, writeBinding)) return noWrite;
-    state.progressSync = { key: `${event.match.animeId}:${player.episode ?? 'full'}`, at: Date.now(), position, voice: player.voice || event.topVoice || null };
+    state.progressSync = { key: `${event.match.animeId}:${player.episode ?? 'full'}`, at: Date.now(), position, voice };
     const complete = canComplete && !finish && result.payload.actions.find(action => action.command === 'complete');
     if (complete && (!liveUsable || progressEventCurrent(event, writeBinding))) {
       const completion = await executeWatchCapability(complete.capabilityId, writeBinding, undefined, liveEvent);
@@ -4237,7 +4255,8 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
     const eligible = Boolean(player.playbackStarted && (previousSession?.eligible
       || seconds >= 60 || player.currentTime - start >= 60));
     event.playerReference.resumeSession = { episode: player.episode, start, seconds, eligible };
-    const resumeVoice = player.voice || event.topVoice || recognition.voice || existing.voice || null;
+    // A previous viewing of this episode cannot identify the current audio.
+    const resumeVoice = player.voice || event.topVoice || recognition.voice || null;
     const observation = { animeId: matchedAnimeId, episode: player.episode, position: player.currentTime, duration: player.duration,
       voice: resumeVoice, completed: Boolean(player.watched), lastWatchedAt: player.observedAt };
     history.records[recordKey] = {
@@ -4634,7 +4653,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const frameNavigated = Boolean(previous?.frameUrl)
       && normalizedUrl(previous.frameUrl) !== normalizedUrl(message.frameUrl);
     const messageAuthoritative = message.episodeAuthoritative === true;
-    const documentVoice = current.pendingVoiceByDocument?.[messageContext.documentId] || null;
+    const documentVoice = current.pendingVoiceByDocument?.[messageContext.documentId];
     const routeEpisode = AniRekoRecognition.episodeFromPlayerUrl(message.frameUrl);
     const frameRouteEpisode = routeRevision !== null && message.frameRouteEpisode === true
       && normalizedUrl(messageContext.documentUrl) === normalizedUrl(message.frameUrl)
@@ -4688,7 +4707,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       episode: kodikAwaitingEpisode ? null : episodeResolution.episode,
       episodeAuthoritative: episodeResolution.authoritative,
       episodeSignalKind: episodeResolution.signalKind,
-      voice: documentVoice || (frameNavigated ? null : previous?.voice) || null,
+      voice: documentVoice !== undefined ? documentVoice : (frameNavigated ? null : previous?.voice || null),
       frameId: sender.frameId ?? 0,
       documentId: sender.documentId || null,
       frameVisible: resolvedFrame?.visible ?? null,
@@ -4794,6 +4813,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   current.updatedAt = now;
   stateByTab[tabId] = current;
   if (messageContext.topFrame && current.pageUrl) refreshEarlyDetectors(tabId, current);
+  // Playback inside an iframe never dispatches play on the top document.
+  // A short silent preview is not the episode and leaves the hint available.
+  if (watchingPlayer(trustedPlayer)) cancelPageHint(tabId, current);
   // Full-state storage write on every 5s tick was the hottest local path
   // (players + frames + probe serialize). Pure timeupdate ticks flush at most
   // every 10s; events/recognition/watched-transition flush immediately. The
@@ -5388,6 +5410,13 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         case 'set-resume-hint':
           if (typeof message.enabled !== 'boolean') return { ok: false, status: 400, payload: null };
           await setLocal(writeBinding, { [RESUME_HINT_PREF_KEY]: message.enabled });
+          if (!message.enabled) {
+            const stored = await chrome.storage.session.get(null);
+            for (const [id, state] of Object.entries(stateByTab)) cancelPageHint(id, state);
+            for (const [key, state] of Object.entries(stored)) {
+              if (/^tab:\d+$/u.test(key) && !stateByTab[key.slice(4)]) cancelPageHint(key.slice(4), state);
+            }
+          }
           return { ok: true, status: 200, payload: { localWriteRevision } };
         case 'mark-resume-sync':
           if ((await activeSyncAccount(writeBinding))?.userId !== message.expectedUserId) {

@@ -58,7 +58,12 @@
     }
     if (message?.type === 'anireko-dismiss-resume-hint') {
       if (extensionContextAlive && window.top === window && message.documentToken === documentToken) {
-        revokeResumeHint?.(message.userId);
+        refreshResumeRoute();
+        if (message.pageRoute !== undefined) {
+          if (message.pageRoute !== resumeRouteUrl) return;
+          resumeHintShown = true;
+          revokeResumeHint?.(undefined, true);
+        } else revokeResumeHint?.(message.userId);
       }
       return;
     }
@@ -71,6 +76,7 @@
     }
     if (message?.type !== 'anireko-disable-detector') return;
     extensionContextAlive = false;
+    revokeResumeHint?.(undefined, true);
     mediaObserver?.disconnect();
     if (frameVisibilityTimer) clearInterval(frameVisibilityTimer);
   });
@@ -80,6 +86,13 @@
   // site's styles out; every value is set as text, never as HTML.
   let resumeHintShown = false;
   let revokeResumeHint = null;
+  if (window.top === window) document.addEventListener('play', (event) => {
+    refreshResumeRoute();
+    // A short silent preview or ad is not the episode: it leaves the hint alone.
+    if (event.target?.muted && !(event.target.duration >= 300)) return;
+    resumeHintShown = true;
+    revokeResumeHint?.(undefined, true);
+  }, true);
   function refreshResumeRoute() {
     const route = location.href.split('#', 1)[0];
     if (route === resumeRouteUrl) return;
@@ -172,32 +185,67 @@
     }
     root.append(style, card);
     let timer = null;
-    const dismiss = () => {
+    let remaining = 8000;
+    let startedAt = 0;
+    let mounted = false;
+    const pause = () => {
+      if (timer === null) return;
       clearTimeout(timer);
-      document.removeEventListener('play', onPlay, true);
+      timer = null;
+      remaining -= performance.now() - startedAt;
+    };
+    const remove = () => {
       host.remove();
       if (revokeResumeHint === revoke) revokeResumeHint = null;
+    };
+    const dismiss = (animate = false) => {
+      pause();
+      document.removeEventListener('visibilitychange', updateVisibility);
+      window.removeEventListener('focus', updateVisibility);
+      window.removeEventListener('blur', updateVisibility);
+      card.removeEventListener('mouseleave', schedule);
+      if (animate && mounted) {
+        card.classList.remove('shown');
+        setTimeout(remove, 220);
+      } else remove();
+      mounted = false;
     };
     const revoke = (userId, navigation = false) => {
       if (navigation || (hint.accountBacked === true && (userId === undefined || userId === hint.userId))) dismiss();
     };
     revokeResumeHint = revoke;
-    const remove = () => {
-      clearTimeout(timer);
-      document.removeEventListener('play', onPlay, true);
-      card.classList.remove('shown');
-      setTimeout(dismiss, 220);
+    const schedule = () => {
+      if (!mounted || timer !== null) return;
+      if (remaining <= 0) return dismiss();
+      startedAt = performance.now();
+      timer = setTimeout(() => dismiss(true), remaining);
     };
-    const onPlay = () => remove();
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(remove, 8000); };
+    const updateVisibility = () => {
+      refreshResumeRoute();
+      if (revokeResumeHint !== revoke) return;
+      if (remaining <= 0) return dismiss();
+      const active = !document.hidden && document.hasFocus();
+      if (active === mounted) return;
+      mounted = active;
+      if (!active) {
+        pause();
+        host.remove();
+        return;
+      }
+      document.documentElement.append(host);
+      requestAnimationFrame(() => {
+        if (mounted) card.classList.add('shown');
+      });
+      schedule();
+    };
     // Clicking anywhere on the card dismisses it; the × stays as the visible hint.
-    card.addEventListener('click', remove);
-    card.addEventListener('mouseenter', () => clearTimeout(timer));
+    card.addEventListener('click', () => dismiss(true));
+    card.addEventListener('mouseenter', pause);
     card.addEventListener('mouseleave', schedule);
-    document.addEventListener('play', onPlay, true);
-    document.documentElement.append(host);
-    requestAnimationFrame(() => card.classList.add('shown'));
-    schedule();
+    document.addEventListener('visibilitychange', updateVisibility);
+    window.addEventListener('focus', updateVisibility);
+    window.addEventListener('blur', updateVisibility);
+    updateVisibility();
   }
 
   // Reloading an unpacked extension invalidates the content-script context in
@@ -417,7 +465,24 @@
     return 'html5';
   }
 
-  function readVoiceLabel() {
+  const TRANSLATION_UI = '.b-translators__list, [data-this-translator], [class*="translation"], [class*="translator"], '
+    + 'select[name*="translation"]';
+  // Generic controls may hold a voice, but also a search box or a quality list.
+  const VOICE_UI = TRANSLATION_UI + ', [class*="singleValue"], [class*="single-value" i], [role="combobox"]';
+
+  // A checked option has no layout box of its own, and a collapsed list hides
+  // its selected item, so check the control that holds the choice.
+  function voiceControlVisible(node, allowTransparent = false) {
+    const control = node.tagName === 'OPTION' ? node.closest('select')
+      : node.parentElement?.closest('.b-translators__list, [class*="translation"], [class*="translator"]') || node;
+    return control && control.checkVisibility?.(allowTransparent ? {}
+      : { visibilityProperty: true, opacityProperty: true }) !== false;
+  }
+
+  // With a known voice, look only for that choice in controls that faded out.
+  function readVoiceLabel(known = '') {
+    // Providers can keep an active translation in each inactive panel.
+    const visible = node => voiceControlVisible(node, Boolean(known));
     const selectors = [
       '.b-translators__list .active',
       '[data-this-translator].active',
@@ -426,27 +491,34 @@
       'select[name*="translation"] option:checked',
       'select[class*="translation"] option:checked'
     ];
-    for (const selector of selectors) {
-      const value = recognitionApi.normalizeVoiceLabel(
-        document.querySelector(selector)?.textContent || ''
-      );
-      if (value) return value;
+    // Several providers can share one translation block. A choice shown on the
+    // page wins over one hidden in a collapsed list or an inactive panel.
+    const shown = node => (node.tagName === 'OPTION' ? node.closest('select') : node)
+      ?.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) !== false;
+    for (const accepts of [node => visible(node) && shown(node), visible]) {
+      for (const selector of selectors) {
+        for (const node of document.querySelectorAll(selector)) {
+          if (!accepts(node)) continue;
+          const value = recognitionApi.normalizeVoiceLabel(node.textContent || '');
+          if (value && (!known || value === known)) return value;
+        }
+      }
+      // React Select and similar controls keep the chosen value next to a
+      // role=combobox input. Accept it only when the text explicitly says that
+      // it is a voice/dub/translation label, so unrelated selectors are ignored.
+      for (const node of document.querySelectorAll('[class*="singleValue"], [class*="single-value" i]')) {
+        if (!accepts(node)) continue;
+        const value = recognitionApi.normalizeVoiceLabel(node.textContent || '', true);
+        if (value && (!known || value === known)) return value;
+      }
     }
-    // React Select and similar controls keep the chosen value next to a
-    // role=combobox input. Accept it only when the text explicitly says that
-    // it is a voice/dub/translation label, so unrelated selectors are ignored.
-    const labeledValues = Array.from(document.querySelectorAll(
-      '[class*="singleValue"], [class*="single-value" i]'
-    ));
-    for (const valueNode of labeledValues) {
-      const value = recognitionApi.normalizeVoiceLabel(valueNode.textContent || '', true);
-      if (value) return value;
-    }
+    // The text around a combobox can include hidden choices, so it comes last.
     for (const input of document.querySelectorAll('[role="combobox"]')) {
+      if (!visible(input)) continue;
       let container = input.parentElement;
       for (let depth = 0; container && depth < 4; depth += 1, container = container.parentElement) {
         const value = recognitionApi.normalizeVoiceLabel(container.textContent || '', true);
-        if (value) return value;
+        if (value && (!known || value === known)) return value;
       }
     }
     return '';
@@ -455,11 +527,15 @@
   function reportVoiceIfChanged() {
     handleUrlChangeIfAny();
     const voice = readVoiceLabel();
-    if (!voice || voice === lastVoice) return;
+    if (voice === lastVoice) return;
+    // Player controls fade out while the video plays. The audio is still the
+    // same unless their panel left the layout or another control replaced it.
+    if (!voice && readVoiceLabel(lastVoice)
+      && !Array.from(document.querySelectorAll(TRANSLATION_UI)).some(node => voiceControlVisible(node))) return;
     lastVoice = voice;
     safeSendMessage({
       type: 'voice-change',
-      voice,
+      voice: voice || null,
       frameUrl: location.href,
       observedAt: Date.now()
     }).catch(() => {});
@@ -1335,10 +1411,21 @@
       let chipChanged = false;
       let mediaAdded = false;
       let episodeUiAdded = false;
+      let voiceUiChanged = false;
       let visibilityChanged = false;
       for (const record of records) {
+        // A provider switch can change only the wrapper, without a click
+        // or a new active class on the translation itself.
+        const target = record.type === 'characterData' ? record.target.parentElement : record.target;
+        if (!voiceUiChanged) {
+          voiceUiChanged = Boolean(target?.closest?.(VOICE_UI)
+            || (record.type === 'attributes' && (
+              ['role', 'name', 'data-this-translator'].includes(record.attributeName)
+              || (record.attributeName === 'class' && /translat(?:or|ion)|single-?value/i.test(record.oldValue || ''))))
+            || (record.type === 'attributes' && ['class', 'style', 'hidden'].includes(record.attributeName)
+              && target?.querySelector?.(VOICE_UI)));
+        }
         if (routedVideos.length && !chipChanged && record.type !== 'attributes') {
-          const target = record.type === 'characterData' ? record.target.parentElement : record.target;
           chipChanged = Boolean(target?.closest?.('button.chip--episode'));
         }
         if (record.type === 'attributes') {
@@ -1353,12 +1440,18 @@
         }
         rememberFrameReplacement(record);
         for (const node of record.removedNodes) {
+          if (!voiceUiChanged && node.nodeType === Node.ELEMENT_NODE) {
+            voiceUiChanged = node.matches(VOICE_UI) || Boolean(node.querySelector(VOICE_UI));
+          }
           if (node.nodeType === Node.ELEMENT_NODE
             && (node.matches?.('iframe') || node.querySelector?.('iframe'))) {
             visibilityChanged = true;
           }
         }
         for (const node of record.addedNodes) {
+          if (!voiceUiChanged && node.nodeType === Node.ELEMENT_NODE) {
+            voiceUiChanged = node.matches(VOICE_UI) || Boolean(node.firstElementChild && node.querySelector(VOICE_UI));
+          }
           if (routedVideos.length && !chipChanged) {
             chipChanged = Boolean(node.matches?.('button.chip--episode') || node.querySelector?.('button.chip--episode'));
           }
@@ -1387,7 +1480,7 @@
       // сбрасывать мемоизацию так же, как мутация атрибута.
       if (episodeUiAdded) invalidateEpisodeAttrCache();
       if (episodeUiAdded) reportEpisodeIfChanged();
-      if (episodeUiAdded) reportVoiceIfChanged();
+      if (episodeUiAdded || voiceUiChanged) reportVoiceIfChanged();
       // Metadata can hydrate or disappear independently of player mutations.
       // The signature suppresses unchanged rescans and repeated network work.
       if (isTop) reportTopMetadata();
@@ -1401,7 +1494,8 @@
       subtree: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['episode', 'data-episode', 'class', 'style', 'hidden', 'src']
+      attributeOldValue: true,
+      attributeFilter: ['episode', 'data-episode', 'class', 'style', 'hidden', 'src', 'role', 'name', 'data-this-translator']
     });
   }
 

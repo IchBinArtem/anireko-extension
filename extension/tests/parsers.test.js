@@ -93,6 +93,20 @@ test('parses an unambiguous episode from a player URL only', () => {
   assert.equal(recognition.episodeFromPlayerUrl('not a URL'), null);
 });
 
+test('reads the episode from the path of a player that has no episode parameter', () => {
+  const read = recognition.episodeFromPlayerUrl;
+  assert.equal(read('https://yummyplayer.me/player/26356/3?default_audio=491&hide=audioSelector%2CepisodeSelector&parent_origin=*&skip_button=%5Bopening%5D16-80'), 3);
+  assert.equal(read('https://yummyplayer.me/player/26356/12/'), 12);
+  assert.equal(read('https://yummyplayer.me/player/26356/12?episode=12'), 12);
+  assert.equal(read('https://yummyplayer.me/player/26356/12?episode=11'), null);
+  assert.equal(read('https://yummyplayer.me/player/26356'), null);
+  assert.equal(read('https://yummyplayer.me/player/26356/0'), null);
+  assert.equal(read('https://yummyplayer.me/player/26356/9999'), null);
+  assert.equal(read('https://yummyplayer.me/player/26356/3/extra'), null);
+  assert.equal(read('https://player.example/player/26356/3'), null);
+  assert.equal(read('https://yummyplayer.me.player.example/player/26356/3'), null);
+});
+
 test('normalizes explicitly labeled voice controls and rejects selector noise', () => {
   assert.equal(recognition.normalizeVoiceLabel('Озвучка AniDUB (10 эп.)', true), 'AniDUB');
   assert.equal(recognition.normalizeVoiceLabel('Translation: AniTime Voice', true), 'AniTime Voice');

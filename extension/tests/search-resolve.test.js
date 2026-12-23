@@ -183,6 +183,57 @@ test('a known replacement session cannot show an in-page resume hint from the ol
   assert.equal(local.resumeAtOpen?.userId, null);
 });
 
+test('playback or turning hints off while the page hint is being prepared cancels it', async () => {
+  for (const [moment, cancel] of [['before the hint exists', true], ['while the page is asked', false], ['never', null]]) {
+    const { context, storage, chrome } = loadServiceWorker({});
+    await storage.local.set({ 'watch-history': { records: { recent: {
+      animeId: 101, episode: 3, position: 240, duration: 900, lastWatchedAt: Date.now(), voice: 'Browser voice',
+    } } } });
+    const state = { navigationToken: 'document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
+      match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' } };
+    vm.runInContext('stateByTab', context)[1] = state;
+    const shown = [];
+    chrome.tabs.sendMessage = async (_id, message) => {
+      if (message.type === 'anireko-resume-hint') shown.push(message);
+      if (message.type !== 'anireko-detector-status') return undefined;
+      if (cancel === false) context.cancelPageHint(1, state);
+      return { ok: true, documentUrl: state.pageUrl, documentToken: state.navigationToken, resumeRoute: 0 };
+    };
+    if (cancel) context.cancelPageHint(1, state);
+    await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
+    assert.equal(shown.length, cancel === null ? 1 : 0, moment);
+    assert.equal(state.resumeAtOpen?.episode, 3, 'the popup still knows where the user stopped');
+  }
+});
+
+test('a short silent preview does not block the page hint, an episode does', async () => {
+  for (const [player, expected] of [
+    [{ playing: true, muted: true, duration: 20 }, 1],
+    [{ playing: true, muted: true, duration: 1400 }, 0],
+    [{ playing: true, muted: false, duration: 20 }, 0],
+    [{ playing: false, muted: false, duration: 1400 }, 1],
+  ]) {
+    const { context, storage, chrome } = loadServiceWorker({});
+    await storage.local.set({ 'watch-history': { records: { recent: {
+      animeId: 101, episode: 3, position: 240, duration: 900, lastWatchedAt: Date.now(), voice: 'Browser voice',
+    } } } });
+    for (const startsLater of [false, true]) {
+      const state = { navigationToken: 'document', topDocumentId: 'native-doc', pageUrl: 'https://player.test/anime',
+        match: { status: 'ok', exact: true, animeId: 101, title: 'Local anime' }, player: startsLater ? null : player };
+      vm.runInContext('stateByTab', context)[1] = state;
+      let shown = 0;
+      chrome.tabs.sendMessage = async (_id, message) => {
+        if (message.type === 'anireko-resume-hint') shown += 1;
+        if (message.type !== 'anireko-detector-status') return undefined;
+        state.player = player;
+        return { ok: true, documentUrl: state.pageUrl, documentToken: state.navigationToken, resumeRoute: 0 };
+      };
+      await context.maybeSendResumeHint(1, state, context.captureLocalWrite());
+      assert.equal(shown, expected, JSON.stringify({ player, startsLater }));
+    }
+  }
+});
+
 test('a restarted worker revokes an account hint stored for the previous session', async () => {
   const { context, storage, chrome } = loadServiceWorker({});
   const messages = [];
@@ -6245,7 +6296,7 @@ test('manual sync never reuses a same-title history record bound to another anim
   assert.equal(selected, null);
 });
 
-for (const [label, episode] of [['saved movie', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12],
+for (const [label, episode] of [['saved movie', null], ['saved movie without voice', null], ['saved terminal episode', 12], ['saved unfinished repeat', 12],
   ['paused live episode', 5], ['paused live episode on adopted history', 5]]) {
   test(`manual sync seeds the first cycle from a ${label} position`, async () => {
     const posts = [];
@@ -6277,11 +6328,16 @@ for (const [label, episode] of [['saved movie', null], ['saved terminal episode'
     state.player = live ? naturalPlayer(120, Date.now(), { episode, paused: true, playing: false, voice: 'Live' })
       : { player: 'iframe-shell', episode, playbackStarted: false };
     if (episode === null) state.match.type = 'MOVIE';
+    const savedVoice = label === 'saved movie without voice' ? null : 'Saved';
+    if (savedVoice === null) {
+      state.player.voice = 'Different player';
+      state.topVoice = state.voice = 'Different provider';
+    }
     const position = episode === null ? 600 : live || label === 'saved unfinished repeat' ? 120 : 1200;
     await storage.local.set({ 'watch-history': { records: {
       [`known anime::${episode ?? 'full'}`]: { title: 'Known anime',
         ...(episode === null ? { animeId: 101 } : {}), episode, position, duration: 1200,
-        completed: episode !== null, voice: 'Saved', lastWatchedAt: Date.now() },
+        completed: episode !== null, voice: savedVoice, lastWatchedAt: Date.now() },
     }, days: {} } });
     if (episode === 12) {
       const confirmation = await context.syncPopupCurrent({ tabId: 71, expectedUserId: 18 });
@@ -6295,7 +6351,7 @@ for (const [label, episode] of [['saved movie', null], ['saved terminal episode'
     assert.equal(posts[0].finish, label === 'saved terminal episode' ? true : undefined);
     assert.equal(posts[0].episode, episode);
     assert.equal(posts[0].position_sec, position);
-    assert.equal(posts[0].voice, live ? 'Live' : 'Saved');
+    assert.equal(posts[0].voice, live ? 'Live' : savedVoice);
   });
 }
 test('manual sync reports a failed cycle write and preserves the pending command', async () => {
