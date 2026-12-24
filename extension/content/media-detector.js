@@ -739,13 +739,16 @@
       const late = runtime.lateEpisode;
       if (late?.episode !== selectedEpisode || seekActive || video.paused || reason === 'play'
         || video.currentTime < late.position) {
-        runtime.lateEpisode = { episode: selectedEpisode, position: video.currentTime, at: now, played: 0 };
+        runtime.lateEpisode = { episode: selectedEpisode, from: video.currentTime, position: video.currentTime,
+          at: now, played: 0 };
       } else if (reason === 'timeupdate') {
-        // Count only time in which the picture moved, not buffering.
-        if (video.currentTime > late.position) late.played += Math.min(now - late.at, 1000);
+        // Count played time, not buffering: never more than the playhead moved.
+        const moved = (video.currentTime - late.position) * 1000 / (video.playbackRate || 1);
+        late.played += Math.max(0, Math.min(now - late.at, moved));
         late.position = video.currentTime;
         late.at = now;
-        lateConfirmed = late.played >= 5000;
+        // The tolerance absorbs rounding between the two clocks.
+        lateConfirmed = late.played >= 4950 && video.currentTime > late.from + 1;
       }
       if (lateConfirmed) {
         runtime.lateEpisode = null;

@@ -136,6 +136,30 @@ test('buffering and a late pause event do not count as playback', () => {
   }
 });
 
+test('short bursts between stalls count only for the time they play', () => {
+  const player = unknownAt20();
+  player.watch(765);
+  player.chip(5);
+  player.watch(5);
+  for (let burst = 0; burst < 12; burst += 1) {
+    player.wait(3);
+    player.watch(0.25);
+  }
+  assert.deepEqual(player.positionsOf(5), []);
+  player.watch(6);
+  assert.equal(player.last()[0], 5);
+});
+
+test('very slow playback must also move by more than a second', () => {
+  const player = unknownAt20();
+  player.rate(0.125);
+  player.chip(5);
+  player.watch(12);
+  assert.deepEqual(player.positionsOf(5), []);
+  player.watch(4);
+  assert.equal(player.last()[0], 5);
+});
+
 test('reloading the same media restarts the confirmation', () => {
   const player = unknownAt20();
   player.chip(5);
