@@ -725,6 +725,37 @@
     if (!sameSource || runtime.deferredSeek?.source !== video.srcObject) {
       runtime.deferredSeek = null;
     }
+    // The first number can arrive after playback has started. It may also
+    // announce a switch that has not moved this video yet, so trust it only
+    // after steady playback. Reports wait until then: without a number the
+    // page's own episode would receive this position.
+    const lateEpisode = changedOnSameSource && runtime.reportedEpisode === null && retainedSelection == null
+      && video.currentTime > 1;
+    const seekActive = ['seeking', 'seeked'].includes(reason) || video.seeking || runtime.seekFrom != null;
+    let lateConfirmed = false;
+    if (!lateEpisode) {
+      runtime.lateEpisode = null;
+    } else {
+      const late = runtime.lateEpisode;
+      if (late?.episode !== selectedEpisode || seekActive || video.paused || ['play', 'ratechange'].includes(reason)
+        || video.playbackRate !== late.rate || video.currentTime < late.position) {
+        runtime.lateEpisode = { episode: selectedEpisode, from: video.currentTime, position: video.currentTime,
+          rate: video.playbackRate, at: now, played: 0 };
+      } else if (reason === 'timeupdate') {
+        // Count played time, not buffering: never more than the playhead moved.
+        const moved = (video.currentTime - late.position) * 1000 / (late.rate || 1);
+        late.played += Math.max(0, Math.min(now - late.at, moved));
+        late.position = video.currentTime;
+        late.at = now;
+        // The tolerance absorbs rounding between the two clocks.
+        lateConfirmed = late.played >= 4950 && video.currentTime > late.from + 1;
+      }
+      if (lateConfirmed) {
+        runtime.lateEpisode = null;
+        runtime.deferredSeek = null;
+        runtime.lastReportAt = 0;
+      }
+    }
     if (sameSource && (selectedEpisode !== null || retainedSelection != null) && video.currentTime > 1
       && (reason === 'seeking' || runtime.seekFrom != null || video.seeking)) {
       // The label may first change in the player's own seeking listener.
@@ -733,7 +764,7 @@
       }
       return;
     }
-    if (!route && (changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
+    if (!route && !lateConfirmed && (changedOnSameSource || runtime.deferredSeek) && video.currentTime > 1) {
       if (reason === 'seeked' && seek) {
         // A no-op seek can be ahead of the last playing timeupdate.
         const delta = seek.to - seek.from;
@@ -754,7 +785,7 @@
     }
     runtime.deferredSeek = null;
     if (!sameSource) runtime.pendingEpisodePlayback = null;
-    if (changedOnSameSource) runtime.pendingEpisodePlayback = { position: video.currentTime };
+    if (changedOnSameSource) runtime.pendingEpisodePlayback = lateConfirmed ? null : { position: video.currentTime };
     if (runtime.pendingEpisodePlayback && reason === 'seeked') {
       runtime.pendingEpisodePlayback.position = video.currentTime;
     }
@@ -888,6 +919,7 @@
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
       runtime.deferredSeek = null;
+      runtime.lateEpisode = null;
       runtime.lastMediaTime = null;
     }, { passive: true });
     const sampleClock = () => {
