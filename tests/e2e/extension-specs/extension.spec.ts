@@ -167,6 +167,10 @@ async function storedTabState(tabId: number) {
 }
 
 declare const stateByTab: Record<string, { player?: { episode: number; currentTime: number; reason: string } }>;
+declare const sessionInfoCache: { payload?: { user?: unknown } } | null;
+declare const sessionInfoInFlight: Promise<unknown> | null;
+declare const sessionInfoExpiresAt: number;
+declare const SESSION_INFO_TTL_MS: number;
 
 // A playing video moves on before its state is read, so allow about 1.5 s of the
 // 310 s fixture. A paused or frozen video must match exactly.
@@ -530,11 +534,13 @@ test('disabling sync keeps both popups signed in and allows local writes and re-
     await hints.check();
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(true);
-    await setting(second).check();
+    // Enabling reloads the popup, so check() could read the switch halfway through.
+    await Promise.all([second.waitForEvent('domcontentloaded'), setting(second).click()]);
     await expect.poll(() => worker.evaluate(async () => {
       const current = await chrome.storage.local.get(['auto-mark', 'sync-account']);
       return { enabled: current['auto-mark'], userId: current['sync-account']?.id };
     })).toEqual({ enabled: true, userId: 18 });
+    await expect(setting(second)).toBeChecked({ timeout: 15_000 });
   } finally { await first?.close(); await second?.close(); await page.close(); }
 });
 
@@ -580,6 +586,10 @@ test('history 401 retires a restored account and keeps the browser resume in the
     const sessions = (await popupReadGate('session')).reads;
     await fetch(apiBase + '/__test/session?on=1&user=953&name=Replacement');
     await popup.close();
+    // The worker keeps a signed-out answer for five seconds before asking the site again.
+    await expect.poll(() => worker.evaluate(() => !sessionInfoInFlight && (Boolean(sessionInfoCache?.payload?.user)
+      || Date.now() >= sessionInfoExpiresAt - SESSION_INFO_TTL_MS + 5_000)),
+    { timeout: 15_000, intervals: [100, 250] }).toBe(true);
     popup = await openPopup(tabId);
     await expect(popup.locator('#account-label')).toContainText('Replacement');
     await expect(popup.locator('#header-login')).toBeHidden();
