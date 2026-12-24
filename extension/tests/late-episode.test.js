@@ -54,7 +54,9 @@ function embeddedPlayer() {
         emit('timeupdate');
       }
     },
-    rate(value) { video.playbackRate = value; emit('ratechange'); },
+    rate(value, announce = true) { video.playbackRate = value; if (announce) emit('ratechange'); },
+    // Playback whose tick has not been delivered yet.
+    drift(seconds) { now += seconds * 1000; video.currentTime += seconds * video.playbackRate; },
     play() { video.paused = false; emit('play'); },
     pause() { video.paused = true; emit('pause'); },
     end() { video.paused = true; video.ended = true; emit('ended'); },
@@ -158,6 +160,23 @@ test('very slow playback must also move by more than a second', () => {
   assert.deepEqual(player.positionsOf(5), []);
   player.watch(4);
   assert.equal(player.last()[0], 5);
+});
+
+test('a speed change restarts the count, whichever event arrives first', () => {
+  for (const announce of [true, false]) {
+    const player = unknownAt20();
+    player.watch(765);
+    player.rate(2);
+    player.chip(5);
+    player.watch(9);
+    player.wait(5);
+    player.drift(0.25);
+    player.rate(0.25, announce);
+    player.watch(0.25);
+    assert.deepEqual(player.positionsOf(5), [], String(announce));
+    player.watch(6);
+    assert.equal(player.last()[0], 5);
+  }
 });
 
 test('reloading the same media restarts the confirmation', () => {

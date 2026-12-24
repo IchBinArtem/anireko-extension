@@ -737,13 +737,13 @@
       runtime.lateEpisode = null;
     } else {
       const late = runtime.lateEpisode;
-      if (late?.episode !== selectedEpisode || seekActive || video.paused || reason === 'play'
-        || video.currentTime < late.position) {
+      if (late?.episode !== selectedEpisode || seekActive || video.paused || ['play', 'ratechange'].includes(reason)
+        || video.playbackRate !== late.rate || video.currentTime < late.position) {
         runtime.lateEpisode = { episode: selectedEpisode, from: video.currentTime, position: video.currentTime,
-          at: now, played: 0 };
+          rate: video.playbackRate, at: now, played: 0 };
       } else if (reason === 'timeupdate') {
         // Count played time, not buffering: never more than the playhead moved.
-        const moved = (video.currentTime - late.position) * 1000 / (video.playbackRate || 1);
+        const moved = (video.currentTime - late.position) * 1000 / (late.rate || 1);
         late.played += Math.max(0, Math.min(now - late.at, moved));
         late.position = video.currentTime;
         late.at = now;
