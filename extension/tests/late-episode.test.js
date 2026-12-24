@@ -54,10 +54,14 @@ function embeddedPlayer() {
         emit('timeupdate');
       }
     },
+    rate(value) { video.playbackRate = value; emit('ratechange'); },
     play() { video.paused = false; emit('play'); },
     pause() { video.paused = true; emit('pause'); },
     end() { video.paused = true; video.ended = true; emit('ended'); },
     wait(seconds) { now += seconds * 1000; },
+    // Buffering: time passes and ticks may repeat, but the picture stands still.
+    stall(seconds) { for (let tick = 0; tick < seconds * 4; tick += 1) { now += 250; emit('timeupdate'); } },
+    reload() { emit('emptied'); emit('loadedmetadata'); },
     seek(to, during = () => {}) {
       video.seeking = true; video.currentTime = to; emit('seeking'); during();
       video.seeking = false; emit('seeked');
@@ -114,6 +118,43 @@ test('nothing is reported until the late episode is confirmed by steady playback
   assert.equal(player.reports().length, before, 'time spent on pause is not playback');
   player.watch(4);
   assert.deepEqual(player.last(), [5, 28]);
+});
+
+test('buffering and a late pause event do not count as playback', () => {
+  for (const wait of ['stall', 'wait']) {
+    const player = unknownAt20();
+    player.watch(780);
+    player.chip(5);
+    player.watch(3);
+    player[wait](20);
+    player.leave();
+    player.pause();
+    assert.deepEqual(player.positionsOf(5), [], wait);
+    player.play();
+    player.watch(6);
+    assert.equal(player.last()[0], 5, wait);
+  }
+});
+
+test('reloading the same media restarts the confirmation', () => {
+  const player = unknownAt20();
+  player.chip(5);
+  player.watch(8);
+  player.reload();
+  player.watch(4);
+  assert.deepEqual(player.positionsOf(5), []);
+  player.watch(3);
+  assert.equal(player.last()[0], 5);
+});
+
+test('a late episode is confirmed at any playback speed', () => {
+  for (const rate of [0.25, 1, 2]) {
+    const player = unknownAt20();
+    player.rate(rate);
+    player.chip(5);
+    player.watch(12);
+    assert.equal(player.last()[0], 5, String(rate));
+  }
 });
 
 test('a late episode confirmed near the end can be completed', () => {

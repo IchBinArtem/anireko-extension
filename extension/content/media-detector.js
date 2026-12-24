@@ -736,18 +736,21 @@
     if (!lateEpisode) {
       runtime.lateEpisode = null;
     } else {
-      if (runtime.lateEpisode?.episode !== selectedEpisode || seekActive || reason === 'play') {
-        runtime.lateEpisode = { episode: selectedEpisode, position: video.currentTime, since: now };
+      const late = runtime.lateEpisode;
+      if (late?.episode !== selectedEpisode || seekActive || video.paused || reason === 'play'
+        || video.currentTime < late.position) {
+        runtime.lateEpisode = { episode: selectedEpisode, position: video.currentTime, at: now, played: 0 };
+      } else if (reason === 'timeupdate') {
+        // Count only time in which the picture moved, not buffering.
+        if (video.currentTime > late.position) late.played += Math.min(now - late.at, 1000);
+        late.position = video.currentTime;
+        late.at = now;
+        lateConfirmed = late.played >= 5000;
       }
-      lateConfirmed = !seekActive && now - runtime.lateEpisode.since >= 5000
-        && video.currentTime > runtime.lateEpisode.position + 1;
       if (lateConfirmed) {
         runtime.lateEpisode = null;
         runtime.deferredSeek = null;
         runtime.lastReportAt = 0;
-      } else if (video.paused) {
-        // Time spent on pause is not playback.
-        runtime.lateEpisode = null;
       }
     }
     if (sameSource && (selectedEpisode !== null || retainedSelection != null) && video.currentTime > 1
@@ -913,6 +916,7 @@
       runtime.seekFrom = null;
       runtime.seekEpisode = null;
       runtime.deferredSeek = null;
+      runtime.lateEpisode = null;
       runtime.lastMediaTime = null;
     }, { passive: true });
     const sampleClock = () => {
