@@ -530,11 +530,13 @@ test('disabling sync keeps both popups signed in and allows local writes and re-
     await hints.check();
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('resume-hint'))['resume-hint'])).toBe(true);
-    await setting(second).check();
+    // Enabling reloads the popup, so check() could read the switch halfway through.
+    await setting(second).click();
     await expect.poll(() => worker.evaluate(async () => {
       const current = await chrome.storage.local.get(['auto-mark', 'sync-account']);
       return { enabled: current['auto-mark'], userId: current['sync-account']?.id };
     })).toEqual({ enabled: true, userId: 18 });
+    await expect(setting(second)).toBeChecked({ timeout: 15_000 });
   } finally { await first?.close(); await second?.close(); await page.close(); }
 });
 
@@ -580,6 +582,9 @@ test('history 401 retires a restored account and keeps the browser resume in the
     const sessions = (await popupReadGate('session')).reads;
     await fetch(apiBase + '/__test/session?on=1&user=953&name=Replacement');
     await popup.close();
+    // The worker keeps a signed-out answer for five seconds before asking the site again.
+    await expect.poll(() => worker.evaluate(() => sessionInfoCache?.payload?.user
+      ? 0 : sessionInfoExpiresAt - SESSION_INFO_TTL_MS + 5_000 - Date.now()), { timeout: 7_000 }).toBeLessThanOrEqual(0);
     popup = await openPopup(tabId);
     await expect(popup.locator('#account-label')).toContainText('Replacement');
     await expect(popup.locator('#header-login')).toBeHidden();
