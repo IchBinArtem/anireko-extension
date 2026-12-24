@@ -4004,6 +4004,38 @@ test('embedded player resumes the new episode on the same source without changin
   }
 });
 
+test('an episode button that appears during playback keeps saving progress without a seek', async () => {
+  const page = await context.newPage();
+  try {
+    const url = `${siteBase}/shadow-anime.html`;
+    await page.goto(url);
+    const tabId = await extensionTabId(url);
+    const frame = page.frameLocator('iframe');
+    const video = frame.locator('#shadow-video');
+    // Ticks reach the live state first, the stored copy follows later.
+    const player = () => worker.evaluate(id => stateByTab[String(id)]?.player, tabId);
+    await setSyntheticPlayback(frame, '#shadow-video', { currentTime: 20, paused: false });
+    await expect.poll(async () => (await player())?.currentTime ?? 0).toBeGreaterThan(19);
+    // Until the player has its own number, the page around it supplies one.
+    expect((await player())?.episode).toBe(3);
+    await video.evaluate(media => {
+      media.insertAdjacentHTML('beforebegin', '<button class="chip chip--episode" aria-expanded="false">Серия 5</button>');
+    });
+    await expect.poll(async () => (await player())?.episode ?? null, { timeout: 15_000 }).toBe(5);
+    await video.evaluate(media => (media as HTMLVideoElement).pause());
+    const position = await video.evaluate(media => (media as HTMLVideoElement).currentTime);
+    expect(position).toBeGreaterThan(24);
+    await expect.poll(() => worker.evaluate(async id => {
+      await (globalThis as any).AniRekoTestHooks.waitForTabWork(id);
+      const stored = (await chrome.storage.local.get('watch-history'))['watch-history'];
+      const row = Object.values(stored?.records || {}).find((entry: any) => entry.episode === 5) as any;
+      return row?.position ?? null;
+    }, tabId)).toBeCloseTo(position, 0);
+  } finally {
+    await page.close();
+  }
+});
+
 for (const chip of ['removed', 'reverted', 'superseded', 'late']) {
   for (const exit of ['pause', 'pagehide']) {
     test(`episode chip ${chip} before seeked preserves the checkpoint on ${exit}`, async () => {
