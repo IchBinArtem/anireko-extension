@@ -338,7 +338,7 @@ test('the end of the wait from an earlier visit does not settle a new attempt', 
   await context.testUsage.page({ key: 'p', epoch: context.testUsage.epoch(), result: 'recognized', ms: 1 });
   assert.equal(await context.testUsage.press({ key: 'p', at: at + 10 }), true);
   const old = { ...probe, iframes: [{ src: 'https://player.example/old' }] };
-  for (const [observedAt, missing] of [[at - 1, 0], [at + 15_010, 1]]) {
+  for (const [observedAt, missing] of [[at - 1, 0], [at, 0], [at + 15_010, 1]]) {
     await update({ type: 'player-deadline', url: page, probe: missing ? probe : old, observedAt });
     assert.equal(context.testTabs['7'].probe.iframes[0].src, probe.iframes[0].src);
     for (let i = 0; i < 30; i += 1) await new Promise(setImmediate);

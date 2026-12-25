@@ -4703,7 +4703,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     if (message.probe) current.probe = message.probe;
   }
   if ((message.type === 'probe-update' || message.type === 'player-deadline')
-    && !(message.observedAt < current.pageNavigationAt)) {
+    && !(message.observedAt <= current.pageNavigationAt)) {
     current.probe = message.probe;
     current.pageUrl ||= message.url;
     if (message.type === 'player-deadline' && current.usagePage) {

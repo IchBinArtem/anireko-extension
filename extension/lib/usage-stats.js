@@ -369,6 +369,8 @@
       return record((data) => {
         const entry = data.run.pages?.[key];
         if (!data.stats || !entry?.press || entry.press.done) return;
+        // The end of another wait. A timer may fire a moment early, but not a second.
+        if (probe && at - entry.press.at < PLAYER_WAIT_MS - 1000) return;
         // The timer of the page can be late. A player that started after the wait is still missing.
         if (entry.press.late) readable = false;
         let ms = Math.max(0, at - entry.press.at);

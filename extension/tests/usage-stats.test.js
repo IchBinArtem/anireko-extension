@@ -284,6 +284,23 @@ test('a player that started after the wait is missing even when the timer is lat
   assert.deepEqual([found_ms, missing], [[0, 0, 0, 0], 1]);
 });
 
+test('the end of another wait does not use up a press', async () => {
+  const f = setup();
+  await f.stats.activity();
+  await settled();
+  await f.stats.page({ key: 'a', epoch: f.stats.epoch(), result: 'recognized', ms: 1 });
+  await f.stats.press({ key: 'a', at: START });
+  const end = at => f.stats.player({ key: 'a', readable: false, at, host: 'example.org', probe: { videos: 1 } });
+  await end(START - 1);
+  await end(START + 5000);
+  await settled();
+  assert.equal(f.sent('history').length, 0);
+  await end(START + 14_999);
+  await settled();
+  assert.equal(f.sent('history').length, 1);
+  assert.equal(f.storage.local.data['usage-stats'].record.missing, 1);
+});
+
 test('a quiet minute writes nothing', async () => {
   const f = setup();
   await f.stats.activity();
