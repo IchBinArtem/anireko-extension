@@ -1680,7 +1680,7 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), s
   const tab = await chrome.tabs.get(tabId);
   requireLocalWrite(writeBinding);
   const state = stateByTab[String(tabId)] || saved;
-  const report = state?.pageUrl && stateMatchesLatestReceipt(tabId, state) && state.pageUrl === saved?.pageUrl && normalizedUrl(tab.url) === normalizedUrl(state.pageUrl)
+  const report = state?.pageUrl && stateMatchesLatestReceipt(tabId, state) && state.pageUrl === saved?.pageUrl && tab.url === state.pageUrl
     ? AniRekoPageReport.build({
       kind,
       state,
