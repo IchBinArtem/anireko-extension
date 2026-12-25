@@ -191,6 +191,8 @@ test('a report stops when the tab moves on during the last read', async () => {
 test('a report uses what is true at the last read', async () => {
   for (const change of [
     context => { context.chrome.tabs.get = async () => ({ url: 'https://site.example/next', title: '' }); },
+    // The next episode of a player that keeps it after the hash.
+    context => { context.chrome.tabs.get = async () => ({ url: `${page.split('#')[0]}#episode-2`, title: '' }); },
     context => { context.testTabs['7'].recognition = { title: 'Фрирен' }; },
   ]) {
     const { context, calls, storage } = loadWorker();
