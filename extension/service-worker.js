@@ -181,6 +181,9 @@ const completionMetadataRefreshInFlight = new Map();
 const completionMetadataRefreshRetryAt = {};
 const SYNC_ACCOUNT_KEY = 'sync-account';
 const PRIVACY_CONSENT_KEY = 'privacy-consent';
+// Which first screen this person has seen, and when they accepted it.
+const START_SCREEN_KEY = 'start-screen';
+const START_SCREEN_VERSION = 1;
 const PRIVACY_CONSENT_VERSION = 1;
 const MANUAL_MATCH_BINDINGS_KEY = 'manual-match-bindings';
 const MANUAL_MATCH_BINDINGS_VERSION = 2;
@@ -5569,10 +5572,12 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         case 'accept-consent':
           if (typeof message.diagnostics !== 'boolean') return { ok: false, status: 400, payload: null };
           items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION,
-            acceptedAt: Date.now(), diagnostics: message.diagnostics } };
+            acceptedAt: Date.now(), diagnostics: message.diagnostics },
+            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION, acceptedAt: Date.now() } };
           break;
         case 'decline-consent':
-          items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION, declinedAt: Date.now() } };
+          items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION, declinedAt: Date.now() },
+            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION } };
           break;
         case 'set-diagnostics': {
           if (typeof message.diagnostics !== 'boolean') return { ok: false, status: 400, payload: null };
@@ -5601,6 +5606,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           clearResume = true;
           break;
         }
+        case 'start-screen-shown':
+          await setLocal(writeBinding, { [START_SCREEN_KEY]: { version: START_SCREEN_VERSION } });
+          return { ok: true, status: 200, payload: { localWriteRevision } };
         case 'set-resume-hint':
           if (typeof message.enabled !== 'boolean') return { ok: false, status: 400, payload: null };
           await setLocal(writeBinding, { [RESUME_HINT_PREF_KEY]: message.enabled });
@@ -5983,7 +5991,7 @@ if (AniRekoRuntimeConfig.testMode === true) {
     },
     async resetLocalStorage() {
       await exclusiveLocalControl(async () => {
-        const consent = await chrome.storage.local.get('privacy-consent');
+        const consent = await chrome.storage.local.get(['privacy-consent', 'start-screen']);
         await chrome.storage.local.clear();
         await chrome.storage.local.set(consent);
       });

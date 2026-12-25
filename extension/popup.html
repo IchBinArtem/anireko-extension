@@ -31,18 +31,10 @@
         <p class="sync-prompt-note" id="sync-prompt-note" aria-live="polite" data-i18n="syncPromptLocalNote"></p>
       </section>
       <section class="privacy-disclosure" id="privacy-disclosure" hidden>
-        <strong data-i18n="privacyDisclosureTitle"></strong>
-        <ul>
-          <li data-i18n="privacyDisclosureLocalRead"></li>
-          <li data-i18n="privacyDisclosureMatch"></li>
-          <li data-i18n="privacyDisclosureSync"></li>
-          <li data-i18n="privacyDisclosureReport"></li>
-        </ul>
-        <label class="switch-row"><input type="checkbox" class="switch" id="diagnostics-consent"> <span data-i18n="diagnosticsConsent"></span></label>
-        <div class="privacy-actions">
-          <button id="privacy-accept" type="button" data-i18n="privacyAccept"></button>
-          <button id="privacy-decline" class="secondary" type="button" data-i18n="privacyDecline"></button>
-        </div>
+        <p data-i18n="startScreenText"></p>
+        <p class="start-note" data-i18n="startScreenNote"></p>
+        <button id="privacy-accept" type="button" data-i18n="privacyAccept"></button>
+        <button id="privacy-decline" type="button" data-i18n="privacyDecline"></button>
         <a id="privacy-policy" target="_blank" rel="noopener" data-i18n="privacyPolicy"></a>
       </section>
       <section class="checks" data-i18n-aria-label="recognitionStateAria">
@@ -168,7 +160,7 @@
           </label>
           <label class="automark switch-row" id="diagnostics-option" hidden>
             <input type="checkbox" class="switch" id="diagnostics-setting" disabled>
-            <span data-i18n="diagnosticsConsent"></span>
+            <span data-i18n="diagnosticsSetting"></span>
           </label>
           <p class="preference-error" id="diagnostics-setting-error" role="status" aria-live="polite" hidden></p>
           <div class="privacy-controls">

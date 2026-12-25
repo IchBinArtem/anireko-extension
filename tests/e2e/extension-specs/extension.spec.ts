@@ -246,6 +246,12 @@ async function setupExtension() {
     const stored = await chrome.storage.local.get('privacy-consent');
     return Number(stored['privacy-consent']?.acceptedAt || 0);
   })).toBeGreaterThan(0);
+  // One button turns on statistics too. The tests below start with them off.
+  await worker.evaluate(async () => {
+    const { 'privacy-consent': consent } = await chrome.storage.local.get('privacy-consent');
+    if (consent.diagnostics !== true) throw new Error('statistics were not turned on');
+    await chrome.storage.local.set({ 'privacy-consent': { ...consent, diagnostics: false } });
+  });
   await setupPopup.close();
   const setupPage = await context.newPage();
   await setupPage.goto(`${siteBase}/anime.html`);
@@ -1978,7 +1984,7 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
 
     await expect(englishPopup.locator('html')).toHaveAttribute('lang', 'en');
     await expect(englishPopup.locator('.brand h1')).toHaveText('AniReko');
-    await expect(englishPopup.locator('#privacy-accept')).toHaveText('Got it, enable AniReko');
+    await expect(englishPopup.locator('#privacy-accept')).toHaveText('Turn on AniReko');
     await expect(englishPopup.locator('#anime-check-title')).toHaveText('Enable AniReko');
     await expect(englishPopup.locator('#page-recovery')).toBeHidden();
     await expect(englishPopup.locator('#privacy-policy')).toHaveAttribute(
@@ -1998,7 +2004,7 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
           currentTime: 20, duration: 1200, progress: 20 / 1200 } };
       chrome.tabs.get = async () => ({ id: 1, url: pageUrl } as chrome.tabs.Tab);
       chrome.tabs.sendMessage = async () => ({ ok: true, documentUrl: pageUrl, documentToken: 'fixture-token' });
-      chrome.storage.local.get = async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 }, 'watch-history': { records: {}, days: {} } });
+      chrome.storage.local.get = async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 }, 'start-screen': { version: 1 }, 'watch-history': { records: {}, days: {} } });
       chrome.storage.session.get = async () => ({ 'tab:1': state });
       chrome.runtime.sendMessage = async (message: any) => message.type === 'popup-runtime-info'
         ? { ok: true, payload: { siteBase: 'https://anireko.com', localWriteRevision: 'fixture' } }
@@ -5713,6 +5719,24 @@ test('popup keeps its own size like a real Chrome popup in every state and scree
     await expect(popup.locator('#privacy-disclosure')).toBeVisible();
     await check('consent', popup);
     await popup.close();
+
+    // Someone who turned AniReko on earlier sees it once; closing it changes nothing.
+    await worker.evaluate(async (value) => {
+      await chrome.storage.local.set({ 'privacy-consent': value });
+      await chrome.storage.local.remove('start-screen');
+    }, savedConsent);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-disclosure')).toBeVisible();
+    await expect(popup.locator('#anime-check')).toBeHidden();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('start-screen'))['start-screen'])).toEqual({ version: 1 });
+    await popup.close();
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#anime-check')).toBeVisible();
+    await expect(popup.locator('#privacy-disclosure')).toBeHidden();
+    expect(await worker.evaluate(async () =>
+      (await chrome.storage.local.get('privacy-consent'))['privacy-consent'])).toEqual(savedConsent);
+    await popup.close();
   } finally {
     await worker.evaluate(async (value) => { await chrome.storage.local.set({ 'privacy-consent': value }); }, savedConsent);
     await popup_layout_restore();
@@ -5776,7 +5800,7 @@ test('deletes local history, caches, account binding, settings and tab state', a
 test('manual sync imports old positions without a separate popup panel', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
-      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'privacy-consent': { version: 1, acceptedAt: Date.now() }, 'start-screen': { version: 1 },
       'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
       'watch-history': { days: {}, records: {
         saved: { animeId: 4242, title: 'Local episode', episode: 2, position: 180,
@@ -5945,7 +5969,7 @@ test('the voice survives hidden translation controls and clears when they are re
 for (const control of ['click', 'select', 'reload', 'provider'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
-      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'privacy-consent': { version: 1, acceptedAt: Date.now() }, 'start-screen': { version: 1 },
       'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
     });
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;

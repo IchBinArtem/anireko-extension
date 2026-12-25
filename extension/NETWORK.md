@@ -141,8 +141,9 @@ watch-history storage only: up to 32 observed identity/episode/voice tuples per 
 with bounded title/voice, same accepted watched delta and latest observed endpoint.
 Legacy and overflow days remain explicitly incomplete; no URL or day details are sent.
 After general consent, the optional player-diagnostics flag can also be changed
-directly below account synchronization. It defaults OFF and does not require an
-account. The existing guarded local-control writer changes only diagnostics in
+directly below account synchronization. The first screen turns it on together with
+recognition; people from earlier versions see that screen once and keep their old choice
+until they answer. It does not require an account. The existing guarded local-control writer changes only diagnostics in
 the existing consent object, retaining acceptedAt/version and sync/history data;
 it refuses missing/declined/unsupported general consent. It never silently accepts
 general consent. A successful edit reloads the popup only, not the media page, and
