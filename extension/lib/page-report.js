@@ -31,9 +31,12 @@
     return false;
   }
 
-  // Some sites separate parameters with a semicolon.
-  function cleanPairs(query) {
-    return query.split(/(&|;(?=[^&;=]+=[^&;=]))/).map((pair) => {
+  // Some sites separate parameters with a semicolon. In a path only the semicolon does.
+  const QUERY_SEPARATOR = /(&|;(?=[^&;=]+=(?!=?(?:[&;]|$))))/;
+  const PATH_SEPARATOR = /(;(?=[^&;=]+=(?!=?(?:[&;]|$))))/;
+
+  function cleanPairs(query, separator) {
+    return query.split(separator).map((pair) => {
       const at = pair.indexOf('=');
       if (at < 0 || at === pair.length - 1) return pair;
       const key = pair.slice(0, at);
@@ -49,10 +52,10 @@
       return null;
     }
     if (!['http:', 'https:'].includes(url.protocol) || !url.hostname.includes('.')) return null;
-    const base = `${url.protocol}//${url.host}${url.pathname.replace(/;[^/]+/g, cleanPairs)}`;
+    const base = `${url.protocol}//${url.host}${url.pathname.replace(/;[^/]+/g, part => cleanPairs(part, PATH_SEPARATOR))}`;
     if (base.length > max) return null;
     if (url.search.length < 2) return base;
-    const full = `${base}?${cleanPairs(url.search.slice(1))}`;
+    const full = `${base}?${cleanPairs(url.search.slice(1), QUERY_SEPARATOR)}`;
     return full.length <= max ? full : base;
   }
 
