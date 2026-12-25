@@ -253,7 +253,9 @@ function noteSessionIdentity(result) {
   }
   if (previousKey !== nextKey) {
     dismissForeignResumeHints(nextKey, captureLocalWrite());
-    refreshActionIcons();
+    // The first sign-in check of a restarted worker is not an account change:
+    // each tab draws its icon after its own check.
+    if (previousKey !== null || nextKey === 'guest') refreshActionIcons();
   }
   return result;
 }
@@ -1057,6 +1059,12 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
   // The hint also says that the title is already finished. A slow account
   // answer must not hold back the saved position.
   if (titleCheck) await Promise.race([titleCheck, new Promise(resolve => setTimeout(resolve, 1500))]);
+  if (titleCheck && localWriteCurrent(writeBinding) && titleCompleted(current)
+    && current.resumeAtOpen?.navigationToken === token && !current.resumeAtOpen.userId) {
+    // Saved before the hint appears: a restarted worker must still find its owner.
+    current.resumeAtOpen.finishedUserId = titleCompletions.get(current).userId;
+    await setSession(writeBinding, { [`tab:${tabId}`]: current });
+  }
   try {
     const reply = await chrome.tabs.sendMessage(tabId, { type: 'anireko-detector-status' }, { documentId });
     if (!localWriteCurrent(writeBinding) || reply?.ok !== true || reply.documentToken !== token
@@ -1066,7 +1074,6 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
       || !confirmedAnimeMatch(current.match) || Number(current.match.animeId) !== animeId
       || (best.source !== 'browser' && !accountStillCurrent())) return;
     const finished = titleCheck && titleCompleted(current) ? titleCompletions.get(current) : null;
-    if (finished && !current.resumeAtOpen.userId) current.resumeAtOpen.finishedUserId = finished.userId;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
       accountBacked: best.source !== 'browser' || Boolean(finished),
       userId: current.resumeAtOpen.userId ?? finished?.userId ?? null, resumeRoute: reply.resumeRoute,
@@ -1112,6 +1119,13 @@ function refreshActionIcons() {
   for (const [tabId, state] of Object.entries(stateByTab)) {
     updateActionIcon(Number(tabId), state).catch(() => {});
   }
+  // Tabs that this worker has not touched yet still show their last icon.
+  chrome.storage.session.get(null).then(stored => {
+    for (const [key, state] of Object.entries(stored)) {
+      const tabId = key.slice(4);
+      if (/^tab:\d+$/u.test(key) && !stateByTab[tabId]) updateActionIcon(Number(tabId), state).catch(() => {});
+    }
+  }).catch(() => {});
 }
 
 function publishTitleCompletion(userId, animeId, snapshot) {
@@ -1150,7 +1164,11 @@ async function checkTitleCompletion(state, writeBinding) {
     || !validWatchHistorySnapshot(response.payload, userId, animeId)
     || !watchRefreshCurrent(revision, userId, animeId, response.payload.effective_anime_id)) return;
   // The popup or a finished command may have saved a newer snapshot meanwhile.
-  const latest = (await chrome.storage.local.get(key))[key];
+  let latest, revisionRead;
+  do {
+    revisionRead = popupHistorySaveRevision;
+    latest = (await chrome.storage.local.get(key))[key];
+  } while (revisionRead !== popupHistorySaveRevision);
   requireLocalWrite(writeBinding);
   if (latest?.fetchedAt !== saved?.fetchedAt && validWatchHistorySnapshot(latest?.snapshot, userId, animeId)) {
     publishTitleCompletion(userId, animeId, latest.snapshot);

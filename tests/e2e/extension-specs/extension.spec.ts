@@ -740,11 +740,9 @@ test('a finished title marks the toolbar icon and the page hint before the popup
     }, animeId);
     await page.reload();
     await page.bringToFront();
-    // Without the player: its own state has priority on the icon.
     await expect.poll(() => worker.evaluate((id) => {
       const scope = globalThis as any;
-      const state = scope.AniRekoTestHooks.stateForTab(id);
-      return state && scope.actionIconRenderKey({ ...state, player: null, displayPlayer: null });
+      return scope.actionIconRenderKey(scope.AniRekoTestHooks.stateForTab(id) || {});
     }, tabId)).toBe('recognized:completed');
     await expect(page.locator('[data-anireko-resume-hint]')).toBeVisible();
     expect(await worker.evaluate(() => (globalThis as any).sentHints.at(-1).finished)).toEqual({ rewatch: 2 });

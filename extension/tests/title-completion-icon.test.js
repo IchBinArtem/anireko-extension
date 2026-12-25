@@ -289,3 +289,53 @@ test('a state change during a slow setIcon is drawn last', async () => {
   await Promise.all([first, second]);
   assert.deepEqual(f.icons, ['recognized:idle', 'recognized:playing', 'recognized:idle']);
 });
+
+test('the owner of a finished hint is saved before the hint is shown', async () => {
+  const f = hintFixture();
+  const state = await f.prepare();
+  await f.hint(state);
+  assert.ok(f.messages.some(message => message.type === 'anireko-resume-hint'));
+  const stored = await f.context.chrome.storage.session.get('tab:1');
+  assert.equal(stored['tab:1'].resumeAtOpen.finishedUserId, 18);
+});
+
+test('sync off clears the icon of a tab that a restarted worker has not touched', async () => {
+  const f = fixture();
+  await f.context.chrome.storage.session.set({ 'tab:7': { tabId: 7, navigationToken: 'old', recognition: { title: 'Title' },
+    match: { status: 'ok', animeId: 101, exact: true } } });
+  const drawn = [];
+  f.context.chrome.action.setIcon = async value => { drawn.push([value.tabId, value.imageData[16]]); };
+  await f.context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'disable-sync',
+    expectedRevision: vm.runInContext('localWriteRevision', f.context) });
+  await f.settle();
+  assert.deepEqual(drawn, [[7, 'recognized:idle']]);
+});
+
+test('the first session check of a restarted worker does not draw an idle icon first', async () => {
+  const f = fixture();
+  const state = f.open(1);
+  await f.settle();
+  f.icons.length = 0;
+  vm.runInContext('actionIconRenderKeyByTab.clear()', f.context);
+  await f.check(state);
+  await f.settle();
+  assert.deepEqual(f.icons, ['recognized:completed']);
+});
+
+test('a snapshot saved during the last storage read is not overwritten', async () => {
+  const f = fixture({ history: () => ({ previously_completed: false }) });
+  const state = f.open(1);
+  const get = f.local.get;
+  let reads = 0;
+  f.local.get = async keys => {
+    const value = await get(keys);
+    if (keys === 'popup-history:18:101' && ++reads === 2) {
+      await f.context.savePopupHistory(f.context.captureLocalWrite(), 18, 101, snapshot(18, 101, { previously_completed: true }));
+    }
+    return value;
+  };
+  await f.check(state);
+  await f.settle();
+  assert.equal(f.local.data['popup-history:18:101'].snapshot.previously_completed, true);
+  assert.equal(f.icons.at(-1), 'recognized:completed');
+});
