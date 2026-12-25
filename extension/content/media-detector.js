@@ -345,10 +345,16 @@
     // `<div id="player">` shells and build the actual video/iframe with JS
     // much later (or on click) — recognition must not wait for that.
     if (document.querySelector('#player, #player_kodik, #main-player:not(iframe), .video-js, .plyr, .jwplayer')) return true;
-    return deepQueryAll('video, iframe').some((element) => {
+    const isPlayer = (element) => {
       const { width, height } = element.getBoundingClientRect();
       return width >= 240 && height >= 135 && isLocallyVisible(element);
-    });
+    };
+    // This runs on every page change. The shadow walk visits thousands of
+    // elements, so do it only when the document itself shows no player.
+    if (Array.from(document.querySelectorAll('video, iframe')).some(isPlayer)) return true;
+    const inShadow = [];
+    forEachShadowRoot((root) => inShadow.push(...root.querySelectorAll('video, iframe')));
+    return inShadow.some(isPlayer);
   }
 
   function isPlayerInteractionTarget(target) {

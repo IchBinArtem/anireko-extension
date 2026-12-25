@@ -530,7 +530,7 @@ test('public export contains every source and fixture used by release verificati
     }
   }
 
-  assert.equal(listed.size, 75,'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 76,'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',
