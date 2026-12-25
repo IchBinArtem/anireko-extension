@@ -4938,17 +4938,17 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   }
   const pageUrl = state.pageUrl;
   const page = { documentId: state.topDocumentId, documentToken: state.navigationToken };
+  // Offered candidates may come from an alternative page title, so searching
+  // the main title again cannot be required to confirm them. Late aliases may clear the match.
+  let candidate = state.match?.status === 'ambiguous' && titleSearchKey(state.match.query) === wanted
+    ? state.match.candidates?.find((item) => item.animeId === animeId)
+    : null;
   if (!await privacyConsentAccepted()) {
     return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
   }
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
-  // Offered candidates may come from an alternative page title, so searching
-  // the main title again cannot be required to confirm them.
-  let candidate = state.match?.status === 'ambiguous' && titleSearchKey(state.match.query) === wanted
-    ? state.match.candidates?.find((item) => item.animeId === animeId)
-    : null;
   if (!candidate) {
     try {
       candidate = (await searchTitleCandidates(query))
