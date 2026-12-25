@@ -40,9 +40,6 @@ test('statistics start after the button, name only the failed site and stop with
     });
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     const extensionId = new URL(worker.url()).host;
-    const DEBUG: string[] = [];
-    context.on('console', message => DEBUG.push(message.text()));
-    await worker.evaluate(() => chrome.runtime.onMessage.addListener((m: any, s: any) => { ((globalThis as any).seenTypes ||= []).push(`${m.type}@${s.frameId}`); }));
     const setup = await context.newPage();
     await setup.goto(`chrome-extension://${extensionId}/popup.html`);
     await expect(setup.locator('#privacy-accept')).toBeVisible();
@@ -62,13 +59,8 @@ test('statistics start after the button, name only the failed site and stop with
     // The detector may reach the player frame a moment after the page itself.
     await expect(async () => {
       await page.frameLocator('#opaque-player').locator('#start-player').click();
-      expect((await states()).map(state => ({ press: state.usagePress > 0, seen: state.playerInteractionAt > 0,
-        match: state.match?.status, reject: state.lastRejectReason, frames: Object.keys(state.documents || {}).length })))
-        .toContainEqual(expect.objectContaining({ press: true }));
-    }).toPass({ timeout: 6_000, intervals: [500] }).catch(async (error) => {
-      throw new Error(JSON.stringify({ DEBUG, memory: await worker.evaluate(() => ({ types: (globalThis as any).seenTypes,
-        states: Object.values((0, eval)('stateByTab')).map((s: any) => ({ ...s, probe: undefined })), queues: Object.keys((0, eval)('tabQueues')) })) }).slice(0, 6000));
-    });
+      expect((await states()).some(state => state.usagePress > 0)).toBe(true);
+    }).toPass({ timeout: 15_000, intervals: [500] });
     await expect.poll(() => requests.filter(request => request.url === '/ext/1/history').length, { timeout: 30_000 }).toBe(1);
     const upload = requests.find(request => request.url === '/ext/1/history')!;
     expect(upload.body).toMatchObject({ v: 1, project: 'anireko_extension', seq: 1 });

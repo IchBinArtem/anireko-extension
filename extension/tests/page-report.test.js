@@ -275,6 +275,23 @@ test('an earlier user is counted only after an answer, as a returning one', asyn
   assert.ok(storage.local.data['start-screen'].acceptedAt);
 });
 
+test('a title that arrives together with the page keeps the opening time, so a press counts', async () => {
+  const { context } = loadWorker();
+  delete context.testTabs['7'];
+  const at = Date.now() - 1000;
+  const top = { topFrame: true, documentId: 'top', documentToken: 'top-document-token', documentUrl: page, topOrigin: 'https://site.example', origin: 'https://site.example' };
+  const sender = { tab: { id: 7, url: page }, frameId: 0 };
+  const opened = { type: 'page-observed', url: page, probe, observedAt: at };
+  const titled = { type: 'recognition', url: page, title: 'Фрирен', alternativeTitles: [], observedAt: at + 5 };
+  assert.equal(context.captureRecognitionReceipt(opened, sender, top), true);
+  assert.equal(context.captureRecognitionReceipt(titled, sender, top), true);
+  await context.updateTabState(opened, sender, top);
+  await context.updateTabState(titled, sender, top);
+  assert.ok(context.testTabs['7'].pageNavigationAt >= at);
+  await context.updateTabState({ type: 'player-interaction', interactionKind: 'pointer', observedAt: at + 500 }, sender, top);
+  assert.equal(context.testTabs['7'].playerInteractionAt, at + 500);
+});
+
 test('a hidden frame is reported only when there is no other', () => {
   const urls = iframes => build({ kind: 'anime_missing', state: { pageUrl: page, probe: { ...probe, iframes } } }).frame_urls;
   const ad = { src: 'https://ad.example/', visible: false };

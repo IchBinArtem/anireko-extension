@@ -4657,6 +4657,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.navigationToken = messageContext.documentToken;
     current.sourceOrigin = messageContext.topOrigin;
     current.topDocumentId = messageContext.documentId;
+    // A title that arrives right behind page-observed supersedes it before its
+    // state is published. The receipt still knows when the page was opened.
+    if (receipt) current.pageNavigationAt ||= receipt.message.observedAt;
   } else {
     const receipt = latestTopDocumentByTab.get(tabId);
     const topPending = receipt && !sameTopDocument(receipt,
