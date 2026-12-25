@@ -6,8 +6,9 @@
   const URL_MAX = 2000;
   const KINDS = ['anime_missing', 'player_missing'];
   // The site applies the same rules again (anirekoReportSecretPair).
-  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid$|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig$|key$|passw|pwd|secret|e-?mail|jwt/;
-  const SECRET_VALUE = /[^\s@]+@[^\s@]+\.[^\s@]+|^eyJ[\w-]+\.[\w-]+\./;
+  // api_key, api_key[], api_key[0] and user[api_key] are the same secret; keyword and author are not.
+  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
+  const SECRET_VALUE = /[^\s@]+@[^\s@]+\.[^\s@]+|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
 
   function decoded(value) {
     try {
@@ -15,6 +16,22 @@
     } catch {
       return value;
     }
+  }
+
+  function secretKey(key) {
+    return SECRET_KEY.test(decoded(key).toLowerCase());
+  }
+
+  function secretPair(key, raw) {
+    if (secretKey(key)) return true;
+    // A value can be another address, escaped once or twice, with its own secrets.
+    let value = raw;
+    for (let i = 0; i < 3; i += 1) {
+      value = decoded(value);
+      if (SECRET_VALUE.test(value)) return true;
+      for (const [, inner] of value.matchAll(/(?:^|[?&;#])([^=?&;#]+)=[^&;#]/g)) if (secretKey(inner)) return true;
+    }
+    return false;
   }
 
   function cleanUrl(value, max = URL_MAX) {
@@ -32,8 +49,7 @@
       const at = pair.indexOf('=');
       if (at < 0 || at === pair.length - 1) return pair;
       const key = pair.slice(0, at);
-      return SECRET_KEY.test(decoded(key).toLowerCase()) || SECRET_VALUE.test(decoded(pair.slice(at + 1)))
-        ? `${key}=removed` : pair;
+      return secretPair(key, pair.slice(at + 1)) ? `${key}=removed` : pair;
     }).join('&');
     const full = `${base}?${query}`;
     return full.length <= max ? full : base;
