@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const sourceExtensionPath = path.resolve(__dirname, '../../../extension');
-const fixturePort = Number(process.env.ANIREKO_EXTENSION_FIXTURE_PORT || 4178);
+const fixturePort = Number(process.env.ANIREKO_EXTENSION_FIXTURE_PORT || 4187);
 const apiBase = `http://127.0.0.1:${fixturePort}`;
 const siteBase = `http://127.0.0.2:${fixturePort}`;
 
