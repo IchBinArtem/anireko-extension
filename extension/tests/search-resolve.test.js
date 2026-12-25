@@ -3678,7 +3678,7 @@ test('clear during later diagnostics read cannot resurrect the old accepted choi
   const held = new Promise(done => { release = done; });
   storage.local.get = async keys => {
     const snapshot = await original(keys);
-    if (keys === 'privacy-consent') { enter(); await held; }
+    if ([keys].flat()[0] === 'privacy-consent') { enter(); await held; }
     return snapshot;
   };
   const pending = context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'set-diagnostics',

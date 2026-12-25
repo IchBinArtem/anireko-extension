@@ -52,6 +52,7 @@ extension/tests/fixtures/history-get-completed.json
 extension/tests/search-resolve.test.js
 extension/tests/security.test.js
 extension/tests/title-completion-icon.test.js
+extension/tests/usage-stats.test.js
 extension/tests/watch-history-client.test.js
 extension/tests/watch-command-journal.test.js
 extension/tests/watch-request-hash.test.js

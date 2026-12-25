@@ -1740,6 +1740,7 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
 // page from trusted tab state, never from the popup. One report per page and kind
 // in a browser session; the site keeps one a day.
 const PAGE_REPORTS_KEY = 'page-reports-sent';
+let pageReportsSaving = Promise.resolve();
 async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite()) {
   if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
     return { ok: false, status: 400, payload: { error: 'invalid_report' } };
@@ -1770,11 +1771,19 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite()) {
     }
     // «Не использовать» in another window may have come while this one waited.
     requireLocalWrite(writeBinding);
+    // So may have another page in the same tab.
+    if ((stateByTab[String(tabId)] || state).pageUrl !== state.pageUrl || !stateMatchesLatestReceipt(tabId, state)) {
+      return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
+    }
     usageStats.report(usagePage(state), kind === 'anime_missing' ? 'page' : 'player').catch(() => {});
     const response = await apiClient.request('page-report', { payload: report });
     if (!response.ok) return response;
-    const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
-    await chrome.storage.session.set({ [PAGE_REPORTS_KEY]: [...sent, pageKey].slice(-50) });
+    // One writer at a time: two reports may finish together.
+    pageReportsSaving = pageReportsSaving.catch(() => {}).then(async () => {
+      const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
+      await chrome.storage.session.set({ [PAGE_REPORTS_KEY]: [...sent, pageKey].slice(-50) });
+    });
+    await pageReportsSaving;
     return { ok: true, status: 204, payload: { duplicate: false } };
   } finally {
     diagInFlight.delete(pageKey);
@@ -5760,7 +5769,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         // Open pages stop at once: no hint, no detector, no icon of a found title.
         if (message.operation === 'decline-consent') {
           const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
-          const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4))])].map(Number);
+          // All tabs: a page that is just opening has no state here yet.
+          const open = (await chrome.tabs.query({}).catch(() => [])).map(tab => tab.id).filter(Number.isInteger);
+          const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4)), ...open].map(Number))];
           await Promise.all(tabIds.map(async (tabId) => {
             await disableTab(tabId, false);
             updateActionIcon(tabId, {}).catch(() => {});

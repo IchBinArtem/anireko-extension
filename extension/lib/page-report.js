@@ -89,9 +89,10 @@
     const probe = state.probe;
     const recognition = state.recognition;
     // Hidden frames are ads and counters. Use them only when nothing else is there.
-    const frames = probe.iframes || [];
-    const shown = frames.filter(frame => frame.visible !== false);
-    const frameUrls = [...new Set((shown.length ? shown : frames).map(frame => cleanUrl(frame.src, 1000)).filter(Boolean))].slice(0, 10);
+    const frames = (probe.iframes || []).map(frame => ({ url: cleanUrl(frame.src, 1000), visible: frame.visible !== false }))
+      .filter(frame => frame.url);
+    const shown = frames.filter(frame => frame.visible);
+    const frameUrls = [...new Set((shown.length ? shown : frames).map(frame => frame.url))].slice(0, 10);
     return {
       report_kind: kind,
       page_url: pageUrl,

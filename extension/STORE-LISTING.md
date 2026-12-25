@@ -46,7 +46,8 @@ AniReko requests `<all_urls>` because its single core purpose is to recognize an
 - Sent for catalog matching when a permitted page looks like anime: the cleaned title, without credentials. No full page URL or video content.
 - Sent automatically for a signed-in user to calculate the taste-match percentage: the recognized anime ID with the current AniReko session. This does not write to the user's list.
 - Sent only when account sync is enabled to write status and progress: anime ID, status, episode, position, duration, voice track, and expected bound account ID.
-- Sent only with diagnostics opt-in: unsupported-player hostname and a compact structural probe without path, query, cookies, or watch history.
+- Sent after the user turns AniReko on: launch and day counters with the extension version, without an ID.
+- Sent only while detailed statistics are on: totals of recognized pages and started players, a short list of the extension's own events with a random session ID, and for a player that was not found the site name and a compact structural probe. No page address, title, cookies, or watch history.
 - Sent only after the user clicks a report button (anime or player not found): the page link and title, what was recognized, and player details. Secrets in the link are removed; no cookies, account identity, or watch history.
 - Stored locally: consent, minimal watch history, account binding, and caches. URL-bearing tab state uses browser-session storage and is cleared when Chrome closes.
 - User control: Chrome owns site grants; one popup action removes AniReko local history, caches, settings, and account binding.
