@@ -205,6 +205,15 @@ test('a report uses what is true at the last read', async () => {
   }
 });
 
+test('a click is only about the page the popup showed', async () => {
+  const { context, calls } = loadWorker();
+  const click = pageUrl => context.handlePopupRequest({ type: 'popup-report-page', tabId: 7, kind: 'anime_missing', pageUrl });
+  assert.equal((await click('https://site.example/before')).status, 409);
+  assert.equal((await click(undefined)).status, 409);
+  assert.equal(calls.length, 0);
+  assert.equal((await click(page)).status, 204);
+});
+
 test('an answer that comes after deleting all data writes nothing back', async () => {
   let release;
   const { context, calls, storage } = loadWorker({ hold: new Promise(done => { release = done; }) });

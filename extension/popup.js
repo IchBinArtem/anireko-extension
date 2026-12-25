@@ -919,7 +919,7 @@
       button.textContent = t('sending');
       detail.className = '';
       try {
-        const response = await requestBackground('popup-report-page', { tabId: tab.id, kind });
+        const response = await requestBackground('popup-report-page', { tabId: tab.id, kind, pageUrl: state?.pageUrl });
         if (!response?.ok) throw new Error('report_failed');
         if (response.payload?.pending) {
           button.textContent = t('reportAlreadySending');
