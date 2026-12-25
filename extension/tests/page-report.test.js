@@ -1,0 +1,125 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const test = require('node:test');
+const root = path.join(__dirname, '..');
+
+require('../lib/page-report.js');
+const { cleanUrl, browserLabel, build } = globalThis.AniRekoPageReport;
+
+test('page address loses the fragment, login and secret values only', () => {
+  for (const [input, expected] of [
+    ['https://site.example/anime/frieren?ep=5&q=a%20b#player', 'https://site.example/anime/frieren?ep=5&q=a%20b'],
+    ['https://user:pass@site.example/a', 'https://site.example/a'],
+    ['https://site.example:8443/', 'https://site.example:8443/'],
+    ['https://site.example/a?access_token=1&PHPSESSION=2&apikey=3&d_sign=4&password=5&e-mail=6&auth=7',
+      'https://site.example/a?access_token=removed&PHPSESSION=removed&apikey=removed&d_sign=removed&password=removed&e-mail=removed&auth=removed'],
+    ['https://site.example/a?%74oken=1&u=me%40mail.example&j=eyJhbGci.eyJzdWIi.x', 'https://site.example/a?%74oken=removed&u=removed&j=removed'],
+    ['https://site.example/a?author=1&design=2&keyword=3&token=', 'https://site.example/a?author=1&design=2&keyword=3&token='],
+    ['https://site.example/a?bad=%E0%A4&x=1', 'https://site.example/a?bad=%E0%A4&x=1'],
+    [`https://site.example/a?x=${'y'.repeat(3000)}`, 'https://site.example/a'],
+  ]) assert.equal(cleanUrl(input), expected);
+  for (const input of ['javascript:alert(1)', 'file:///c:/a.b', 'chrome://extensions', 'https://localhost/a', '', null, undefined,
+    `https://site.example/${'y'.repeat(3000)}`]) assert.equal(cleanUrl(input), null);
+});
+
+test('browser label skips the filler brand', () => {
+  assert.equal(browserLabel([{ brand: 'Not_A Brand', version: '99' }, { brand: 'Chromium', version: '143' },
+    { brand: 'Google Chrome', version: '143' }]), 'Google Chrome 143');
+  assert.equal(browserLabel([{ brand: 'Not)A;Brand', version: '8' }, { brand: 'Chromium', version: '143' }]), 'Chromium 143');
+  assert.equal(browserLabel(undefined, 'Mozilla/5.0 Chrome/143.0.0.0 Safari/537.36'), 'Chrome/143.0.0.0');
+  assert.equal(browserLabel(undefined, undefined), '');
+});
+
+const page = 'https://site.example/frieren?ep=5&token=abc#top';
+const probe = { videos: 0, shadowHosts: 1, customTags: ['my-player'], readyState: 'complete', selectSamples: ['private choice'],
+  iframes: [{ src: 'https://player.example/serial/1?token=1' }, { src: 'about:blank' }, { src: 'https://player.example/serial/1?token=2' }] };
+
+test('a report is built only for the state it describes', () => {
+  const found = { pageUrl: page, probe, recognition: { title: 'Фрирен', episode: 5 }, match: { status: 'ok', animeId: 42 }, players: {} };
+  const report = build({ kind: 'player_missing', state: found, pageTitle: ' Фрирен\n5 серия ', extVersion: '0.3.33', browser: 'Chrome 143' });
+  assert.deepEqual(report, { report_kind: 'player_missing', page_url: 'https://site.example/frieren?ep=5&token=removed',
+    page_title: 'Фрирен 5 серия', title: 'Фрирен', episode: 5, anime_id: 42, ext_version: '0.3.33', browser: 'Chrome 143',
+    frame_urls: ['https://player.example/serial/1?token=removed'],
+    probe: { videos: 0, shadowHosts: 1, episodeAttrElements: 0, episodeParsed: null, readyState: 'complete', customTags: ['my-player'] } });
+  assert.equal(build({ kind: 'anime_missing', state: found }), null);
+  assert.equal(build({ kind: 'player_missing', state: { ...found, players: { 0: { duration: 1400 } } } }), null);
+  assert.equal(build({ kind: 'player_missing', state: { pageUrl: page, probe } }), null);
+  assert.equal(build({ kind: 'anime_missing', state: { pageUrl: page } }), null);
+  assert.equal(build({ kind: 'other', state: { pageUrl: page, probe } }), null);
+});
+
+function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tabUrl = page } = {}) {
+  const calls = [];
+  const area = data => ({ data,
+    async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in data).map(k => [k, data[k]])); },
+    async set(items) { Object.assign(data, items); }, async remove() {}, async setAccessLevel() {} });
+  const event = { addListener() {} };
+  const storage = { local: area(consent ? { 'privacy-consent': consent } : {}), session: area({}), onChanged: event };
+  const context = vm.createContext({ console, URL, URLSearchParams, TextEncoder, AbortSignal, setTimeout() {}, clearTimeout() {},
+    structuredClone, crypto: globalThis.crypto, navigator: { userAgentData: { brands: [{ brand: 'Google Chrome', version: '143' }] } },
+    fetch: async (url, init) => { calls.push({ url, init, body: init.body && JSON.parse(init.body) });
+      return { ok: status < 300, status, headers: { get: () => null }, json: async () => ({}) }; },
+    chrome: { storage, runtime: { id: 'x', getManifest: () => ({ version: '0.3.33' }), getURL: p => p, onMessage: event, onInstalled: event, onStartup: event },
+      tabs: { get: async id => ({ id, url: tabUrl, title: 'Название страницы' }), query: async () => [], sendMessage: async () => {},
+        onRemoved: event, onUpdated: event, onActivated: event, onReplaced: event },
+      windows: { onFocusChanged: event }, webNavigation: undefined,
+      action: { setIcon: async () => {}, setTitle: async () => {}, setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      i18n: { getMessage: key => key, getUILanguage: () => 'ru' } } });
+  context.globalThis = context;
+  context.self = context;
+  context.importScripts = (...files) => files.forEach(file => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context));
+  vm.runInContext(`${fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8')}\n;globalThis.testTabs = stateByTab;`, context);
+  context.testTabs['7'] = { pageUrl: page, probe, players: {} };
+  return { context, calls, storage };
+}
+
+test('a click sends the exact page once and without cookies', async () => {
+  const { context, calls } = loadWorker();
+  const first = await context.sendPageReport(7, 'anime_missing');
+  assert.equal(first.payload.duplicate, false);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/api\/extension\/page-report\.php$/);
+  assert.equal(calls[0].init.credentials, 'omit');
+  assert.equal(calls[0].body.page_url, 'https://site.example/frieren?ep=5&token=removed');
+  assert.equal(calls[0].body.page_title, 'Название страницы');
+  assert.equal(calls[0].init.body.includes('private choice'), false);
+  const second = await context.sendPageReport(7, 'anime_missing');
+  assert.equal(second.payload.duplicate, true);
+  assert.equal(calls.length, 1);
+  // Another page of the same site is a new report.
+  context.testTabs['7'] = { pageUrl: 'https://site.example/other', probe, players: {} };
+  context.chrome.tabs.get = async () => ({ url: 'https://site.example/other', title: '' });
+  await context.sendPageReport(7, 'anime_missing');
+  assert.equal(calls.length, 2);
+});
+
+test('two quick clicks send one report', async () => {
+  const { context, calls } = loadWorker();
+  const results = await Promise.all([context.sendPageReport(7, 'anime_missing'), context.sendPageReport(7, 'anime_missing')]);
+  assert.equal(calls.length, 1);
+  assert.equal(results.filter(result => result.payload.pending).length, 1);
+});
+
+test('nothing is sent without consent, for a changed page or a wrong kind', async () => {
+  for (const [options, kind, status] of [
+    [{ consent: null }, 'anime_missing', 403],
+    [{ consent: { version: 1, declinedAt: 1 } }, 'anime_missing', 403],
+    [{ tabUrl: 'https://site.example/other' }, 'anime_missing', 409],
+    [{}, 'player_missing', 409],
+    [{}, 'recognition_miss', 400],
+  ]) {
+    const { context, calls } = loadWorker(options);
+    const result = await context.sendPageReport(7, kind);
+    assert.deepEqual([result.ok, result.status, calls.length], [false, status, 0]);
+  }
+});
+
+test('a failed report can be sent again', async () => {
+  const { context, calls } = loadWorker({ status: 500 });
+  assert.equal((await context.sendPageReport(7, 'anime_missing')).ok, false);
+  await context.sendPageReport(7, 'anime_missing');
+  assert.equal(calls.length, 2);
+});

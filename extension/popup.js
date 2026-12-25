@@ -901,31 +901,33 @@
     });
   }
 
-  reportButton.addEventListener('click', async () => {
-    if (reportButton.disabled || !Number.isInteger(tab?.id)) return;
-    reportButton.disabled = true;
-    reportButton.textContent = t('sending');
-    reportDetail.className = '';
-    try {
-      const response = await requestBackground('popup-report-recognition-miss', { tabId: tab.id });
-      if (!response?.ok) throw new Error('report_failed');
-      if (response.payload?.pending) {
-        reportButton.textContent = t('reportAlreadySending');
-        reportDetail.textContent = t('waitForCurrentReport');
-        return;
+  function bindReport(button, detail, kind) {
+    button.addEventListener('click', async () => {
+      if (button.disabled || !Number.isInteger(tab?.id)) return;
+      button.disabled = true;
+      button.textContent = t('sending');
+      detail.className = '';
+      try {
+        const response = await requestBackground('popup-report-page', { tabId: tab.id, kind });
+        if (!response?.ok) throw new Error('report_failed');
+        if (response.payload?.pending) {
+          button.textContent = t('reportAlreadySending');
+          detail.textContent = t('waitForCurrentReport');
+          return;
+        }
+        button.textContent = t(response.payload?.duplicate ? 'reportAlreadySent' : 'reportSent');
+        detail.textContent = '';
+      } catch {
+        button.disabled = false;
+        button.textContent = t('retrySend');
+        detail.textContent = t('reportFailedDetail');
+        detail.className = 'warn';
       }
-      reportButton.textContent = response.payload?.duplicate ? t('reportAlreadySent') : t('reportSent');
-      reportDetail.textContent = response.payload?.duplicate
-        ? t('reportDuplicateDetail')
-        : t('reportSuccessDetail');
-      reportDetail.className = 'ok';
-    } catch {
-      reportButton.disabled = false;
-      reportButton.textContent = t('retrySend');
-      reportDetail.textContent = t('reportFailedDetail');
-      reportDetail.className = 'warn';
-    }
-  });
+    });
+  }
+  bindReport(reportButton, reportDetail, 'anime_missing');
+  bindReport(document.getElementById('report-player-miss'),
+    document.getElementById('report-player-miss-detail'), 'player_missing');
 
   if (!consentAccepted) {
     renderPageUnavailable('consentRequiredTitle', 'syncOffUntilConsent');
@@ -1140,6 +1142,10 @@
     const playerReady = playbackReady(player);
     const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
     document.getElementById('player-check').hidden = playerReady;
+    // A found player that stays unreadable is a failure only some time after the user pressed it.
+    const pressedAt = value.playerInteractionPageUrl === value.pageUrl ? value.playerInteractionAt : null;
+    document.getElementById('player-report').hidden = playerReady
+      || (playerFound && !(Number.isFinite(pressedAt) && Date.now() - pressedAt >= 15000));
     setCheck(
       'player-check',
       playerFound ? 'waiting' : 'pending',

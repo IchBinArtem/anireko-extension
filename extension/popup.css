@@ -234,6 +234,17 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 .not-found-report p.ok { color: var(--success); }
 .not-found-report p.warn { color: var(--warn); }
 
+.player-report { margin: 10px 0; }
+.player-report button {
+  width: 100%; min-height: 38px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 10px;
+  background: transparent; color: var(--text); font-size: 13px; font-weight: 650; cursor: pointer;
+}
+.player-report button:hover:not(:disabled) { background: var(--surface-2); }
+.player-report button:disabled { opacity: .6; cursor: default; }
+.player-report p { margin: 6px 1px 0; color: var(--text-2); font-size: 11.5px; line-height: 1.45; }
+.player-report p.ok { color: var(--success); }
+.player-report p.warn { color: var(--warn); }
+
 /* ---------- Resume + watch history ---------- */
 .resume-card {
   display: grid; gap: 2px; margin-top: 8px; padding: 10px 12px;

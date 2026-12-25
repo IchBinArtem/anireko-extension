@@ -444,7 +444,7 @@
     return {
       videos: deepQueryAll('video').length,
       iframes: deepQueryAll('iframe').slice(0, 10).map((frame) => ({
-        src: (frame.src || '').slice(0, 120),
+        src: (frame.src || '').slice(0, 1000),
         visible: isLocallyVisible(frame)
       })),
       shadowHosts,

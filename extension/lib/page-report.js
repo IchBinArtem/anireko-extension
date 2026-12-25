@@ -1,0 +1,94 @@
+// The report a user sends with one click from the popup. It is the only request
+// that carries a page address, so everything that goes into it is built here.
+(function initPageReport(global) {
+  'use strict';
+
+  const URL_MAX = 2000;
+  const KINDS = ['anime_missing', 'player_missing'];
+  // The site applies the same rules again (anirekoReportSecretPair).
+  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid$|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig$|key$|passw|pwd|secret|e-?mail|jwt/;
+  const SECRET_VALUE = /[^\s@]+@[^\s@]+\.[^\s@]+|^eyJ[\w-]+\.[\w-]+\./;
+
+  function decoded(value) {
+    try {
+      return decodeURIComponent(value.replace(/\+/g, ' '));
+    } catch {
+      return value;
+    }
+  }
+
+  function cleanUrl(value, max = URL_MAX) {
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      return null;
+    }
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname.includes('.')) return null;
+    const base = `${url.protocol}//${url.host}${url.pathname}`;
+    if (base.length > max) return null;
+    if (url.search.length < 2) return base;
+    const query = url.search.slice(1).split('&').map((pair) => {
+      const at = pair.indexOf('=');
+      if (at < 0 || at === pair.length - 1) return pair;
+      const key = pair.slice(0, at);
+      return SECRET_KEY.test(decoded(key).toLowerCase()) || SECRET_VALUE.test(decoded(pair.slice(at + 1)))
+        ? `${key}=removed` : pair;
+    }).join('&');
+    const full = `${base}?${query}`;
+    return full.length <= max ? full : base;
+  }
+
+  function text(value, max) {
+    return typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim().slice(0, max) : '';
+  }
+
+  function browserLabel(brands, userAgent) {
+    // Chromium adds a deliberately odd brand such as "Not_A Brand" to the list.
+    const real = (Array.isArray(brands) ? brands : []).filter(item => !/not.?a.?brand/iu.test(item.brand));
+    const best = real.find(item => item.brand !== 'Chromium') || real[0];
+    if (best) return text(`${best.brand} ${best.version}`, 64);
+    return text(/(?:Edg|OPR|YaBrowser|Chrome)\/[\d.]+/u.exec(userAgent || '')?.[0], 64);
+  }
+
+  function hasReadablePlayer(state) {
+    return Object.values(state?.players || {})
+      .some(player => Number.isFinite(player?.duration) && player.duration > 0);
+  }
+
+  // The page may have changed between opening the popup and the click.
+  function matchesState(kind, state) {
+    if (!state?.probe) return false;
+    return kind === 'anime_missing' ? !state.recognition?.title
+      : Boolean(state.recognition?.title) && !hasReadablePlayer(state);
+  }
+
+  function build({ kind, state, pageTitle, extVersion, browser }) {
+    const pageUrl = cleanUrl(state?.pageUrl);
+    if (!KINDS.includes(kind) || !pageUrl || !matchesState(kind, state)) return null;
+    const probe = state.probe;
+    const recognition = state.recognition;
+    const frameUrls = [...new Set((probe.iframes || []).map(frame => cleanUrl(frame.src, 1000)).filter(Boolean))].slice(0, 10);
+    return {
+      report_kind: kind,
+      page_url: pageUrl,
+      page_title: text(pageTitle, 300),
+      title: text(recognition?.title, 300),
+      episode: Number.isInteger(recognition?.episode) ? recognition.episode : null,
+      anime_id: state.match?.status === 'ok' && Number.isInteger(Number(state.match.animeId)) ? Number(state.match.animeId) : null,
+      ext_version: text(extVersion, 32),
+      browser: text(browser, 64),
+      frame_urls: frameUrls,
+      probe: {
+        videos: probe.videos ?? 0,
+        shadowHosts: probe.shadowHosts ?? 0,
+        episodeAttrElements: probe.episodeAttrElements ?? 0,
+        episodeParsed: probe.episodeParsed ?? null,
+        readyState: probe.readyState ?? '',
+        customTags: (probe.customTags ?? []).slice(0, 10),
+      },
+    };
+  }
+
+  global.AniRekoPageReport = Object.freeze({ KINDS, cleanUrl, browserLabel, matchesState, build });
+})(typeof globalThis !== 'undefined' ? globalThis : self);

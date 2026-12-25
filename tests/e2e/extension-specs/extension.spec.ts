@@ -3519,19 +3519,54 @@ test('shows only an anime-not-found state and manually reports a recognition mis
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/diagnostics')).json()));
   expect(diagnostics).toHaveLength(1);
   expect(diagnostics[0]).toMatchObject({
-    report_kind: 'recognition_miss',
-    host: '127.0.0.2',
+    report_kind: 'anime_missing',
+    page_url: `${siteBase}/generic-video.html`,
+    title: '',
+    anime_id: null,
     probe: { videos: 4 },
   });
-  expect(diagnostics[0]).not.toHaveProperty('anime_id');
-  expect(diagnostics[0]).not.toHaveProperty('title');
-  const serialized = JSON.stringify(diagnostics[0]);
-  expect(serialized).not.toContain('generic-video.html');
-  expect(serialized).not.toContain('Kimi WebBridge');
+  expect(diagnostics[0]).not.toHaveProperty('host');
 
   const after = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/request-counts')).json()));
   expect(after).toMatchObject({ search: 0, sessionInfo: 0, diagnostics: 1 });
+  await popup.close();
+  await page.close();
+});
+
+test('one click reports a recognized page without a player and keeps secrets out', async ({}, testInfo) => {
+  const page = await context.newPage();
+  const address = `${siteBase}/broken-anime.html?ep=5&token=secret-value`;
+  await page.goto(`${address}#comments`);
+  const tabId = await extensionTabId(`${address}#comments`);
+  await expect.poll(async () => {
+    const state = await storedTabState(tabId);
+    return Boolean(state?.recognition?.title && state?.probe);
+  }).toBe(true);
+  // Only the shell of the player goes away, so no player is left to find.
+  await page.locator('#opaque-player').evaluate(frame => frame.remove());
+  const popup = await openPopup(tabId);
+  const button = popup.locator('#report-player-miss');
+  await expect(button).toBeVisible();
+  await expect(button).toHaveText('Сообщить: плеер не найден');
+  await expect(popup.locator('#not-found-report')).toBeHidden();
+  await fitPopup(popup, 850);
+  expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  const screenshot = testInfo.outputPath('report-player-miss-ru.png');
+  await popup.screenshot({ path: screenshot, fullPage: true });
+  await testInfo.attach('report-player-miss-ru', { path: screenshot, contentType: 'image/png' });
+  await worker.evaluate(async () => {
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/reset');
+  });
+  await button.click();
+  await expect(button).toHaveText('Отправлено, спасибо');
+  const reports = await worker.evaluate(async () =>
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/diagnostics')).json()));
+  expect(reports).toHaveLength(1);
+  expect(reports[0]).toMatchObject({ report_kind: 'player_missing',
+    page_url: `${siteBase}/broken-anime.html?ep=5&token=removed` });
+  expect(reports[0].title).toContain('Расхититель гробниц');
+  expect(JSON.stringify(reports[0])).not.toContain('secret-value');
   await popup.close();
   await page.close();
 });

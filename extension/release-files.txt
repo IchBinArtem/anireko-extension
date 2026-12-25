@@ -11,6 +11,7 @@ content/dreamcast-main.js
 lib/api-client.js
 lib/activity.js
 lib/auto-mark.js
+lib/page-report.js
 lib/progress.js
 lib/recognition.js
 lib/runtime-config.js

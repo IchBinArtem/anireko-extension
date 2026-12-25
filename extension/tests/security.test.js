@@ -453,7 +453,7 @@ test('public API contract and client action allowlist stay aligned', () => {
   assert.ok(popup.includes("DEEP_LINK_TASTE_DETAILS = '#match-why'"));
   assert.deepEqual(Object.keys(contract.actions).sort(), [
     'diagnostic', 'history-command', 'history-initialize', 'history-read', 'history-select', 'history-settle',
-    'progress-all', 'progress-import', 'search', 'session-info',
+    'page-report', 'progress-all', 'progress-import', 'search', 'session-info',
     'taste-match',
   ]);
 });
@@ -530,7 +530,7 @@ test('public export contains every source and fixture used by release verificati
     }
   }
 
-  assert.equal(listed.size, 76,'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 78,'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',

@@ -7,7 +7,8 @@ importScripts(
   'lib/activity.js',
   'lib/watch-write-barrier.js',
   'lib/watch-request-hash.js',
-  'lib/watch-command-journal.js'
+  'lib/watch-command-journal.js',
+  'lib/page-report.js'
 );
 
 const apiClient = AniRekoApiClient.create({
@@ -1656,67 +1657,45 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
   }
 }
 
-// Explicit false-negative report from the popup. Unlike automatic unsupported-
-// player telemetry, this does not require the diagnostics toggle: the click is
-// the per-report consent. The worker derives the host from trusted tab state and
-// sends the same structural allowlist — never the URL, path, page title/content,
-// cookies, account identity, or watch history.
-async function reportRecognitionMiss(tabId, writeBinding = captureLocalWrite()) {
-  if (!Number.isInteger(tabId) || tabId <= 0) {
-    return { ok: false, status: 400, payload: { error: 'invalid_tab' } };
+// A report from the popup, sent only by the user's click. The worker takes the
+// page from trusted tab state, never from the popup. One report per page and kind
+// in a browser session; the site keeps one a day.
+const PAGE_REPORTS_KEY = 'page-reports-sent';
+async function sendPageReport(tabId, kind) {
+  if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
+    return { ok: false, status: 400, payload: { error: 'invalid_report' } };
   }
-  let current = stateByTab[String(tabId)];
-  if (!current) {
-    current = (await chrome.storage.session.get(`tab:${tabId}`))[`tab:${tabId}`];
+  if (!await privacyConsentAccepted()) {
+    return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
   }
-  if (!current?.probe || current.recognition?.title) {
-    return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
-  }
-  let host;
-  try {
-    const url = new URL(current.pageUrl);
-    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('unsupported_protocol');
-    host = url.hostname;
-  } catch {
-    return { ok: false, status: 400, payload: { error: 'invalid_page' } };
-  }
-  const storageKey = 'recognition-miss-sent';
-  const stored = await chrome.storage.local.get(storageKey);
-  const sent = stored[storageKey] || {};
-  if ((sent[host] || 0) > Date.now() - DIAG_DEDUP_MS) {
+  const saved = stateByTab[String(tabId)]
+    || (await chrome.storage.session.get(`tab:${tabId}`))[`tab:${tabId}`];
+  const [tab, session] = await Promise.all([chrome.tabs.get(tabId), chrome.storage.session.get(PAGE_REPORTS_KEY)]);
+  // The reads above yielded: the page may have been recognized or left meanwhile.
+  const state = stateByTab[String(tabId)] || saved;
+  const report = state?.pageUrl && state.pageUrl === saved?.pageUrl && normalizedUrl(tab.url) === normalizedUrl(state.pageUrl)
+    ? AniRekoPageReport.build({
+      kind,
+      state,
+      pageTitle: tab.title,
+      extVersion: chrome.runtime.getManifest().version,
+      browser: AniRekoPageReport.browserLabel(globalThis.navigator?.userAgentData?.brands, globalThis.navigator?.userAgent),
+    }) : null;
+  if (!report) return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
+  const pageKey = `${kind}:${report.page_url}`;
+  if ((session[PAGE_REPORTS_KEY] || []).includes(pageKey)) {
     return { ok: true, status: 200, payload: { duplicate: true } };
   }
-  const inFlightKey = `recognition_miss:${host}`;
-  if (diagInFlight.has(inFlightKey)) {
-    return { ok: true, status: 202, payload: { pending: true } };
-  }
-  // `storage.local.get` yielded control: recognition or SPA navigation may
-  // have completed while dedup state was loading. Re-read the live tab object
-  // immediately before egress so a now-recognized or changed page cannot emit
-  // a stale false-negative report.
-  const latest = stateByTab[String(tabId)] || current;
-  if (latest.recognition?.title || latest.pageUrl !== current.pageUrl) {
-    return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
-  }
-  current = latest;
-  diagInFlight.add(inFlightKey);
+  if (diagInFlight.has(pageKey)) return { ok: true, status: 202, payload: { pending: true } };
+  diagInFlight.add(pageKey);
   try {
-    const response = await apiClient.request('diagnostic', {
-      payload: {
-        report_kind: 'recognition_miss',
-        host,
-        ext_version: chrome.runtime.getManifest().version,
-        probe: diagnosticProbe(current.probe),
-      },
-    });
-    if (!response.ok && response.status !== 204) return response;
-    const pruned = Object.fromEntries(Object.entries({ ...sent, [host]: Date.now() })
-      .sort(([, left], [, right]) => right - left)
-      .slice(0, 50));
-    await setLocal(writeBinding, { [storageKey]: pruned });
+    const response = await apiClient.request('page-report', { payload: report });
+    if (!response.ok) return response;
+    const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
+    await chrome.storage.session.set({ [PAGE_REPORTS_KEY]: [...sent, pageKey].slice(-50) });
     return { ok: true, status: 204, payload: { duplicate: false } };
   } finally {
-    diagInFlight.delete(inFlightKey);
+    diagInFlight.delete(pageKey);
   }
 }
 
@@ -5672,8 +5651,8 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       }
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
-    case 'popup-report-recognition-miss':
-      return reportRecognitionMiss(Number(message.tabId), writeBinding);
+    case 'popup-report-page':
+      return sendPageReport(Number(message.tabId), message.kind);
     case 'popup-delete-local-data': {
       await exclusiveLocalControl(async () => {
       latestDreamCastReceiptByTab.clear();
