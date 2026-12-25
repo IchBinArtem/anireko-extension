@@ -236,7 +236,7 @@
     }
 
     // Changes the state, then sends what is due.
-    async function record(operation) {
+    async function record(operation, { wait = true } = {}) {
       const counters = await run(async () => {
         const data = await load();
         if (!data.counted) return null;
@@ -246,7 +246,9 @@
         return opened;
       });
       if (!counters) return;
-      await Promise.all([...counters.map(sendCounter), sendHistory()]);
+      const sending = Promise.all([...counters.map(sendCounter), sendHistory()]);
+      if (wait) await sending;
+      else sending.catch(() => {});
     }
 
     async function sendHistory() {
@@ -349,7 +351,7 @@
         if (!data.stats || entry?.result !== 'recognized' || entry.press) return;
         entry.press = { at };
         started = true;
-      });
+      }, { wait: false });
       return started;
     }
 

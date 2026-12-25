@@ -5006,11 +5006,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     && matchAge > SEARCH_TTL_PARTIAL_MS;
   if (current.recognition?.title && (retryMatch || retryCompletionMetadata)) {
     const recognition = current.recognition;
+    const usageEpoch = usageStats.epoch();
     const resolved = await resolveAnimeMatch(recognition.title, { alternativeTitles: recognition.alternativeTitles, writeBinding });
     requireLocalWrite(writeBinding);
     if (stateByTab[tabId] !== current || current.recognition !== recognition
       || (latestRecognitionByTab.has(tabId) && latestRecognitionByTab.get(tabId) !== recognition)) return;
     current.match = resolved;
+    // The first answer may come only now. A page that already has one is not counted again.
+    noteRecognition(current, usageEpoch);
     requireLocalWrite(writeBinding);
   }
   if (current.match?.status === 'ok' && current.match.animeId) {

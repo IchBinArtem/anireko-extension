@@ -56,7 +56,11 @@ test('statistics start after the button, name only the failed site and stop with
     await expect.poll(() => worker.evaluate(async () =>
       (await chrome.storage.local.get('usage-stats'))['usage-stats']?.policy?.history ?? null)).toBe(true);
 
-    await page.frameLocator('#opaque-player').locator('#start-player').click();
+    // The detector may reach the player frame a moment after the page itself.
+    await expect(async () => {
+      await page.frameLocator('#opaque-player').locator('#start-player').click();
+      expect((await states()).some(state => state.usagePress > 0)).toBe(true);
+    }).toPass({ timeout: 15_000, intervals: [500] });
     await expect.poll(() => requests.filter(request => request.url === '/ext/1/history').length, { timeout: 30_000 }).toBe(1);
     const upload = requests.find(request => request.url === '/ext/1/history')!;
     expect(upload.body).toMatchObject({ v: 1, project: 'anireko_extension', seq: 1 });
