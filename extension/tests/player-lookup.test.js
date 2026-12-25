@@ -79,6 +79,7 @@ function openPage(tree, { playerShell = false, top = true } = {}) {
     polls: () => [...timers.values()].some(timer => timer.every),
     interactions: () => sent.filter(message => message.type === 'player-interaction').length,
     click: () => listeners.pointerdown.forEach(run => run({ type: 'pointerdown', isTrusted: true, target: { closest: () => null } })),
+    input: type => counted(() => listeners[type].forEach(run => run({ type, isTrusted: true, target: null }))),
     setClock(ms) { now += ms; },
     moveToFrame() { movedToFrame = true; page = container([{}]); },
     perMutation: () => counted(() => mutate([])),
@@ -91,11 +92,11 @@ function openPage(tree, { playerShell = false, top = true } = {}) {
           const due = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
           if (!due) break;
           const [id, timer] = due;
-          now = timer.at;
+          now = Math.max(now, timer.at);
           if (timer.every) timer.at += timer.every; else timers.delete(id);
           timer.run();
         }
-        now = end;
+        now = Math.max(now, end);
       });
     },
   };
@@ -257,8 +258,16 @@ test('a change just before a late timer does not lose the polling decision', () 
   page.change([{}], [frameRecord]);
   page.setClock(1001); // the timer is due but has not run yet
   page.change();
-  page.advance(1);
+  assert.equal(page.advance(1).walks, 0);
   assert.equal(page.polls(), false);
+});
+
+test('a postponed walk is skipped when another walk already saw the change', () => {
+  const page = quietPage([{}]);
+  page.change();
+  page.change();
+  assert.ok(page.input('change').walks > 0); // the user changed a form field
+  assert.equal(page.advance(60_000).walks, 0);
 });
 
 test('a clock set back does not stop the search', () => {

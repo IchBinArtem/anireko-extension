@@ -372,9 +372,12 @@
     const elapsed = now - lastPlayerWalkAt;
     // Page changes can come on every frame. Clicks, navigation and timers
     // are rare and always get a fresh answer.
-    if (onPageChange && elapsed >= 0 && elapsed < 1000) {
-      if (changedSincePlayerWalk) schedulePlayerWalk(1000 - elapsed);
-      return false;
+    if (onPageChange) {
+      if (!changedSincePlayerWalk) return false;
+      if (elapsed >= 0 && elapsed < 1000) {
+        schedulePlayerWalk(1000 - elapsed);
+        return false;
+      }
     }
     lastPlayerWalkAt = now;
     changedSincePlayerWalk = false;
