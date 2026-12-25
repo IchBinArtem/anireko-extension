@@ -21,6 +21,7 @@ extension/lib/progress.js
 extension/lib/recognition.js
 extension/lib/runtime-config.js
 extension/lib/trust.js
+extension/lib/usage-stats.js
 extension/lib/watch-command-journal.js
 extension/lib/watch-request-hash.js
 extension/lib/watch-write-barrier.js
