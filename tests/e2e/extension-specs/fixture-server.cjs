@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 let sessionUser = null;
-const fixturePort = Number(process.env.ANIREKO_EXTENSION_FIXTURE_PORT || 4178);
+const fixturePort = Number(process.env.ANIREKO_EXTENSION_FIXTURE_PORT || 4187);
 if (!Number.isInteger(fixturePort) || fixturePort < 1024 || fixturePort > 65535) {
   throw new Error('invalid_extension_fixture_port');
 }
@@ -139,7 +139,7 @@ const pages = {
   '/resume-missing-anime.html': ['text/html; charset=utf-8', `<!doctype html>
     <title>Волшебник ледяного клинка правит миром 2 — аниме</title>
     <main><h1>Волшебник ледяного клинка правит миром 2</h1></main>
-    <iframe src="http://localhost:4178/empty-player.html" width="800" height="450"></iframe>`],
+    <iframe src="http://localhost:4187/empty-player.html" width="800" height="450"></iframe>`],
   '/anime.html': ['text/html; charset=utf-8', `<!doctype html>
     <html lang="ru"><head>
       <meta charset="utf-8">
@@ -149,8 +149,8 @@ const pages = {
     </head><body>
       <main><h1>Расхититель гробниц аниме</h1></main>
       <ul class="b-translators__list"><li class="b-translator__item active">AniTime Voice</li></ul>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
-      <iframe id="hidden-player" src="http://localhost:4178/hidden-player.html" style="display:none"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
+      <iframe id="hidden-player" src="http://localhost:4187/hidden-player.html" style="display:none"></iframe>
     </body></html>`],
   '/ambiguous-anime.html': ['text/html; charset=utf-8', `<!doctype html>
     <html lang="ru"><head>
@@ -161,7 +161,7 @@ const pages = {
     </head><body>
       <main><h1>3000 лет практики ци аниме</h1></main>
       <ul class="b-translators__list"><li class="b-translator__item active">АниСтар</li></ul>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`],
   '/missing-catalog-anime.html': ['text/html; charset=utf-8', `<!doctype html>
     <html lang="ru"><head>
@@ -170,7 +170,7 @@ const pages = {
       <title>Совсем неизвестное аниме</title>
     </head><body>
       <main><h1>Совсем неизвестное аниме</h1></main>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`],
   '/player.html': ['text/html; charset=utf-8', `<!doctype html>
     <html><body>
@@ -205,7 +205,7 @@ const pages = {
           connectedCallback() {
             const root = this.attachShadow({ mode: 'open' });
             const frame = document.createElement('iframe');
-            frame.src = 'http://localhost:4178/shadow-player.html';
+            frame.src = 'http://localhost:4187/shadow-player.html';
             frame.width = 800; frame.height = 450;
             root.appendChild(frame);
           }
@@ -231,7 +231,7 @@ const pages = {
     </head><body>
       <main><h1>Расхититель гробниц аниме</h1></main>
       <button class="display-flex" id="unrelated-action">Показать описание</button>
-      <iframe id="opaque-player" src="http://localhost:4178/empty-player.html" width="800" height="450"></iframe>
+      <iframe id="opaque-player" src="http://localhost:4187/empty-player.html" width="800" height="450"></iframe>
     </body></html>`],
   '/empty-player.html': ['text/html; charset=utf-8', `<!doctype html>
     <html><body><div id="proprietary-player">
@@ -245,7 +245,7 @@ const pages = {
       <title>Расхититель гробниц — аниме</title>
     </head><body>
       <main><h1>Расхититель гробниц аниме</h1></main>
-      <iframe id="click-player" src="http://localhost:4178/click-player.html" width="800" height="450"></iframe>
+      <iframe id="click-player" src="http://localhost:4187/click-player.html" width="800" height="450"></iframe>
     </body></html>`],
   '/click-player.html': ['text/html; charset=utf-8', `<!doctype html>
     <html><body><div id="provider-player">
@@ -268,7 +268,7 @@ const pages = {
       <title>Совсем неизвестное аниме</title>
     </head><body>
       <main><h1>Совсем неизвестное аниме</h1></main>
-      <iframe id="opaque-player" src="http://localhost:4178/empty-player.html" width="800" height="450"></iframe>
+      <iframe id="opaque-player" src="http://localhost:4187/empty-player.html" width="800" height="450"></iframe>
     </body></html>`],
   '/shell-player.html?episode=6&translations=false': ['text/html; charset=utf-8', `<!doctype html>
     <html><body><div id="proprietary-player">video starts only after user interaction</div></body></html>`],
@@ -280,7 +280,7 @@ const pages = {
       <title>Расхититель гробниц — аниме</title>
     </head><body>
       <main><h1>Расхититель гробниц аниме</h1></main>
-      <iframe id="movie-player" src="http://localhost:4178/movie-player.html" width="800" height="450"></iframe>
+      <iframe id="movie-player" src="http://localhost:4187/movie-player.html" width="800" height="450"></iframe>
     </body></html>`],
   '/movie-player.html': ['text/html; charset=utf-8', `<!doctype html>
     <html><body>
@@ -307,8 +307,8 @@ pages['/url-metadata-anime.html'] = [
       '<div class="selectors"><div class="select-control"><div class="css-singleValue">Озвучка AniDUB (10 эп.)</div><input role="combobox" aria-expanded="false"></div></div>'
     )
     .replace(
-      'src="http://localhost:4178/player.html"',
-      'src="http://localhost:4178/url-player.html?episode=8&amp;translations=false"'
+      'src="http://localhost:4187/player.html"',
+      'src="http://localhost:4187/url-player.html?episode=8&amp;translations=false"'
     ),
 ];
 
@@ -316,8 +316,8 @@ pages['/shell-anime.html'] = [
   pages['/anime.html'][0],
   pages['/anime.html'][1]
     .replace(
-      'src="http://localhost:4178/player.html"',
-      'src="http://localhost:4178/shell-player.html?episode=6&amp;translations=false"'
+      'src="http://localhost:4187/player.html"',
+      'src="http://localhost:4187/shell-player.html?episode=6&amp;translations=false"'
     ),
 ];
 
@@ -325,8 +325,8 @@ pages['/shell-terminal-anime.html'] = [
   pages['/anime.html'][0],
   pages['/anime.html'][1]
     .replace(
-      'src="http://localhost:4178/player.html"',
-      'src="http://localhost:4178/shell-player.html?episode=12&amp;translations=false"'
+      'src="http://localhost:4187/player.html"',
+      'src="http://localhost:4187/shell-player.html?episode=12&amp;translations=false"'
     ),
 ];
 
@@ -346,7 +346,7 @@ pages['/ambiguous-anime.html'] = [
       <title>Одинаковое имя — аниме</title>
     </head><body>
       <main><h1>Одинаковое имя аниме</h1></main>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`,
 ];
 
@@ -360,7 +360,7 @@ pages['/hyphen-title-anime.html'] = [
       <title>Мое анти-божественное оружие — аниме</title>
     </head><body>
       <main><h1>Мое анти-божественное оружие</h1></main>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`,
 ];
 
@@ -374,7 +374,7 @@ pages['/bookworm-season-4.html'] = [
       <title>Власть книжного червя 4 сезон — аниме</title>
     </head><body>
       <main><h1>Власть книжного червя 4 сезон</h1></main>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`,
 ];
 
@@ -390,7 +390,7 @@ pages['/site-brand-before-episode.html'] = [
     </head><body>
       <header><h1>Hentaimama</h1><h1>Hentaimama</h1></header>
       <div id="info"><h1 class="epih1">Saimin Jutsu 2 - Episode 1</h1></div>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`,
 ];
 
@@ -407,7 +407,7 @@ pages['/primary-title-with-decoy-episode.html'] = [
     </head><body>
       <main><h1>Saimin Jutsu The Animation</h1></main>
       <aside><h1>Jitaku Keibiin 2 - Episode 3</h1></aside>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`,
 ];
 
@@ -419,7 +419,7 @@ pages['/secondary-episode-only.html'] = [
       <meta name="description" content="Watch anime online">
     </head><body>
       <aside><h1>Jitaku Keibiin 2 - Episode 3</h1></aside>
-      <iframe id="main-player" src="http://localhost:4178/player.html" width="800" height="450"></iframe>
+      <iframe id="main-player" src="http://localhost:4187/player.html" width="800" height="450"></iframe>
     </body></html>`,
 ];
 
@@ -429,15 +429,15 @@ pages['/nested-anime.html'] = [
   pages['/anime.html'][0],
   pages['/anime.html'][1]
     .replace(
-      'src="http://localhost:4178/player.html"',
-      'src="http://localhost:4178/iframeCVH.html?episode=2"'
+      'src="http://localhost:4187/player.html"',
+      'src="http://localhost:4187/iframeCVH.html?episode=2"'
     )
     .replace('id="main-player"', 'id="outer-player"')
     .replace(/\s*<iframe id="hidden-player"[\s\S]*?<\/iframe>/u, ''),
 ];
 pages['/iframeCVH.html?episode=2'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
-    <iframe id="nested-video-frame" src="http://127.0.0.1:4178/nested-video.html" width="800" height="450"></iframe>
+    <iframe id="nested-video-frame" src="http://127.0.0.1:4187/nested-video.html" width="800" height="450"></iframe>
   </body></html>`];
 pages['/nested-video.html'] = ['text/html; charset=utf-8', `<!doctype html>
   <html><body>
@@ -453,7 +453,7 @@ pages['/nested-replacement.html'] = pages['/nested-video.html'];
 pages['/kodik-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
-    '<iframe id="outer-player" src="http://localhost:4178/iframeCVH.html?episode=2" width="800" height="450"></iframe>',
+    '<iframe id="outer-player" src="http://localhost:4187/iframeCVH.html?episode=2" width="800" height="450"></iframe>',
     '<div id="player_kodik"><iframe id="outer-player" src="/kodik-wrapper.html" width="800" height="450"></iframe></div>'
   ),
 ];
@@ -472,7 +472,7 @@ pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
       }
       if (fixtureMode !== 'held' && fixtureMode !== 'early') {
         if (fixtureMode === 'direct') mount.id = 'player_kodik';
-        mount.innerHTML = '<iframe id="nested-video-frame" src="http://127.0.0.1:4178/kodik-video.html" width="800" height="450"></iframe>';
+        mount.innerHTML = '<iframe id="nested-video-frame" src="http://127.0.0.1:4187/kodik-video.html" width="800" height="450"></iframe>';
       }
       if (!fixtureMode) {
         window.addEventListener('message', (event) => {
@@ -484,14 +484,14 @@ pages['/kodik-wrapper.html'] = ['text/html; charset=utf-8', `<!doctype html>
     </script>
   </body></html>`];
 pages['/kodik-branch.html'] = ['text/html; charset=utf-8', `<!doctype html>
-  <iframe id="leaf" src="http://127.0.0.1:4178/kodik-video.html" width="780" height="420"></iframe>`];
+  <iframe id="leaf" src="http://127.0.0.1:4187/kodik-video.html" width="780" height="420"></iframe>`];
 pages['/kodik-video.html'] = [
   pages['/nested-video.html'][0],
   pages['/nested-video.html'][1].replace('</body>', `<script>
     const video = document.querySelector('video');
     video.addEventListener('playing', () => {
       if (video.dataset.kodikManualRelay === 'true') return;
-      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 7 } }, 'http://127.0.0.2:4178');
+      parent.postMessage({ key: 'kodik_player_current_episode', value: { episode: 7 } }, 'http://127.0.0.2:4187');
     });
   </script></body>`),
 ];
@@ -499,8 +499,8 @@ pages['/kodik-preview.html'] = pages['/kodik-video.html'];
 pages['/lazy-nested-anime.html'] = [
   pages['/nested-anime.html'][0],
   pages['/nested-anime.html'][1].replace(
-    'src="http://localhost:4178/iframeCVH.html?episode=2"',
-    'src="http://localhost:4178/lazy-iframeCVH.html?episode=2"'
+    'src="http://localhost:4187/iframeCVH.html?episode=2"',
+    'src="http://localhost:4187/lazy-iframeCVH.html?episode=2"'
   ),
 ];
 pages['/lazy-iframeCVH.html?episode=2'] = ['text/html; charset=utf-8', `<!doctype html>
@@ -510,7 +510,7 @@ pages['/lazy-iframeCVH.html?episode=2'] = ['text/html; charset=utf-8', `<!doctyp
       setTimeout(() => {
         const frame = document.createElement('iframe');
         frame.id = 'nested-video-frame';
-        frame.src = 'http://127.0.0.1:4178/nested-video.html';
+        frame.src = 'http://127.0.0.1:4187/nested-video.html';
         frame.width = 800; frame.height = 450;
         document.getElementById('mount').appendChild(frame);
       }, 10500);
@@ -1119,32 +1119,38 @@ const server = http.createServer((request, response) => {
     'content-type': contentType,
     'cache-control': 'no-store',
   });
-  response.end(typeof body === 'string' ? body.replaceAll(':4178', `:${fixturePort}`) : body);
+  response.end(typeof body === 'string' ? body.replaceAll(':4187', `:${fixturePort}`) : body);
 });
 
-function startFixtureServer() {
-  if (server.listening) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const onError = (error) => {
-      server.off('listening', onListening);
-      reject(error);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(fixturePort, '0.0.0.0');
-  });
+// The page, its player and a site nobody has seen yet live on different loopback
+// addresses. Listening only there keeps the pages off the network and Windows
+// from asking about it.
+const listeners = ['127.0.0.1', '127.0.0.2', '127.0.0.3'].map((host, index) =>
+  [index ? http.createServer(server.listeners('request')[0]) : server, host]);
+
+async function startFixtureServer() {
+  try {
+    for (const [listener, host] of listeners) {
+      if (listener.listening) continue;
+      await new Promise((resolve, reject) => {
+        listener.once('error', reject);
+        listener.listen(fixturePort, host, () => {
+          listener.off('error', reject);
+          resolve();
+        });
+      });
+    }
+  } catch (error) {
+    await stopFixtureServer();
+    throw error;
+  }
 }
 
-function stopFixtureServer() {
-  if (!server.listening) return Promise.resolve();
-  return new Promise((resolve) => {
-    server.close(resolve);
-    server.closeAllConnections();
-  });
+async function stopFixtureServer() {
+  await Promise.all(listeners.filter(([listener]) => listener.listening).map(([listener]) => new Promise((resolve) => {
+    listener.close(resolve);
+    listener.closeAllConnections();
+  })));
 }
 
 if (require.main === module) {

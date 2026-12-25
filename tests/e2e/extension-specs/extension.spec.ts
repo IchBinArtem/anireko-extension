@@ -6,7 +6,7 @@ import path from 'node:path';
 const sourceExtensionPath = process.env.ANIREKO_EXTENSION_TEST_SOURCE
   ? path.resolve(process.env.ANIREKO_EXTENSION_TEST_SOURCE)
   : path.resolve(__dirname, '../../../extension');
-const fixturePort = Number(process.env.ANIREKO_EXTENSION_FIXTURE_PORT || 4178);
+const fixturePort = Number(process.env.ANIREKO_EXTENSION_FIXTURE_PORT || 4187);
 const apiBase = `http://127.0.0.1:${fixturePort}`;
 const siteBase = `http://127.0.0.2:${fixturePort}`;
 const playerBase = `http://localhost:${fixturePort}`;
