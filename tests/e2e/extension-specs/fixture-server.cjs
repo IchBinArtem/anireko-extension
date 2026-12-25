@@ -1122,9 +1122,11 @@ const server = http.createServer((request, response) => {
   response.end(typeof body === 'string' ? body.replaceAll(':4187', `:${fixturePort}`) : body);
 });
 
-// The page and its player live on different loopback addresses. Listening only
-// there keeps the pages off the network and Windows from asking about it.
-const listeners = [[server, '127.0.0.1'], [http.createServer(server.listeners('request')[0]), '127.0.0.2']];
+// The page, its player and a site nobody has seen yet live on different loopback
+// addresses. Listening only there keeps the pages off the network and Windows
+// from asking about it.
+const listeners = ['127.0.0.1', '127.0.0.2', '127.0.0.3'].map((host, index) =>
+  [index ? http.createServer(server.listeners('request')[0]) : server, host]);
 
 async function startFixtureServer() {
   try {
