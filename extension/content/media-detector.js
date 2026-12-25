@@ -123,9 +123,13 @@
         font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; box-shadow: 0 12px 32px rgba(0, 0, 0, .35);
         opacity: 0; transform: translateY(8px); transition: opacity .2s ease, transform .2s ease; cursor: pointer; }
       .card.shown { opacity: 1; transform: none; }
-      .icon { grid-row: 1 / span 3; width: 30px; height: 30px; border-radius: 9px; background: rgba(124, 196, 255, .14);
+      .icon { grid-row: 1 / span 3; align-self: start; width: 30px; height: 30px; border-radius: 9px; background: rgba(124, 196, 255, .14);
         display: grid; place-items: center; color: #7cc4ff; font-size: 12px; }
       .card.watched .icon { background: rgba(78, 205, 196, .14); color: #4ecdc4; }
+      .card.finished { border-color: rgba(52, 211, 153, .5);
+        background: linear-gradient(rgba(52, 211, 153, .12), rgba(52, 211, 153, .12)), rgba(17, 24, 39, .96);
+        box-shadow: inset 4px 0 #34d399, 0 12px 32px rgba(0, 0, 0, .35); padding-left: 16px; }
+      .finish { grid-column: 2 / span 2; margin-top: 3px; color: #34d399; font-size: 12.5px; font-weight: 700; }
       .label { color: #8b95a7; font-size: 11px; }
       .main { grid-column: 2; font-weight: 700; font-size: 13.5px; font-variant-numeric: tabular-nums; }
       .badge { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: rgba(78, 205, 196, .14); color: #4ecdc4;
@@ -137,7 +141,7 @@
       button:hover { background: rgba(148, 163, 184, .16); color: #e8edf5; }
       @media (prefers-reduced-motion: reduce) { .card { transition: none; } }`;
     const card = document.createElement('div');
-    card.className = `card${hint.watched ? ' watched' : ''}`;
+    card.className = `card${hint.watched ? ' watched' : ''}${hint.finished ? ' finished' : ''}`;
     card.setAttribute('role', 'status');
     const icon = document.createElement('span');
     icon.className = 'icon';
@@ -182,6 +186,14 @@
       launch.textContent = t('resumeLastLaunch', [episode, clock(hint.lastLaunch.position),
         formatDate(hint.lastLaunch.at)].filter(Boolean).join(' · '));
       card.append(launch);
+    }
+    if (hint.finished) {
+      const { rewatch } = hint.finished;
+      const finish = document.createElement('span');
+      finish.className = 'finish';
+      finish.textContent = `${rewatch ? '↻' : '✓'} ${Number.isInteger(rewatch) ? t('watchRewatchingNumber', String(rewatch))
+        : t(rewatch ? 'watchRewatching' : 'watchPreviouslyCompleted')}`;
+      card.append(finish);
     }
     root.append(style, card);
     let timer = null;

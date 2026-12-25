@@ -272,10 +272,19 @@ a.taste-match[href]:hover { background: var(--surface-3); }
   margin-top: -8px; border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0;
 }
 #watch-completion {
-  justify-self: start; display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px;
-  border-radius: 999px; background: var(--success-soft); color: var(--success); font-size: 11.5px; font-weight: 650;
+  display: flex; align-items: center; gap: 10px; color: var(--success); font-size: 15px; font-weight: 700; line-height: 1.3;
 }
-#watch-completion::before { content: "✓"; font-size: 11px; }
+#watch-completion::before {
+  content: "✓"; display: grid; place-items: center; flex: none; width: 28px; height: 28px;
+  border-radius: 50%; background: var(--success); color: #06281c; font-size: 16px; font-weight: 800;
+}
+/* A finished title colors the whole card, including where you stopped. */
+#watch-cycle-card:has(#watch-completion:not(:empty)),
+#anime-fields:has(+ #watch-cycle-card:not([hidden]) #watch-completion:not(:empty)) {
+  padding-left: 16px; border-color: rgba(52, 211, 153, .5); box-shadow: inset 4px 0 var(--success);
+  background: linear-gradient(var(--success-soft), var(--success-soft)), var(--surface);
+}
+#watch-completion:not(:empty) ~ #watch-current { margin-left: 38px; color: var(--text); font-weight: 650; }
 #watch-completion:empty, #watch-current:empty, #watch-feedback:empty { display: none; }
 #watch-current, #watch-feedback { margin: 2px 0; color: var(--text-2); font-size: 12.5px; line-height: 1.45; }
 #watch-actions { display: flex; flex-wrap: wrap; gap: 6px; }
