@@ -270,6 +270,15 @@ test('a postponed walk is skipped when another walk already saw the change', () 
   assert.equal(page.advance(60_000).walks, 0);
 });
 
+test('a fresh walk without a player stops frame polling at once', () => {
+  const page = quietPage([shadow([media()])]);
+  page.change([{}]);
+  page.change([{}], [frameRecord]);
+  assert.equal(page.polls(), true); // postponed, not decided yet
+  page.input('change');
+  assert.equal(page.polls(), false);
+});
+
 test('a clock set back does not stop the search', () => {
   const page = quietPage([{}]);
   page.change();

@@ -1352,7 +1352,7 @@
     const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle(), onPageChange)
       : Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
     // The answer is not known until the postponed walk, so keep things as they are.
-    pollingUndecided = !shouldPoll && playerWalkTimer !== null;
+    pollingUndecided = !shouldPoll && changedSincePlayerWalk && playerWalkTimer !== null;
     if (pollingUndecided) return;
     if (!frameVisibilityTimer && shouldPoll) {
       frameVisibilityTimer = setInterval(reportFrameVisibility, 5000);
