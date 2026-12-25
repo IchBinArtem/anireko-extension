@@ -4560,6 +4560,40 @@ for (const scenario of [
   });
 }
 
+test('a candidate offered through an alternative title can be bound although the main title search misses it', async () => {
+  const title = 'Богиня благословляет этот прекрасный мир 3';
+  const first = { id: 17940, title: 'Этот замечательный мир!', subtitle: 'Kono Subarashii Sekai ni Shukufuku wo!', year: 2016 };
+  const third = { id: 17944, title: 'Этот замечательный мир! 3', subtitle: 'Kono Subarashii Sekai ni Shukufuku wo! 3', year: 2024 };
+  const rows = { [title]: [first], [first.subtitle]: [first, third], [third.subtitle]: [third] };
+  const { context, storage } = loadServiceWorker({ fetchImpl: async (url) => ({
+    ok: true, status: 200, json: async () => ({ data: rows[new URL(url).searchParams.get('q')] || [] }),
+  }) });
+  const match = await context.resolveAnimeMatch(title, { alternativeTitles: [third.subtitle, first.subtitle] });
+  assert.equal(match.status, 'ambiguous');
+  assert.deepEqual(Array.from(match.candidates, candidate => candidate.animeId).sort(), [17940, 17944]);
+  vm.runInContext(`stateByTab['5'] = ${JSON.stringify({ recognition: { title }, match })}`, context);
+
+  const unknown = await context.bindPopupAnime({ tabId: 5, animeId: 99999, query: title });
+  assert.equal(unknown.payload.error, 'candidate_not_confirmed');
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: third.id, query: title });
+  assert.equal(bound.ok, true);
+  assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), third.id);
+  const again = await context.resolveAnimeMatch(title, { alternativeTitles: [third.subtitle, first.subtitle] });
+  assert.equal(again.animeId, third.id);
+  assert.equal(again.manual, true);
+});
+
+test('candidates left from another recognized title cannot be bound without a fresh search', async () => {
+  const { context } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'Current title' }, match: {
+    status: 'ambiguous', query: 'Previous title', candidates: [{ animeId: 7, title: 'Previous title' }] } }`, context);
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Current title' });
+  assert.equal(bound.payload.error, 'candidate_not_confirmed');
+});
+
 test('unique lexical primary needs no alternative probes even when fallback names are available', async () => {
   const queries = [];
   const { context } = loadServiceWorker({ fetchImpl: async url => {

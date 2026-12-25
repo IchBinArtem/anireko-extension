@@ -4941,12 +4941,18 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
-  let candidate;
-  try {
-    candidate = (await searchTitleCandidates(query))
-      .find((item) => item.animeId === animeId);
-  } catch {
-    return { ok: false, status: 503, payload: { error: 'search_unavailable' } };
+  // Offered candidates may come from an alternative page title, so searching
+  // the main title again cannot be required to confirm them.
+  let candidate = state.match?.status === 'ambiguous' && state.match.query === recognizedTitle
+    ? state.match.candidates?.find((item) => item.animeId === animeId)
+    : null;
+  if (!candidate) {
+    try {
+      candidate = (await searchTitleCandidates(query))
+        .find((item) => item.animeId === animeId);
+    } catch {
+      return { ok: false, status: 503, payload: { error: 'search_unavailable' } };
+    }
   }
   if (!candidate) {
     return { ok: false, status: 409, payload: { error: 'candidate_not_confirmed' } };
