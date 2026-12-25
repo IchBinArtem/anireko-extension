@@ -4560,6 +4560,154 @@ for (const scenario of [
   });
 }
 
+test('a candidate offered through an alternative title can be bound although the main title search misses it', async () => {
+  const title = 'Богиня благословляет этот прекрасный мир 3';
+  const first = { id: 17940, title: 'Этот замечательный мир!', subtitle: 'Kono Subarashii Sekai ni Shukufuku wo!', year: 2016 };
+  const third = { id: 17944, title: 'Этот замечательный мир! 3', subtitle: 'Kono Subarashii Sekai ni Shukufuku wo! 3', year: 2024 };
+  const rows = { [title]: [first], [first.subtitle]: [first, third], [third.subtitle]: [third] };
+  const { context, storage } = loadServiceWorker({ fetchImpl: async (url) => ({
+    ok: true, status: 200, json: async () => ({ data: rows[new URL(url).searchParams.get('q')] || [] }),
+  }) });
+  const match = await context.resolveAnimeMatch(title, { alternativeTitles: [third.subtitle, first.subtitle] });
+  assert.equal(match.status, 'ambiguous');
+  assert.deepEqual(Array.from(match.candidates, candidate => candidate.animeId).sort(), [17940, 17944]);
+  vm.runInContext(`stateByTab['5'] = ${JSON.stringify({ recognition: { title }, match })}`, context);
+
+  const unknown = await context.bindPopupAnime({ tabId: 5, animeId: 99999, query: title });
+  assert.equal(unknown.payload.error, 'candidate_not_confirmed');
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: third.id, query: title });
+  assert.equal(bound.ok, true);
+  assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), third.id);
+  const again = await context.resolveAnimeMatch(title, { alternativeTitles: [third.subtitle, first.subtitle] });
+  assert.equal(again.animeId, third.id);
+  assert.equal(again.manual, true);
+});
+
+test('candidates left from another recognized title cannot be bound without a fresh search', async () => {
+  const { context } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'Current title' }, match: {
+    status: 'ambiguous', query: 'Previous title', candidates: [{ animeId: 7, title: 'Previous title' }] } }`, context);
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Current title' });
+  assert.equal(bound.payload.error, 'candidate_not_confirmed');
+});
+
+test('an offered candidate survives a case-only change of the recognized title', async () => {
+  const { context } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'SAME TITLE' }, match: {
+    status: 'ambiguous', query: 'Same Title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+  assert.equal((await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same Title' })).ok, true);
+});
+
+for (const changeOnRead of [1, 2]) {
+  test(`a title change during tab check ${changeOnRead} stops the pending choice`, async () => {
+    const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async () => (
+      { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+    vm.runInContext(`stateByTab['5'] = { recognition: { title: 'First title' }, match: {
+      status: 'ambiguous', query: 'First title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+    let reads = 0;
+    chrome.tabs.get = async (id) => {
+      if (++reads === changeOnRead) {
+        vm.runInContext(`stateByTab['5'].recognition = { title: 'Second title' }`, context);
+      }
+      return { id };
+    };
+    const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'First title' });
+    assert.equal(bound.payload.error, 'recognition_state_changed');
+    assert.equal(vm.runInContext("stateByTab['5'].match.status", context), 'ambiguous');
+    assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+  });
+}
+
+test('a new page with the same title stops the pending choice', async () => {
+  const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  vm.runInContext(`stateByTab['5'] = { pageUrl: 'https://anime.example/a', recognition: { title: 'Same title' },
+    match: { status: 'ambiguous', query: 'Same title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+  let reads = 0;
+  chrome.tabs.get = async (id) => {
+    if (++reads === 2) {
+      vm.runInContext(`Object.assign(stateByTab['5'], { pageUrl: 'https://anime.example/b',
+        match: { status: 'ok', query: 'Same title', animeId: 8, exact: true } })`, context);
+    }
+    return { id };
+  };
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same title', title: 'Same title' });
+  assert.equal(bound.payload.error, 'recognition_state_changed');
+  assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), 8);
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+});
+
+test('a choice made for the title shown in the popup is not applied to the next title', async () => {
+  const { context, storage } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [{ id: 7, title: 'First title' }] }) }) });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'First title' }, match: {
+    status: 'ambiguous', query: 'First title', candidates: [{ animeId: 7, title: 'First title' }] } }`, context);
+  const pending = context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'First title', title: 'First title' });
+  vm.runInContext(`stateByTab['5'].recognition = { title: 'Second title' }`, context);
+  assert.equal((await pending).payload.error, 'recognition_state_changed');
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+});
+
+for (const [name, readsBefore, latest, expected] of [
+  ['alternative titles arriving before the candidate check keep the choice', 1, { url: 'https://anime.example/a', title: 'Same title', alternativeTitles: ['Late'] }, true],
+  ['late alternative titles keep the choice', 2, { url: 'https://anime.example/a', title: 'Same title', alternativeTitles: ['Late'] }, true],
+  ['a same-title page opened right after the click cancels it', 0, { url: 'https://anime.example/b', title: 'Same title' }, false],
+]) {
+  test(name, async () => {
+    const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async () => (
+      { ok: true, status: 200, json: async () => ({ data: expected ? [] : [{ id: 7, title: 'Same title' }] }) }) });
+    vm.runInContext(`stateByTab['5'] = { pageUrl: 'https://anime.example/a',
+      recognition: { url: 'https://anime.example/a', title: 'Same title' },
+      match: { status: 'ambiguous', query: 'Same title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+    const arrive = () => vm.runInContext(`{ const latest = ${JSON.stringify(latest)};
+      latestRecognitionByTab.set('5', latest);
+      stateByTab['5'].match = null; // captureRecognitionReceipt revokes the old mapping
+      if (latest.url !== stateByTab['5'].pageUrl) Object.assign(stateByTab['5'], { pageUrl: latest.url,
+        recognition: latest, match: { status: 'ok', query: latest.title, animeId: 8, exact: true } }); }`, context);
+    let reads = 0;
+    chrome.tabs.get = async (id) => { if (++reads === readsBefore) arrive(); return { id }; };
+    if (!readsBefore) {
+      const get = storage.local.get;
+      let first = true;
+      storage.local.get = async (...args) => {
+        if (first) { first = false; arrive(); }
+        return get.apply(storage.local, args);
+      };
+    }
+    const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same title', title: 'Same title' });
+    assert.equal(bound.ok, expected);
+    const saved = (await storage.local.get('manual-match-bindings'))['manual-match-bindings'];
+    assert.equal(Boolean(saved), expected);
+    assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), expected ? 7 : 8);
+  });
+}
+
+test('a click during renewed matching uses the candidates of that matching', async () => {
+  const { context } = loadServiceWorker({ fetchImpl: async (url) => ({ ok: true, status: 200, json: async () => ({
+    data: new URL(url).searchParams.get('q') === 'Alias' ? [{ id: 7, title: 'Catalog A' }, { id: 9, title: 'Catalog B' }] : [],
+  }) }) });
+  vm.runInContext(`stateByTab['5'] = { match: null,
+    recognition: { title: 'Same title', alternativeTitles: ['Alias'] } }`, context);
+  assert.equal((await context.bindPopupAnime({ tabId: 5, animeId: 8, query: 'Same title' })).ok, false);
+  assert.equal((await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same title' })).ok, true);
+});
+
+test('a choice from an earlier page with the same title is rejected', async () => {
+  const { context, storage } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [{ id: 7, title: 'Same title' }] }) }) });
+  vm.runInContext(`stateByTab['5'] = { pageUrl: 'https://anime.example/b', recognition: { title: 'Same title' },
+    match: { status: 'ok', query: 'Same title', animeId: 8, exact: true } }`, context);
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same title',
+    title: 'Same title', pageUrl: 'https://anime.example/a' });
+  assert.equal(bound.payload.error, 'recognition_state_changed');
+  assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), 8);
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+});
+
 test('unique lexical primary needs no alternative probes even when fallback names are available', async () => {
   const queries = [];
   const { context } = loadServiceWorker({ fetchImpl: async url => {

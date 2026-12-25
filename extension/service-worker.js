@@ -5114,24 +5114,38 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
     || query.length < 2 || query.length > 180) {
     return { ok: false, status: 400, payload: { error: 'invalid_binding' } };
   }
-  if (!await privacyConsentAccepted()) {
-    return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
-  }
   const state = await popupTabState(tabId, writeBinding);
   const recognizedTitle = String(state?.recognition?.title || '').trim();
   const wanted = titleSearchKey(recognizedTitle);
-  if (!state || !wanted) {
+  // The popup names the page it showed: the tab may have moved on since.
+  if (!state || !wanted || (message.title !== undefined && titleSearchKey(message.title) !== wanted)
+    || (message.pageUrl !== undefined && message.pageUrl !== state.pageUrl)) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
+  }
+  const pageUrl = state.pageUrl;
+  const page = { documentId: state.topDocumentId, documentToken: state.navigationToken };
+  // Offered candidates may come from an alternative page title, so searching
+  // the main title again cannot be required to confirm them. Late aliases may clear the match.
+  let candidate = state.match?.status === 'ambiguous' && titleSearchKey(state.match.query) === wanted
+    ? state.match.candidates?.find((item) => item.animeId === animeId)
+    : null;
+  if (!await privacyConsentAccepted()) {
+    return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
   }
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
-  let candidate;
-  try {
-    candidate = (await searchTitleCandidates(query))
-      .find((item) => item.animeId === animeId);
-  } catch {
-    return { ok: false, status: 503, payload: { error: 'search_unavailable' } };
+  if (!candidate) {
+    try {
+      candidate = (await searchTitleCandidates(query))
+        .find((item) => item.animeId === animeId);
+      // Late aliases restart matching; join it instead of failing the choice.
+      candidate ||= (await resolveAnimeMatch(recognizedTitle, {
+        alternativeTitles: state.recognition?.alternativeTitles, writeBinding,
+      })).candidates?.find((item) => item.animeId === animeId);
+    } catch {
+      return { ok: false, status: 503, payload: { error: 'search_unavailable' } };
+    }
   }
   if (!candidate) {
     return { ok: false, status: 409, payload: { error: 'candidate_not_confirmed' } };
@@ -5139,8 +5153,21 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
+  // The tab can move to another page or title during any await; the choice
+  // belongs only to the one it was made for.
+  const pageChanged = () => {
+    const latest = latestRecognitionByTab.get(String(tabId));
+    // Late alternative titles on the same page must not cancel the choice.
+    const receipt = latestTopDocumentByTab.get(String(tabId));
+    return state.pageUrl !== pageUrl || (receipt && !sameTopDocument(receipt, page, pageUrl))
+      || titleSearchKey(state.recognition?.title) !== wanted
+      || Boolean(latest && (latest.url !== pageUrl || titleSearchKey(latest.title) !== wanted));
+  };
+  const changed = { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
+  if (pageChanged()) return changed;
   await saveManualMatchBinding(wanted, candidate, undefined, writeBinding);
   requireLocalWrite(writeBinding);
+  if (pageChanged()) return changed;
   state.match = {
     status: 'ok',
     query: recognizedTitle,
@@ -5152,8 +5179,11 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   const userKey = sessionIdentityKey(await currentSessionInfo(false, writeBinding));
   const freshTaste = await resolveTasteMatch(candidate.animeId, userKey, writeBinding);
   requireLocalWrite(writeBinding);
+  if (pageChanged()) return changed;
   state.taste = freshTaste;
-  if (await popupTabExists(tabId)) {
+  const tabExists = await popupTabExists(tabId);
+  if (pageChanged()) return changed;
+  if (tabExists) {
     await syncCurrentOrHistoryFromPopup(state, { confirmLegacyHistory: true }, writeBinding);
   }
   await persistPopupTabState(tabId, state, writeBinding);
