@@ -31,7 +31,7 @@ function fixture({ history = () => ({ previously_completed: true }), autoMark = 
     'sync-account': { id: 18, name: 'User' },
   });
   const icons = [];
-  const f = { local, icons, historyReads: 0, sessionUser };
+  const f = { local, icons, historyReads: 0, sessionUser, setIcon: async () => {} };
   const listener = { addListener() {} };
   const context = vm.createContext({
     console, URL, URLSearchParams, TextEncoder, AbortSignal, setTimeout, clearTimeout,
@@ -52,7 +52,7 @@ function fixture({ history = () => ({ previously_completed: true }), autoMark = 
       runtime: { id: 'x', getManifest: () => ({ version: '0' }), onMessage: listener },
       storage: { local, session: storageArea(), setAccessLevel: async () => {} },
       tabs: { onRemoved: listener, onActivated: listener, get: async id => ({ id }), sendMessage: async () => {} },
-      action: { setIcon: async value => { icons.push(value.imageData[16]); } },
+      action: { setIcon: async value => { await f.setIcon(); icons.push(value.imageData[16]); } },
       i18n: { getMessage: () => '' },
     },
   });
@@ -180,4 +180,112 @@ test('the page hint tells that the title is finished and which viewing is on', a
     assert.equal(hints[0].position, 93);
     assert.equal(JSON.stringify(hints[0].finished), JSON.stringify(expected));
   }
+});
+
+function hintFixture(options) {
+  const f = fixture(options);
+  f.messages = [];
+  f.prepare = async () => {
+    await f.local.set({ 'watch-history': { records: { recent: { animeId: 101, episode: 1, position: 93, duration: 1400,
+      lastWatchedAt: Date.now(), voice: 'AniStar' } } } });
+    const state = f.open(1, { topDocumentId: 'doc', pageUrl: 'https://anime.example/1' });
+    f.context.chrome.tabs.sendMessage = async (id, message) => {
+      f.messages.push(message);
+      return { ok: true, documentUrl: state.pageUrl, documentToken: state.navigationToken, resumeRoute: 0 };
+    };
+    return state;
+  };
+  f.hint = state => f.context.maybeSendResumeHint(1, state, f.context.captureLocalWrite(), f.check(state).catch(() => {}));
+  return f;
+}
+
+test('sign-out removes a finished hint built on a browser position and keeps that position', async () => {
+  const f = hintFixture();
+  const state = await f.prepare();
+  await f.hint(state);
+  const shown = f.messages.find(message => message.type === 'anireko-resume-hint');
+  assert.equal(shown.accountBacked, true);
+  assert.equal(shown.userId, 18);
+  f.context.noteSessionIdentity({ ok: true, status: 200, payload: { success: false } });
+  await f.settle();
+  const dismissed = f.messages.filter(message => message.type === 'anireko-dismiss-resume-hint');
+  assert.equal(dismissed.length, 1);
+  assert.equal(dismissed[0].userId, 18);
+  assert.equal(state.resumeAtOpen.position, 93);
+});
+
+test('a title changed while the account answers cancels the hint of the previous title', async () => {
+  let release;
+  const f = hintFixture({ history: () => new Promise(resolve => { release = () => resolve({ previously_completed: true }); }) });
+  const state = await f.prepare();
+  const pending = f.hint(state);
+  await f.settle();
+  state.match = { status: 'ok', animeId: 102, exact: true };
+  release();
+  await pending;
+  assert.equal(f.messages.some(message => message.type === 'anireko-resume-hint'), false);
+});
+
+test('the finished mark is not saved with the tab and needs a verified session', async () => {
+  const f = fixture();
+  const state = f.open(1);
+  await f.check(state);
+  await f.settle();
+  assert.equal(f.context.titleCompleted(state), true);
+  assert.equal(f.context.titleCompleted(structuredClone(state)), false, 'a restored tab state carries no mark');
+  vm.runInContext('sessionInfoCache = null', f.context);
+  assert.equal(f.context.titleCompleted(state), false);
+});
+
+test('turning sync off removes the check from the icon', async () => {
+  const f = fixture();
+  await f.check(f.open(1));
+  await f.settle();
+  assert.equal(f.icons.at(-1), 'recognized:completed');
+  const reply = await f.context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'disable-sync',
+    expectedRevision: vm.runInContext('localWriteRevision', f.context) });
+  assert.equal(reply.ok, true);
+  await f.settle();
+  assert.equal(f.icons.at(-1), 'recognized:idle');
+});
+
+test('a slow answer does not replace a newer snapshot saved meanwhile', async () => {
+  let release;
+  const f = fixture({ history: () => new Promise(resolve => { release = () => resolve({ previously_completed: false }); }) });
+  const state = f.open(1);
+  const pending = f.check(state);
+  await f.settle();
+  await f.context.savePopupHistory(f.context.captureLocalWrite(), 18, 101, snapshot(18, 101, { previously_completed: true }));
+  release();
+  await pending;
+  await f.settle();
+  assert.equal(f.local.data['popup-history:18:101'].snapshot.previously_completed, true);
+  assert.equal(f.icons.at(-1), 'recognized:completed');
+});
+
+test('navigation in another tab does not lose the answer for this page', async () => {
+  let release;
+  const f = fixture({ history: () => new Promise(resolve => { release = () => resolve({ previously_completed: true }); }) });
+  const pending = f.check(f.open(1));
+  await f.settle();
+  f.context.invalidateWatchController();
+  release();
+  await pending;
+  await f.settle();
+  assert.equal(f.icons.at(-1), 'recognized:completed');
+});
+
+test('a state change during a slow setIcon is drawn last', async () => {
+  const f = fixture();
+  const state = f.open(1);
+  await f.settle();
+  let release;
+  f.setIcon = () => new Promise(resolve => { release = resolve; });
+  const first = f.context.updateActionIcon(1, { ...state, player: { playing: true } });
+  await f.settle();
+  const second = f.context.updateActionIcon(1, state);
+  f.setIcon = async () => {};
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(f.icons, ['recognized:idle', 'recognized:playing', 'recognized:idle']);
 });

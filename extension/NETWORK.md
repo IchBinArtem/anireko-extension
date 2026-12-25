@@ -15,8 +15,10 @@ least 24 hours old refresh in the background. The journal's authoritative histor
 read after a write also updates the saved popup snapshot. Playback can reuse
 that same snapshot for up to 24 hours within the existing account and document
 guards. With account sync on, a confirmed title without a fresh snapshot causes one
-history GET per opened page. It only decides whether the toolbar icon and the page
-hint show the green "finished" state, and its result fills the same snapshot. The command receipt is historical, so it cannot replace the readback.
+history GET per opened page, and one more if sync or the account changes there. It decides whether the toolbar icon and the page
+hint show the green "finished" state, and fills the same
+snapshot that the popup and playback reuse. A sign-out made outside the extension is
+noticed at the next session check. The command receipt is historical, so it cannot replace the readback.
 Account, history and resume render in order. When a navigation interrupts the
 refresh after an acknowledged progress POST, the popup can finish the
 account-bound history GET described below. Unknown adopted history still suppresses resume.

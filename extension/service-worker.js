@@ -260,7 +260,10 @@ function noteSessionIdentity(result) {
 
 function dismissForeignResumeHints(userKey, binding, expectedSession = userKey) {
   const dismissed = new Set();
-  const foreign = hint => Boolean(hint?.userId && userKey !== 'user:' + hint.userId);
+  // A browser position keeps its place in the popup, but a page hint that also
+  // says "finished" belongs to the account.
+  const hintOwner = hint => hint?.userId ?? hint?.finishedUserId;
+  const foreign = hint => Boolean(hintOwner(hint) && userKey !== 'user:' + hintOwner(hint));
   async function scrubPersistedHint(key, tabId) {
     const read = { changed: false };
     resumeScrubReads.set(key, read);
@@ -285,13 +288,15 @@ function dismissForeignResumeHints(userKey, binding, expectedSession = userKey) 
   function dismiss(tabId, state) {
     const hint = state?.resumeAtOpen;
     if (!foreign(hint)) return;
-    delete state.resumeAtOpen;
+    const userId = hintOwner(hint);
+    if (hint.userId) delete state.resumeAtOpen;
+    else delete hint.finishedUserId;
     if (!hint.navigationToken) return;
-    const key = JSON.stringify([tabId, hint.navigationToken, hint.userId]);
+    const key = JSON.stringify([tabId, hint.navigationToken, userId]);
     if (dismissed.has(key)) return;
     dismissed.add(key);
     chrome.tabs.sendMessage(Number(tabId), { type: 'anireko-dismiss-resume-hint',
-      documentToken: hint.navigationToken, userId: hint.userId }, { frameId: 0 }).catch(() => {});
+      documentToken: hint.navigationToken, userId }, { frameId: 0 }).catch(() => {});
   }
 
   for (const [tabId, state] of Object.entries(stateByTab)) dismiss(tabId, state);
@@ -1058,13 +1063,17 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
       || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
       || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
       || current.navigationToken !== token || watchingPlayer(current.player) || current.hintCancelledToken === token
+      || !confirmedAnimeMatch(current.match) || Number(current.match.animeId) !== animeId
       || (best.source !== 'browser' && !accountStillCurrent())) return;
-    await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token, accountBacked: best.source !== 'browser',
-      userId: current.resumeAtOpen.userId, resumeRoute: reply.resumeRoute,
+    const finished = titleCheck && titleCompleted(current) ? titleCompletions.get(current) : null;
+    if (finished && !current.resumeAtOpen.userId) current.resumeAtOpen.finishedUserId = finished.userId;
+    await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
+      accountBacked: best.source !== 'browser' || Boolean(finished),
+      userId: current.resumeAtOpen.userId ?? finished?.userId ?? null, resumeRoute: reply.resumeRoute,
       title: String(current.match.title || '').slice(0, 180), episode: best.episode,
       position: Math.round(best.position), voice: best.voice ? String(best.voice).slice(0, 80) : null,
       watched, at: best.at > 0 ? best.at : null,
-      finished: titleCheck && titleCompleted(current) ? { rewatch: current.titleCompletion.rewatch } : null,
+      finished: finished ? { rewatch: finished.rewatch } : null,
       lastLaunch: lastLaunch && { episode: lastLaunch.episode, position: lastLaunch.position, at: lastLaunch.at },
     }, { frameId: 0 });
   } catch { /* the page went away or has no detector */ }
@@ -1075,6 +1084,8 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
 // finished the title on this page. One small read per page; the same 24-hour
 // snapshot cache serves the popup.
 const titleCompletionChecks = new WeakMap();
+// Memory only: a restarted worker checks the account again before it draws.
+let titleCompletions = new WeakMap();
 
 function snapshotTitleCompleted(snapshot) {
   return (snapshot.watchlist_completed ?? snapshot.previously_completed) === true
@@ -1091,10 +1102,10 @@ function snapshotRewatch(snapshot) {
 }
 
 function titleCompleted(state) {
-  const known = state?.titleCompletion;
+  const known = titleCompletions.get(state);
   return known?.completed === true && confirmedAnimeMatch(state.match)
     && Number(state.match.animeId) === known.animeId
-    && (!sessionInfoCache || sessionIdentityKey(sessionInfoCache) === `user:${known.userId}`);
+    && sessionIdentityKey(sessionInfoCache) === `user:${known.userId}`;
 }
 
 function refreshActionIcons() {
@@ -1108,7 +1119,7 @@ function publishTitleCompletion(userId, animeId, snapshot) {
   const rewatch = snapshotRewatch(snapshot);
   for (const [tabId, state] of Object.entries(stateByTab)) {
     if (!confirmedAnimeMatch(state.match) || Number(state.match.animeId) !== animeId) continue;
-    state.titleCompletion = { userId, animeId, completed, rewatch };
+    titleCompletions.set(state, { userId, animeId, completed, rewatch });
     updateActionIcon(Number(tabId), state).catch(() => {});
   }
 }
@@ -1135,10 +1146,21 @@ async function checkTitleCompletion(state, writeBinding) {
   const revision = watchRefreshRevision;
   const response = await requestAuthenticatedWatchHistory(writeBinding, { anime_id: animeId, expected_user_id: userId });
   requireLocalWrite(writeBinding);
-  // A command that finished meanwhile owns a newer snapshot.
-  if (response?.ok !== true || response.status !== 200 || generation !== watchControllerGeneration
+  if (response?.ok !== true || response.status !== 200
     || !validWatchHistorySnapshot(response.payload, userId, animeId)
     || !watchRefreshCurrent(revision, userId, animeId, response.payload.effective_anime_id)) return;
+  // The popup or a finished command may have saved a newer snapshot meanwhile.
+  const latest = (await chrome.storage.local.get(key))[key];
+  requireLocalWrite(writeBinding);
+  if (latest?.fetchedAt !== saved?.fetchedAt && validWatchHistorySnapshot(latest?.snapshot, userId, animeId)) {
+    publishTitleCompletion(userId, animeId, latest.snapshot);
+    return;
+  }
+  // Another tab's navigation retires cache writes, not the answer for this page.
+  if (generation !== watchControllerGeneration) {
+    publishTitleCompletion(userId, animeId, response.payload);
+    return;
+  }
   await savePopupHistory(writeBinding, userId, animeId, response.payload);
 }
 
@@ -4046,7 +4068,18 @@ function statusIcon(size, state) {
   return context.getImageData(0, 0, size, size);
 }
 
-async function updateActionIcon(tabId, state) {
+// setIcon is asynchronous: a later state must wait for the drawing in progress,
+// otherwise it is compared with an outdated key and lost.
+const actionIconWork = new Map();
+
+function updateActionIcon(tabId, state) {
+  const key = String(tabId);
+  const work = (actionIconWork.get(key) || Promise.resolve()).then(() => drawActionIcon(tabId, state));
+  actionIconWork.set(key, work);
+  return work.finally(() => { if (actionIconWork.get(key) === work) actionIconWork.delete(key); });
+}
+
+async function drawActionIcon(tabId, state) {
   const displayState = state.displayPlayer ? { ...state, player: state.displayPlayer } : state;
   const renderKey = actionIconRenderKey(displayState);
   const cacheKey = String(tabId);
@@ -4934,6 +4967,12 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   maybeScheduleDiagnostic(tabId, writeBinding).catch(() => {});
   const titleCheck = checkTitleCompletion(current, writeBinding).catch(() => {});
   maybeSendResumeHint(Number(tabId), current, writeBinding, titleCheck).catch(() => {});
+  // A restarted worker has not drawn this tab yet, but Chrome still shows its
+  // last icon. Let the saved answer arrive first so that the check does not blink.
+  if (!actionIconRenderKeyByTab.has(String(tabId))) {
+    await Promise.race([titleCheck, new Promise(resolve => setTimeout(resolve, 300))]);
+    if (stateByTab[tabId] !== current) return;
+  }
   await Promise.all([
     updateActionIcon(sender.tab.id, current),
     updateMatchBadge(sender.tab.id, current),
@@ -5554,7 +5593,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       });
       if (message.operation === 'disable-sync') {
         dismissForeignResumeHints('guest', captureLocalWrite(), sessionIdentityKey(sessionInfoCache));
-        for (const state of Object.values(stateByTab)) delete state.titleCompletion;
+      }
+      if (message.operation === 'disable-sync' || message.operation === 'decline-consent') {
+        titleCompletions = new WeakMap();
         refreshActionIcons();
       }
       return { ok: true, status: 200, payload: { localWriteRevision } };
