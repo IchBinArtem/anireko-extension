@@ -337,8 +337,10 @@ test('the end of the wait from an earlier visit does not settle a new attempt', 
   await context.testUsage.activity();
   await context.testUsage.page({ key: 'p', epoch: context.testUsage.epoch(), result: 'recognized', ms: 1 });
   assert.equal(await context.testUsage.press({ key: 'p', at: at + 10 }), true);
+  const old = { ...probe, iframes: [{ src: 'https://player.example/old' }] };
   for (const [observedAt, missing] of [[at - 1, 0], [at + 15_010, 1]]) {
-    await update({ type: 'player-deadline', url: page, probe, observedAt });
+    await update({ type: 'player-deadline', url: page, probe: missing ? probe : old, observedAt });
+    assert.equal(context.testTabs['7'].probe.iframes[0].src, probe.iframes[0].src);
     for (let i = 0; i < 30; i += 1) await new Promise(setImmediate);
     assert.equal(storage.local.data['usage-stats'].record.missing, missing);
   }
@@ -368,6 +370,41 @@ test('a page counts only while it is open, and nothing is noted without a collec
     assert.equal(storage.local.data['usage-stats']?.record?.not_found || 0, counted);
     if (!statsBase) assert.deepEqual(Object.keys(context.testTabs['7']).filter(key => key.startsWith('usage')), []);
   }
+});
+
+test('a second visit starts its own statistics', async () => {
+  const { context, storage } = loadWorker({ status: 200, statsBase: 'https://stats.example',
+    consent: { version: 1, acceptedAt: 1, diagnostics: true } });
+  storage.local.data['start-screen'] = { version: 1, acceptedAt: 1 };
+  delete context.testTabs['7'];
+  const settle = async () => { for (let i = 0; i < 30; i += 1) await new Promise(setImmediate); };
+  const totals = () => storage.local.data['usage-stats'].record;
+  await vm.runInContext('usageStats.activity()', context);
+  context.resolveAnimeMatch = async title => ({ status: 'ok', animeId: 1, query: title, searchIdentity: title });
+  const awaited = [];
+  context.chrome.tabs.sendMessage = async (id, message) => { awaited.push(message.type); };
+  const { receive, update } = topPage(context);
+  const at = Date.now() - 60_000;
+  const titled = observedAt => ({ type: 'recognition', url: page, title: 'Фрирен', alternativeTitles: [], observedAt });
+  const early = titled(at);
+  receive(early);
+  receive({ type: 'page-observed', url: 'https://site.example/other', probe, observedAt: at + 1000 });
+  receive({ type: 'page-observed', url: page, probe, observedAt: at + 2000 });
+  // The title of the first visit gets its turn only after the return.
+  await update(early);
+  await settle();
+  assert.equal(totals()?.recognized || 0, 0);
+  const own = titled(at + 2001);
+  receive(own);
+  context.testTabs['7'] = { pageUrl: page, probe, navigationToken: 'top-document-token', topDocumentId: 'top', documents: {},
+    pageNavigationAt: at + 2000, players: { 3: { position: 360, duration: 1200, observedAt: at + 500 } } };
+  await update(own);
+  await settle();
+  assert.equal(totals().recognized, 1);
+  // The player of the first visit does not answer for this one.
+  await update({ type: 'player-interaction', interactionKind: 'pointer', observedAt: at + 3000 }, page);
+  await settle();
+  assert.deepEqual([totals().found_ms.join(), awaited.includes('anireko-await-player')], ['0,0,0,0', true]);
 });
 
 test('a hidden frame is reported only when there is no other', () => {

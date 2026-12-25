@@ -1621,15 +1621,17 @@ function usagePage(state) {
   return usageStats.enabled ? state.usagePage ||= crypto.randomUUID() : null;
 }
 
+// Samples kept from an earlier visit to the page say nothing about this one.
 function readablePlayer(state) {
-  return Object.values(state.players || {}).some(player => Number.isFinite(player?.duration) && player.duration > 0);
+  return Object.values(state.players || {}).some(player => Number.isFinite(player?.duration) && player.duration > 0
+    && !(player.observedAt < state.pageNavigationAt));
 }
 
 function noteRecognition(tabId, state, epoch) {
   const result = { ok: 'recognized', ambiguous: 'ambiguous', none: 'not_found' }[state.match?.status];
   // The first answer counts, and only while its page is still the open one.
   if (!usageStats.enabled || !result || state.usageCounted || !stateMatchesLatestReceipt(tabId, state)
-    || pageReopened(tabId, state)) return;
+    || pageReopened(tabId, state) || state.recognition.observedAt < state.pageNavigationAt) return;
   state.usageCounted = true;
   usageStats.page({ key: usagePage(state), epoch, result,
     ms: Date.now() - (state.pageNavigationAt || state.recognition.observedAt) }).catch(() => {});
@@ -4700,13 +4702,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.pageNavigationAt ||= message.observedAt;
     if (message.probe) current.probe = message.probe;
   }
-  if (message.type === 'probe-update' || message.type === 'player-deadline') {
+  if ((message.type === 'probe-update' || message.type === 'player-deadline')
+    && !(message.observedAt < current.pageNavigationAt)) {
     current.probe = message.probe;
     current.pageUrl ||= message.url;
-  }
-  if (message.type === 'player-deadline' && current.usagePage && message.observedAt > current.pageNavigationAt) {
-    usageStats.player({ key: current.usagePage, readable: readablePlayer(current), at: message.observedAt,
-      probe: message.probe || {}, host: httpHost(current.pageUrl) }).catch(() => {});
+    if (message.type === 'player-deadline' && current.usagePage) {
+      usageStats.player({ key: current.usagePage, readable: readablePlayer(current), at: message.observedAt,
+        probe: message.probe || {}, host: httpHost(current.pageUrl) }).catch(() => {});
+    }
   }
   if (message.type === 'recognition') {
     const latestRecognition = latestRecognitionByTab.get(String(tabId));
