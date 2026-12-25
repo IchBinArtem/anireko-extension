@@ -5750,6 +5750,30 @@ test('popup keeps its own size like a real Chrome popup in every state and scree
   }
 });
 
+test('refusing on the new first screen stops AniReko on an open page at once', async () => {
+  const consent = await worker.evaluate(async () => (await chrome.storage.local.get('privacy-consent'))['privacy-consent']);
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  try {
+    await worker.evaluate(async () => { await chrome.storage.local.remove('start-screen'); });
+    const popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-decline')).toBeVisible();
+    await Promise.all([popup.waitForEvent('close'), popup.locator('#privacy-decline').click()]);
+    expect(await worker.evaluate(async () =>
+      Number((await chrome.storage.local.get('privacy-consent'))['privacy-consent'].declinedAt) > 0)).toBe(true);
+    expect(await storedTabState(tabId)).toBeFalsy();
+    expect(await worker.evaluate(async id => (await chrome.tabs.sendMessage(id,
+      { type: 'anireko-detector-status' }, { frameId: 0 }).catch(() => null))?.ok ?? false, tabId)).toBe(false);
+  } finally {
+    await worker.evaluate(async (value) => {
+      await chrome.storage.local.set({ 'privacy-consent': value, 'start-screen': { version: 1 } });
+    }, consent);
+    await page.close();
+  }
+});
+
 test('does not duplicate Chrome site-access controls in the popup', async () => {
   const page = await context.newPage();
   await page.goto(`${siteBase}/anime.html`);

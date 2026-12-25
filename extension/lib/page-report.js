@@ -7,7 +7,7 @@
   const KINDS = ['anime_missing', 'player_missing'];
   // The site applies the same rules again (anirekoReportSecretPair).
   // api_key, api_key[], api_key[0] and user[api_key] are the same secret; keyword and author are not.
-  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
+  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|(^|[^a-z])code($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
   const SECRET_VALUE = /[^ \t\r\n\f\v@]+@[^ \t\r\n\f\v@]+\.[^ \t\r\n\f\v@]+|\/\/[^/?#]*@|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
 
   // Byte by byte, as the site does: decodeURIComponent gives up on addresses in older encodings.
@@ -88,7 +88,10 @@
     if (!KINDS.includes(kind) || !pageUrl || !matchesState(kind, state)) return null;
     const probe = state.probe;
     const recognition = state.recognition;
-    const frameUrls = [...new Set((probe.iframes || []).map(frame => cleanUrl(frame.src, 1000)).filter(Boolean))].slice(0, 10);
+    // Hidden frames are ads and counters. Use them only when nothing else is there.
+    const frames = probe.iframes || [];
+    const shown = frames.filter(frame => frame.visible !== false);
+    const frameUrls = [...new Set((shown.length ? shown : frames).map(frame => cleanUrl(frame.src, 1000)).filter(Boolean))].slice(0, 10);
     return {
       report_kind: kind,
       page_url: pageUrl,

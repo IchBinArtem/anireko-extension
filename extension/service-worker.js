@@ -1664,19 +1664,18 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
 // page from trusted tab state, never from the popup. One report per page and kind
 // in a browser session; the site keeps one a day.
 const PAGE_REPORTS_KEY = 'page-reports-sent';
-async function sendPageReport(tabId, kind) {
+async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite()) {
   if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
     return { ok: false, status: 400, payload: { error: 'invalid_report' } };
   }
   if (!await privacyConsentAccepted()) {
     return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
   }
-  const saved = stateByTab[String(tabId)]
-    || (await chrome.storage.session.get(`tab:${tabId}`))[`tab:${tabId}`];
-  const [tab, session] = await Promise.all([chrome.tabs.get(tabId), chrome.storage.session.get(PAGE_REPORTS_KEY)]);
+  const saved = await popupTabState(tabId, writeBinding);
+  const tab = await chrome.tabs.get(tabId);
   // The reads above yielded: the page may have been recognized or left meanwhile.
   const state = stateByTab[String(tabId)] || saved;
-  const report = state?.pageUrl && state.pageUrl === saved?.pageUrl && normalizedUrl(tab.url) === normalizedUrl(state.pageUrl)
+  const report = state?.pageUrl && stateMatchesLatestReceipt(tabId, state) && state.pageUrl === saved?.pageUrl && normalizedUrl(tab.url) === normalizedUrl(state.pageUrl)
     ? AniRekoPageReport.build({
       kind,
       state,
@@ -1686,12 +1685,15 @@ async function sendPageReport(tabId, kind) {
     }) : null;
   if (!report) return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   const pageKey = `${kind}:${report.page_url}`;
-  if ((session[PAGE_REPORTS_KEY] || []).includes(pageKey)) {
-    return { ok: true, status: 200, payload: { duplicate: true } };
-  }
   if (diagInFlight.has(pageKey)) return { ok: true, status: 202, payload: { pending: true } };
   diagInFlight.add(pageKey);
   try {
+    const session = await chrome.storage.session.get(PAGE_REPORTS_KEY);
+    if ((session[PAGE_REPORTS_KEY] || []).includes(pageKey)) {
+      return { ok: true, status: 200, payload: { duplicate: true } };
+    }
+    // «Не использовать» in another window may have come while this one waited.
+    requireLocalWrite(writeBinding);
     const response = await apiClient.request('page-report', { payload: report });
     if (!response.ok) return response;
     const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
@@ -5649,6 +5651,17 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           sessionInfoCache = null;
           sessionInfoExpiresAt = 0;
         }
+        // Open pages stop at once: no hint, no detector, no icon of a found title.
+        if (message.operation === 'decline-consent') {
+          const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
+          const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4))])].map(Number);
+          await Promise.all(tabIds.map(async (tabId) => {
+            await disableTab(tabId, false);
+            updateActionIcon(tabId, {}).catch(() => {});
+            updateMatchBadge(tabId, {}).catch(() => {});
+          }));
+          if (stored.length) await chrome.storage.session.remove(stored);
+        }
       });
       if (message.operation === 'disable-sync') {
         dismissForeignResumeHints('guest', captureLocalWrite(), sessionIdentityKey(sessionInfoCache));
@@ -5660,7 +5673,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
     case 'popup-report-page':
-      return sendPageReport(Number(message.tabId), message.kind);
+      return sendPageReport(Number(message.tabId), message.kind, writeBinding);
     case 'popup-delete-local-data': {
       await exclusiveLocalControl(async () => {
       latestDreamCastReceiptByTab.clear();

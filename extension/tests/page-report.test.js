@@ -31,6 +31,7 @@ test('page address loses the fragment, login and secret values only', () => {
     ['https://site.example/a?ep=5&x=1;token=;abc', 'https://site.example/a?ep=5&x=removed'],
     ['https://site.example/a?ep=5&next=%2Fb%3Btoken%3D%26x&r=a%3D%3Ftoken%3D1', 'https://site.example/a?ep=5&next=removed&r=removed'],
     ['https://site.example/a?ep=5&next=http%3A%2F%2Fme%3Apw%40localhost%2F&n=%2F%2Fme%3Apw%40%5B%3A%3A1%5D%2F', 'https://site.example/a?ep=5&next=removed&n=removed'],
+    ['https://site.example/a?code=4%2F0Ab&state=x&next=%2Fb%3Fcode%3D1&encode=2', 'https://site.example/a?code=removed&state=x&next=removed&encode=2'],
     ['https://site.example/a?token=abc;def&ep=5', 'https://site.example/a?token=removed&ep=5'],
     ['https://site.example/a;jsessionid=1/b;v=2?ep=5', 'https://site.example/a;jsessionid=removed/b;v=2?ep=5'],
     ['https://site.example/a?bad=%E0%A4&x=1', 'https://site.example/a?bad=%E0%A4&x=1'],
@@ -69,8 +70,8 @@ test('a report is built only for the state it describes', () => {
 function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tabUrl = page } = {}) {
   const calls = [];
   const area = data => ({ data,
-    async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in data).map(k => [k, data[k]])); },
-    async set(items) { Object.assign(data, items); }, async remove() {}, async setAccessLevel() {} });
+    async get(keys) { return keys === null ? { ...data } : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in data).map(k => [k, data[k]])); },
+    async set(items) { Object.assign(data, items); }, async remove(keys) { for (const key of [keys].flat()) delete data[key]; }, async setAccessLevel() {} });
   const event = { addListener() {} };
   const storage = { local: area(consent ? { 'privacy-consent': consent } : {}), session: area({}), onChanged: event };
   const context = vm.createContext({ console, URL, URLSearchParams, TextEncoder, AbortSignal, setTimeout() {}, clearTimeout() {},
@@ -86,7 +87,7 @@ function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tab
   context.globalThis = context;
   context.self = context;
   context.importScripts = (...files) => files.forEach(file => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context));
-  vm.runInContext(`${fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8')}\n;globalThis.testTabs = stateByTab;`, context);
+  vm.runInContext(`${fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8')}\n;globalThis.testTabs = stateByTab; globalThis.testRevision = () => localWriteRevision;`, context);
   context.testTabs['7'] = { pageUrl: page, probe, players: {} };
   return { context, calls, storage };
 }
@@ -130,6 +131,47 @@ test('nothing is sent without consent, for a changed page or a wrong kind', asyn
     const result = await context.sendPageReport(7, kind);
     assert.deepEqual([result.ok, result.status, calls.length], [false, status, 0]);
   }
+});
+
+test('a report stops when the person declines or the page reloads meanwhile', async () => {
+  for (const interrupt of [
+    context => context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'decline-consent',
+      expectedRevision: context.testRevision() }),
+    context => context.captureRecognitionReceipt({ type: 'page-observed', url: page, observedAt: Date.now() },
+      { tab: { id: 7 } }, { topFrame: true, documentId: 'new', documentToken: 'new-document-token' }),
+  ]) {
+    const { context, calls } = loadWorker();
+    let release;
+    const held = new Promise(done => { release = done; });
+    context.chrome.tabs.get = async () => { await held; return { url: page, title: '' }; };
+    const pending = context.sendPageReport(7, 'anime_missing').catch(() => ({ ok: false }));
+    await new Promise(setImmediate);
+    await interrupt(context);
+    release();
+    assert.equal((await pending).ok, false);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('declining stops the detector on open pages and forgets them', async () => {
+  const { context, storage } = loadWorker();
+  const stopped = [];
+  context.chrome.tabs.sendMessage = async (id, message) => { stopped.push([id, message.type]); };
+  storage.session.data['tab:9'] = { pageUrl: 'https://site.example/9' };
+  const reply = await context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'decline-consent',
+    expectedRevision: context.testRevision() });
+  assert.equal(reply.ok, true);
+  assert.deepEqual(stopped.sort(), [[7, 'anireko-disable-detector'], [9, 'anireko-disable-detector']]);
+  assert.deepEqual(Object.keys(context.testTabs), []);
+  assert.equal(storage.session.data['tab:9'], undefined);
+  assert.ok(storage.local.data['privacy-consent'].declinedAt);
+});
+
+test('a hidden frame is reported only when there is no other', () => {
+  const urls = iframes => build({ kind: 'anime_missing', state: { pageUrl: page, probe: { ...probe, iframes } } }).frame_urls;
+  const ad = { src: 'https://ad.example/', visible: false };
+  assert.deepEqual(urls([ad, { src: 'https://player.example/1', visible: true }]), ['https://player.example/1']);
+  assert.deepEqual(urls([ad]), ['https://ad.example/']);
 });
 
 test('a failed report can be sent again', async () => {

@@ -441,12 +441,16 @@
       if (element.tagName.includes('-')) customTags.add(element.tagName.toLowerCase());
       if (shadowRootOf(element)) shadowHosts += 1;
     }
+    const frames = deepQueryAll('iframe').slice(0, 100).map((frame) => {
+      const { width, height } = frame.getBoundingClientRect();
+      const visible = isLocallyVisible(frame);
+      return { src: (frame.src || '').slice(0, 1000), visible, large: visible && width >= 240 && height >= 135 };
+    });
+    // Players first: ads and sign-in frames often stand before them.
+    frames.sort((a, b) => (b.large - a.large) || (b.visible - a.visible));
     return {
       videos: deepQueryAll('video').length,
-      iframes: deepQueryAll('iframe').slice(0, 10).map((frame) => ({
-        src: (frame.src || '').slice(0, 1000),
-        visible: isLocallyVisible(frame)
-      })),
+      iframes: frames.slice(0, 10).map(({ src, visible }) => ({ src, visible })),
       shadowHosts,
       customTags: [...customTags].slice(0, 10),
       selectSamples: Array.from(document.querySelectorAll('select')).slice(0, 5)

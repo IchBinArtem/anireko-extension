@@ -1156,6 +1156,7 @@
     // A found player that stays unreadable is a failure only some time after the user pressed it.
     const pressedAt = value.playerInteractionPageUrl === value.pageUrl ? value.playerInteractionAt : null;
     document.getElementById('player-report').hidden = playerReady
+      || Object.values(value.players || {}).some(item => Number.isFinite(item?.duration) && item.duration > 0)
       || (playerFound && !(Number.isFinite(pressedAt) && Date.now() - pressedAt >= 15000));
     setCheck(
       'player-check',
