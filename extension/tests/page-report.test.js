@@ -67,16 +67,17 @@ test('a report is built only for the state it describes', () => {
   assert.equal(build({ kind: 'other', state: { pageUrl: page, probe } }), null);
 });
 
-function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tabUrl = page } = {}) {
+function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tabUrl = page, hold } = {}) {
   const calls = [];
   const area = data => ({ data,
     async get(keys) { return keys === null ? { ...data } : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in data).map(k => [k, data[k]])); },
-    async set(items) { Object.assign(data, items); }, async remove(keys) { for (const key of [keys].flat()) delete data[key]; }, async setAccessLevel() {} });
+    async set(items) { Object.assign(data, items); }, async remove(keys) { for (const key of [keys].flat()) delete data[key]; }, async clear() { for (const key of Object.keys(data)) delete data[key]; }, async setAccessLevel() {} });
   const event = { addListener() {} };
   const storage = { local: area(consent ? { 'privacy-consent': consent } : {}), session: area({}), onChanged: event };
   const context = vm.createContext({ console, URL, URLSearchParams, TextEncoder, AbortSignal, setTimeout() {}, clearTimeout() {},
     structuredClone, crypto: globalThis.crypto, navigator: { userAgentData: { brands: [{ brand: 'Google Chrome', version: '143' }] } },
     fetch: async (url, init) => { calls.push({ url, init, body: init.body && JSON.parse(init.body) });
+      await hold;
       return { ok: status < 300, status, headers: { get: () => null }, json: async () => ({}) }; },
     chrome: { storage, runtime: { id: 'x', getManifest: () => ({ version: '0.3.33' }), getURL: p => p, onMessage: event, onInstalled: event, onStartup: event },
       tabs: { get: async id => ({ id, url: tabUrl, title: 'Название страницы' }), query: async () => [], sendMessage: async () => {},
@@ -182,6 +183,34 @@ test('a report stops when the tab moves on during the last read', async () => {
   };
   const reply = await context.sendPageReport(7, 'anime_missing');
   assert.deepEqual([reply.status, calls.length], [409, 0]);
+});
+
+test('a report uses what is true at the last read', async () => {
+  for (const change of [
+    context => { context.chrome.tabs.get = async () => ({ url: 'https://site.example/next', title: '' }); },
+    context => { context.testTabs['7'].recognition = { title: 'Фрирен' }; },
+  ]) {
+    const { context, calls, storage } = loadWorker();
+    const get = storage.session.get;
+    storage.session.get = async function read(keys) {
+      const value = await get.call(this, keys);
+      if (keys === 'page-reports-sent') change(context);
+      return value;
+    };
+    const reply = await context.sendPageReport(7, 'anime_missing');
+    assert.deepEqual([reply.status, calls.length], [409, 0]);
+  }
+});
+
+test('an answer that comes after deleting all data writes nothing back', async () => {
+  let release;
+  const { context, calls, storage } = loadWorker({ hold: new Promise(done => { release = done; }) });
+  const pending = context.sendPageReport(7, 'anime_missing');
+  while (!calls.length) await new Promise(setImmediate);
+  await context.handlePopupRequest({ type: 'popup-delete-local-data' });
+  release();
+  await pending;
+  assert.equal(storage.session.data['page-reports-sent'], undefined);
 });
 
 test('two reports that finish together are both remembered', async () => {
