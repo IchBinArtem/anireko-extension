@@ -33,7 +33,7 @@
 
   // Some sites separate parameters with a semicolon. In a path only the semicolon does.
   const QUERY_SEPARATOR = /(&|;(?=[^&;=]+=(?!=?(?:[&;]|$))))/;
-  const PATH_SEPARATOR = /(;(?=[^&;=]+=(?!=?(?:[&;]|$))))/;
+  const PATH_SEPARATOR = /(;(?=[^;=]+=(?!=?(?:;|$))))/;
 
   function cleanPairs(query, separator) {
     return query.split(separator).map((pair) => {

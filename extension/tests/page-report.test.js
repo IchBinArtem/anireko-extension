@@ -27,6 +27,7 @@ test('page address loses the fragment, login and secret values only', () => {
     ['https://site.example/a?ep=5;token==abc;s=2', 'https://site.example/a?ep=5;token=removed;s=2'],
     ['https://site.example/a;password=x&y/b;v=1;sid=2&3?ep=5', 'https://site.example/a;password=removed/b;v=1;sid=removed?ep=5'],
     ['https://site.example/a?token=abc;ZGVm==&ep=5', 'https://site.example/a?token=removed&ep=5'],
+    ['https://site.example/a;v=1;password=&x;ep=5', 'https://site.example/a;v=1;password=removed;ep=5'],
     ['https://site.example/a?token=abc;def&ep=5', 'https://site.example/a?token=removed&ep=5'],
     ['https://site.example/a;jsessionid=1/b;v=2?ep=5', 'https://site.example/a;jsessionid=removed/b;v=2?ep=5'],
     ['https://site.example/a?bad=%E0%A4&x=1', 'https://site.example/a?bad=%E0%A4&x=1'],

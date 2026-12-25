@@ -3544,7 +3544,7 @@ test('one click reports a recognized page without a player and keeps secrets out
   const page = await context.newPage();
   const address = `${siteBase}/broken-anime.html?ep=5&token=secret-value`;
   await page.goto(`${address}#comments`);
-  const tabId = await extensionTabId(`${address}#comments`);
+  const tabId = await extensionTabId(address);
   await expect.poll(async () => {
     const state = await storedTabState(tabId);
     return Boolean(state?.recognition?.title && state?.probe);
