@@ -365,7 +365,8 @@
   }
 
   function hasShadowPlayer(isPlayer, onPageChange) {
-    if (shadowPlayer?.isConnected && isPlayer(shadowPlayer)) return true;
+    // A player moved into a frame stays connected, but to another document.
+    if (shadowPlayer?.isConnected && shadowPlayer.ownerDocument === document && isPlayer(shadowPlayer)) return true;
     shadowPlayer = null;
     const now = Date.now();
     const elapsed = now - lastPlayerWalkAt;
@@ -380,10 +381,8 @@
     const inShadow = [];
     forEachShadowRoot((root) => inShadow.push(...root.querySelectorAll('video, iframe')));
     shadowPlayer = inShadow.find(isPlayer) || null;
-    if (!shadowPlayer) {
-      clearTimeout(playerWalkTimer);
-      playerWalkTimer = null;
-    }
+    // A waiting timer stays: it may still have to decide about frame polling.
+    // It does not walk again unless the page changes after this walk.
     return Boolean(shadowPlayer);
   }
 

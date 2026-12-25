@@ -14,6 +14,7 @@ const shadow = (children, mode = 'open') => ({ shadow: children, mode });
 function openPage(tree, { playerShell = false, top = true } = {}) {
   let now = 1_000_000;
   let nextTimer = 0;
+  let movedToFrame = false;
   const timers = new Map();
   const listeners = {};
   const counts = { walks: 0, measured: 0 };
@@ -22,7 +23,8 @@ function openPage(tree, { playerShell = false, top = true } = {}) {
     const elements = items.map(item => {
       const element = { tagName: item.tag || 'DIV', src: '', id: '', hidden: false, style: item.style || {},
         shadowRoot: null, matches: () => false, closest: () => null, getRootNode: () => ({}), querySelector: () => null,
-        nodeType: 1, get isConnected() { return isAttached(element); },
+        nodeType: 1, get isConnected() { return movedToFrame || isAttached(element); },
+        get ownerDocument() { return movedToFrame ? {} : document; },
         getBoundingClientRect() { counts.measured += 1; return { width: item.width || 0, height: item.height || 0 }; } };
       if (item.shadow) {
         const inner = container(item.shadow);
@@ -78,6 +80,7 @@ function openPage(tree, { playerShell = false, top = true } = {}) {
     interactions: () => sent.filter(message => message.type === 'player-interaction').length,
     click: () => listeners.pointerdown.forEach(run => run({ type: 'pointerdown', isTrusted: true, target: { closest: () => null } })),
     setClock(ms) { now += ms; },
+    moveToFrame() { movedToFrame = true; page = container([{}]); },
     perMutation: () => counted(() => mutate([])),
     change(next, records = []) { if (next) page = container(next); return counted(() => mutate(records)); },
     // Runs due timers in order, like a browser with a controlled clock.
@@ -238,6 +241,26 @@ test('frame polling survives a player swap during the pause and stops without a 
   assert.equal(page.polls(), false);
 });
 
+test('a player moved into a frame no longer belongs to this page', () => {
+  const page = quietPage([shadow([media()])]);
+  page.moveToFrame();
+  page.document.title = 'Наруто 6 серия аниме';
+  page.change();
+  page.advance(5000);
+  assert.equal(page.recognitions(), 1);
+  assert.equal(page.polls(), false);
+});
+
+test('a change just before a late timer does not lose the polling decision', () => {
+  const page = quietPage([shadow([media()])]);
+  page.change([{}]);
+  page.change([{}], [frameRecord]);
+  page.setClock(1001); // the timer is due but has not run yet
+  page.change();
+  page.advance(1);
+  assert.equal(page.polls(), false);
+});
+
 test('a clock set back does not stop the search', () => {
   const page = quietPage([{}]);
   page.change();
@@ -250,7 +273,10 @@ test('a click inside a player frame is checked at once', () => {
   const page = openPage([video(), {}], { top: false });
   page.click();
   assert.equal(page.interactions(), 1);
-  const late = openPage([shadow([media()])], { top: false });
+  const late = openPage([{}], { top: false });
+  late.click(); // walks and finds nothing
+  assert.equal(late.interactions(), 0);
+  late.change([shadow([media()])]);
   late.click();
   assert.equal(late.interactions(), 1);
 });
