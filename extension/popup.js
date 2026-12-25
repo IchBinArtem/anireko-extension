@@ -1023,6 +1023,7 @@
         animeId: candidate.animeId,
         query,
         title: recognition.title,
+        pageUrl: state.pageUrl,
       });
       if (!response?.ok) throw new Error(response?.payload?.error || 'bind_failed');
       feedback.textContent = t('animeBound');

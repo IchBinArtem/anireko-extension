@@ -4932,8 +4932,9 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   const state = await popupTabState(tabId, writeBinding);
   const recognizedTitle = String(state?.recognition?.title || '').trim();
   const wanted = titleSearchKey(recognizedTitle);
-  // The popup names the title it showed: the tab may have moved on since.
-  if (!state || !wanted || (message.title !== undefined && titleSearchKey(message.title) !== wanted)) {
+  // The popup names the page it showed: the tab may have moved on since.
+  if (!state || !wanted || (message.title !== undefined && titleSearchKey(message.title) !== wanted)
+    || (message.pageUrl !== undefined && message.pageUrl !== state.pageUrl)) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   }
   const pageUrl = state.pageUrl;
@@ -4953,6 +4954,10 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
     try {
       candidate = (await searchTitleCandidates(query))
         .find((item) => item.animeId === animeId);
+      // Late aliases restart matching; join it instead of failing the choice.
+      candidate ||= (await resolveAnimeMatch(recognizedTitle, {
+        alternativeTitles: state.recognition?.alternativeTitles, writeBinding,
+      })).candidates?.find((item) => item.animeId === animeId);
     } catch {
       return { ok: false, status: 503, payload: { error: 'search_unavailable' } };
     }
