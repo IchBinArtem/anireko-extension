@@ -41,6 +41,7 @@ extension/tests/dreamcast-navigation.test.js
 extension/tests/late-episode.test.js
 extension/tests/i18n.test.js
 extension/tests/parsers.test.js
+extension/tests/player-lookup.test.js
 extension/tests/popup-activity-details.test.js
 extension/tests/popup-render-order.test.js
 extension/tests/popup-resume.test.js
