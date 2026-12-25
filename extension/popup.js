@@ -217,14 +217,18 @@
   const SYNC_ACCOUNT_KEY = 'sync-account';
   const PRIVACY_CONSENT_KEY = 'privacy-consent';
   const PRIVACY_CONSENT_VERSION = 1;
+  const START_SCREEN_KEY = 'start-screen';
   const stored = await chrome.storage.local.get([
     'watch-history', 'auto-mark', SYNC_ACCOUNT_KEY,
-    PRIVACY_CONSENT_KEY, 'resume-hint',
+    PRIVACY_CONSENT_KEY, 'resume-hint', START_SCREEN_KEY,
   ]);
   const set = (id, value) => { document.getElementById(id).textContent = value ?? '—'; };
   const consent = stored[PRIVACY_CONSENT_KEY];
   const consentAccepted = consent?.version === PRIVACY_CONSENT_VERSION
     && Number.isFinite(consent.acceptedAt);
+  // People who turned AniReko on before this screen existed see it once. Until
+  // they answer, and if they just close it, their old choices stay as they are.
+  const showStartOnce = consentAccepted && !stored[START_SCREEN_KEY];
   // Persisted tab state can outlive the detector after an extension update.
   // Check the top document itself, not an arbitrary responding player frame.
   let detectorConnected = false;
@@ -283,7 +287,7 @@
   let pauseSessionStateReload = false;
   let latestDisplayState = state;
   let playerFieldsReady = false;
-  if (key) {
+  if (key && !showStartOnce) {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'session' || !changes[key]?.newValue) return;
       if (pauseSessionStateReload) return;
@@ -316,12 +320,13 @@
   document.getElementById('privacy-policy').href = privacyHref;
   document.getElementById('privacy-link').href = privacyHref;
   const disclosure = document.getElementById('privacy-disclosure');
-  disclosure.hidden = consentAccepted;
+  const showStart = !consentAccepted || showStartOnce;
+  disclosure.hidden = !showStart;
   // Until the user answers, the disclosure is the whole popup: the page card
   // would only repeat "sync is off until consent" under the same question.
-  document.getElementById('popup-root').classList[consentAccepted ? 'remove' : 'add']('consent-mode');
+  document.getElementById('popup-root').classList[showStart ? 'add' : 'remove']('consent-mode');
   if (!consentAccepted) setSyncPrompt(null);
-  document.getElementById('diagnostics-consent').checked = consentAccepted && consent?.diagnostics === true;
+  else if (showStartOnce) hideSyncPromptView();
   const diagnosticsOption = document.getElementById('diagnostics-option');
   const diagnosticsSetting = document.getElementById('diagnostics-setting');
   const diagnosticsError = document.getElementById('diagnostics-setting-error');
@@ -380,7 +385,9 @@
   void readDiagnosticsSetting();
   document.getElementById('privacy-accept').addEventListener('click', async () => {
     try {
-      await updatePreferences('accept-consent', { diagnostics: document.getElementById('diagnostics-consent').checked });
+      await updatePreferences('accept-consent', { diagnostics: true });
+      // The page already works for them: keep the video, show the usual popup.
+      if (consentAccepted) return void location.reload();
       if (Number.isInteger(tab?.id)) await chrome.tabs.reload(tab.id).catch(() => {});
       window.close();
     } catch { document.getElementById('privacy-accept').textContent = t('syncFailed'); }
@@ -391,6 +398,10 @@
       window.close();
     } catch { document.getElementById('privacy-decline').textContent = t('syncFailed'); }
   });
+  if (showStartOnce) {
+    await updatePreferences('start-screen-shown').catch(() => { /* shown again next time */ });
+    return;
+  }
 
   // The in-page «Где остановился» hint is on by default and can be turned off.
   const resumeHintSetting = document.getElementById('resume-hint-setting');
@@ -901,31 +912,33 @@
     });
   }
 
-  reportButton.addEventListener('click', async () => {
-    if (reportButton.disabled || !Number.isInteger(tab?.id)) return;
-    reportButton.disabled = true;
-    reportButton.textContent = t('sending');
-    reportDetail.className = '';
-    try {
-      const response = await requestBackground('popup-report-recognition-miss', { tabId: tab.id });
-      if (!response?.ok) throw new Error('report_failed');
-      if (response.payload?.pending) {
-        reportButton.textContent = t('reportAlreadySending');
-        reportDetail.textContent = t('waitForCurrentReport');
-        return;
+  function bindReport(button, detail, kind) {
+    button.addEventListener('click', async () => {
+      if (button.disabled || !Number.isInteger(tab?.id)) return;
+      button.disabled = true;
+      button.textContent = t('sending');
+      detail.className = '';
+      try {
+        const response = await requestBackground('popup-report-page', { tabId: tab.id, kind, pageUrl: state?.pageUrl });
+        if (!response?.ok) throw new Error('report_failed');
+        if (response.payload?.pending) {
+          button.textContent = t('reportAlreadySending');
+          detail.textContent = t('waitForCurrentReport');
+          return;
+        }
+        button.textContent = t(response.payload?.duplicate ? 'reportAlreadySent' : 'reportSent');
+        detail.textContent = '';
+      } catch {
+        button.disabled = false;
+        button.textContent = t('retrySend');
+        detail.textContent = t('reportFailedDetail');
+        detail.className = 'warn';
       }
-      reportButton.textContent = response.payload?.duplicate ? t('reportAlreadySent') : t('reportSent');
-      reportDetail.textContent = response.payload?.duplicate
-        ? t('reportDuplicateDetail')
-        : t('reportSuccessDetail');
-      reportDetail.className = 'ok';
-    } catch {
-      reportButton.disabled = false;
-      reportButton.textContent = t('retrySend');
-      reportDetail.textContent = t('reportFailedDetail');
-      reportDetail.className = 'warn';
-    }
-  });
+    });
+  }
+  bindReport(reportButton, reportDetail, 'anime_missing');
+  bindReport(document.getElementById('report-player-miss'),
+    document.getElementById('report-player-miss-detail'), 'player_missing');
 
   if (!consentAccepted) {
     renderPageUnavailable('consentRequiredTitle', 'syncOffUntilConsent');
@@ -1140,6 +1153,11 @@
     const playerReady = playbackReady(player);
     const episode = player?.episode ?? (value.displayPlayer ? null : value.recognition?.episode);
     document.getElementById('player-check').hidden = playerReady;
+    // A found player that stays unreadable is a failure only some time after the user pressed it.
+    const pressedAt = value.playerInteractionPageUrl === value.pageUrl ? value.playerInteractionAt : null;
+    document.getElementById('player-report').hidden = playerReady
+      || Object.values(value.players || {}).some(item => Number.isFinite(item?.duration) && item.duration > 0)
+      || (playerFound && !(Number.isFinite(pressedAt) && Date.now() - pressedAt >= 15000));
     setCheck(
       'player-check',
       playerFound ? 'waiting' : 'pending',

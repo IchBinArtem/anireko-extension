@@ -41,9 +41,10 @@ cross-extension-ID migration is introduced.
 | Status sync | Anime ID, status, expected bound user ID | Explicit account sync + trusted top origin |
 | Progress sync | Anime ID, episode, position, duration, voice, expected bound user ID | Explicit account sync + trusted top origin |
 | Unsupported-player diagnostic | Hostname and compact structural probe | Separate diagnostics opt-in |
-| Recognition-miss report | Hostname and compact structural probe | Explicit click on “Здесь есть аниме” |
+| Problem report | Page address and title, recognized title, episode and catalog ID, player frame addresses, structural probe, extension and browser version | Explicit click on “Сообщить: аниме не найдено” or “Сообщить: плеер не найден” |
 
-Full third-party URLs, paths, queries, iframe URLs, full page text and video content are never sent to AniReko. Catalog search sends only the bounded current-title strings above. Search and diagnostic requests omit credentials; account-scoped actions use the AniReko cookie.
+Outside a problem report, third-party URLs, paths, queries and iframe URLs are not sent to AniReko. Full page text and video content are never sent.
+`lib/page-report.js` builds the report from trusted tab state. It removes the fragment, the login and the values of query keys that look like secrets; the site repeats this. A page is reported once per kind in a browser session. Catalog search sends only the bounded current-title strings above. Search and diagnostic requests omit credentials; account-scoped actions use the AniReko cookie.
 Alternative titles come only from the plain direct LI text of the list immediately
 adjacent to a unique current H1 in its title block. Linked/nested items, comments
 and recommendations are excluded. Only an unresolved primary title triggers this
@@ -60,7 +61,7 @@ anime/account IDs; writes additionally carry immutable command/history/cycle ide
 and exact state expectations. POST uses JSON and `X-Anireko-Watch-History: 1`, not a
 client-supplied credential. Inputs reject unknown fields/coercion; POST bodies are bounded
 at 64 KiB without truncating selection choices. GET cannot initialize a history.
-Automatic and manual diagnostics contain no anime ID or title; the backend also discards those legacy fields from older clients.
+Automatic diagnostics contain no anime ID or title; the backend also discards those legacy fields from older clients.
 The `watch-command-journal` stores at most one unresolved immutable
 history command globally (70,000 UTF-8 bytes maximum), without source URLs or cookies.
 Admission uses the actual wire validator synchronously; persistence precedes delivery.
@@ -140,8 +141,9 @@ watch-history storage only: up to 32 observed identity/episode/voice tuples per 
 with bounded title/voice, same accepted watched delta and latest observed endpoint.
 Legacy and overflow days remain explicitly incomplete; no URL or day details are sent.
 After general consent, the optional player-diagnostics flag can also be changed
-directly below account synchronization. It defaults OFF and does not require an
-account. The existing guarded local-control writer changes only diagnostics in
+directly below account synchronization. The first screen turns it on together with
+recognition; people from earlier versions see that screen once and keep their old choice
+until they answer. It does not require an account. The existing guarded local-control writer changes only diagnostics in
 the existing consent object, retaining acceptedAt/version and sync/history data;
 it refuses missing/declined/unsupported general consent. It never silently accepts
 general consent. A successful edit reloads the popup only, not the media page, and

@@ -16,6 +16,7 @@ extension/content/dreamcast-main.js
 extension/lib/api-client.js
 extension/lib/activity.js
 extension/lib/auto-mark.js
+extension/lib/page-report.js
 extension/lib/progress.js
 extension/lib/recognition.js
 extension/lib/runtime-config.js
@@ -40,6 +41,7 @@ extension/tests/bulk-response.test.js
 extension/tests/dreamcast-navigation.test.js
 extension/tests/late-episode.test.js
 extension/tests/i18n.test.js
+extension/tests/page-report.test.js
 extension/tests/parsers.test.js
 extension/tests/player-lookup.test.js
 extension/tests/popup-activity-details.test.js

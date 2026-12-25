@@ -7,7 +7,8 @@ importScripts(
   'lib/activity.js',
   'lib/watch-write-barrier.js',
   'lib/watch-request-hash.js',
-  'lib/watch-command-journal.js'
+  'lib/watch-command-journal.js',
+  'lib/page-report.js'
 );
 
 const apiClient = AniRekoApiClient.create({
@@ -180,6 +181,9 @@ const completionMetadataRefreshInFlight = new Map();
 const completionMetadataRefreshRetryAt = {};
 const SYNC_ACCOUNT_KEY = 'sync-account';
 const PRIVACY_CONSENT_KEY = 'privacy-consent';
+// Which first screen this person has seen, and when they accepted it.
+const START_SCREEN_KEY = 'start-screen';
+const START_SCREEN_VERSION = 1;
 const PRIVACY_CONSENT_VERSION = 1;
 const MANUAL_MATCH_BINDINGS_KEY = 'manual-match-bindings';
 const MANUAL_MATCH_BINDINGS_VERSION = 2;
@@ -1656,67 +1660,60 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
   }
 }
 
-// Explicit false-negative report from the popup. Unlike automatic unsupported-
-// player telemetry, this does not require the diagnostics toggle: the click is
-// the per-report consent. The worker derives the host from trusted tab state and
-// sends the same structural allowlist — never the URL, path, page title/content,
-// cookies, account identity, or watch history.
-async function reportRecognitionMiss(tabId, writeBinding = captureLocalWrite()) {
-  if (!Number.isInteger(tabId) || tabId <= 0) {
-    return { ok: false, status: 400, payload: { error: 'invalid_tab' } };
+// A report from the popup, sent only by the user's click. The worker takes the
+// page from trusted tab state, never from the popup. One report per page and kind
+// in a browser session; the site keeps one a day.
+const PAGE_REPORTS_KEY = 'page-reports-sent';
+const pageReportsSent = new Set();
+let pageReportsSaving = Promise.resolve();
+async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), shownUrl = undefined) {
+  if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
+    return { ok: false, status: 400, payload: { error: 'invalid_report' } };
   }
-  let current = stateByTab[String(tabId)];
-  if (!current) {
-    current = (await chrome.storage.session.get(`tab:${tabId}`))[`tab:${tabId}`];
+  if (!await privacyConsentAccepted()) {
+    return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
   }
-  if (!current?.probe || current.recognition?.title) {
+  const saved = await popupTabState(tabId, writeBinding);
+  const stored = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
+  // The last read. From here to the request nothing waits, so a refusal, another
+  // page or a late recognition cannot slip in between the checks and the sending.
+  const tab = await chrome.tabs.get(tabId);
+  requireLocalWrite(writeBinding);
+  const state = stateByTab[String(tabId)] || saved;
+  const report = state?.pageUrl && stateMatchesLatestReceipt(tabId, state) && state.pageUrl === saved?.pageUrl && tab.url === state.pageUrl
+    ? AniRekoPageReport.build({
+      kind,
+      state,
+      pageTitle: tab.title,
+      extVersion: chrome.runtime.getManifest().version,
+      browser: AniRekoPageReport.browserLabel(globalThis.navigator?.userAgentData?.brands, globalThis.navigator?.userAgent),
+    }) : null;
+  // The popup only names the page it showed: the click was about that one.
+  if (!report || (shownUrl !== undefined && shownUrl !== state.pageUrl)) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   }
-  let host;
-  try {
-    const url = new URL(current.pageUrl);
-    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('unsupported_protocol');
-    host = url.hostname;
-  } catch {
-    return { ok: false, status: 400, payload: { error: 'invalid_page' } };
-  }
-  const storageKey = 'recognition-miss-sent';
-  const stored = await chrome.storage.local.get(storageKey);
-  const sent = stored[storageKey] || {};
-  if ((sent[host] || 0) > Date.now() - DIAG_DEDUP_MS) {
+  const pageKey = `${kind}:${report.page_url}`;
+  if (pageReportsSent.has(pageKey) || stored.includes(pageKey)) {
     return { ok: true, status: 200, payload: { duplicate: true } };
   }
-  const inFlightKey = `recognition_miss:${host}`;
-  if (diagInFlight.has(inFlightKey)) {
-    return { ok: true, status: 202, payload: { pending: true } };
-  }
-  // `storage.local.get` yielded control: recognition or SPA navigation may
-  // have completed while dedup state was loading. Re-read the live tab object
-  // immediately before egress so a now-recognized or changed page cannot emit
-  // a stale false-negative report.
-  const latest = stateByTab[String(tabId)] || current;
-  if (latest.recognition?.title || latest.pageUrl !== current.pageUrl) {
-    return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
-  }
-  current = latest;
-  diagInFlight.add(inFlightKey);
+  if (diagInFlight.has(pageKey)) return { ok: true, status: 202, payload: { pending: true } };
+  diagInFlight.add(pageKey);
   try {
-    const response = await apiClient.request('diagnostic', {
-      payload: {
-        report_kind: 'recognition_miss',
-        host,
-        ext_version: chrome.runtime.getManifest().version,
-        probe: diagnosticProbe(current.probe),
-      },
-    });
-    if (!response.ok && response.status !== 204) return response;
-    const pruned = Object.fromEntries(Object.entries({ ...sent, [host]: Date.now() })
-      .sort(([, left], [, right]) => right - left)
-      .slice(0, 50));
-    await setLocal(writeBinding, { [storageKey]: pruned });
+    const response = await apiClient.request('page-report', { payload: report });
+    if (!response.ok) return response;
+    // Local data deleted meanwhile stays deleted.
+    if (localWriteCurrent(writeBinding)) {
+      pageReportsSent.add(pageKey);
+      // One writer at a time: two reports may finish together.
+      pageReportsSaving = pageReportsSaving.then(async () => {
+        const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
+        await setSession(writeBinding, { [PAGE_REPORTS_KEY]: [...sent, pageKey].slice(-50) });
+      }).catch(() => {});
+      await pageReportsSaving;
+    }
     return { ok: true, status: 204, payload: { duplicate: false } };
   } finally {
-    diagInFlight.delete(inFlightKey);
+    diagInFlight.delete(pageKey);
   }
 }
 
@@ -5590,10 +5587,12 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         case 'accept-consent':
           if (typeof message.diagnostics !== 'boolean') return { ok: false, status: 400, payload: null };
           items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION,
-            acceptedAt: Date.now(), diagnostics: message.diagnostics } };
+            acceptedAt: Date.now(), diagnostics: message.diagnostics },
+            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION, acceptedAt: Date.now() } };
           break;
         case 'decline-consent':
-          items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION, declinedAt: Date.now() } };
+          items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION, declinedAt: Date.now() },
+            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION } };
           break;
         case 'set-diagnostics': {
           if (typeof message.diagnostics !== 'boolean') return { ok: false, status: 400, payload: null };
@@ -5622,6 +5621,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           clearResume = true;
           break;
         }
+        case 'start-screen-shown':
+          await setLocal(writeBinding, { [START_SCREEN_KEY]: { version: START_SCREEN_VERSION } });
+          return { ok: true, status: 200, payload: { localWriteRevision } };
         case 'set-resume-hint':
           if (typeof message.enabled !== 'boolean') return { ok: false, status: 400, payload: null };
           await setLocal(writeBinding, { [RESUME_HINT_PREF_KEY]: message.enabled });
@@ -5662,6 +5664,19 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           sessionInfoCache = null;
           sessionInfoExpiresAt = 0;
         }
+        // Open pages stop at once: no hint, no detector, no icon of a found title.
+        if (message.operation === 'decline-consent') {
+          const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
+          // All tabs: a page that is just opening has no state here yet.
+          const open = (await chrome.tabs.query({}).catch(() => [])).map(tab => tab.id).filter(Number.isInteger);
+          const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4)), ...open].map(Number))];
+          await Promise.all(tabIds.map(async (tabId) => {
+            await disableTab(tabId, false);
+            updateActionIcon(tabId, {}).catch(() => {});
+            updateMatchBadge(tabId, {}).catch(() => {});
+          }));
+          if (stored.length) await chrome.storage.session.remove(stored);
+        }
       });
       if (message.operation === 'disable-sync') {
         dismissForeignResumeHints('guest', captureLocalWrite(), sessionIdentityKey(sessionInfoCache));
@@ -5672,8 +5687,8 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       }
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
-    case 'popup-report-recognition-miss':
-      return reportRecognitionMiss(Number(message.tabId), writeBinding);
+    case 'popup-report-page':
+      return sendPageReport(Number(message.tabId), message.kind, writeBinding, message.pageUrl ?? null);
     case 'popup-delete-local-data': {
       await exclusiveLocalControl(async () => {
       latestDreamCastReceiptByTab.clear();
@@ -5684,6 +5699,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       historyCache = null;
       historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;
+      pageReportsSent.clear();
       searchInFlight.clear();
       tasteCache.clear();
       tasteInFlight.clear();
@@ -6004,7 +6020,7 @@ if (AniRekoRuntimeConfig.testMode === true) {
     },
     async resetLocalStorage() {
       await exclusiveLocalControl(async () => {
-        const consent = await chrome.storage.local.get('privacy-consent');
+        const consent = await chrome.storage.local.get(['privacy-consent', 'start-screen']);
         await chrome.storage.local.clear();
         await chrome.storage.local.set(consent);
       });

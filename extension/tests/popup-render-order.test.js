@@ -18,7 +18,7 @@ function deferred() {
 function popup({ account, projection, syncReply, confirm = () => false, staleDocument = false, tasteUser = 18, tasteAnime = 1, tasteStatus = 'ok', tastePercent = 87, cooldownAt = 0,
   recognitionTitle = 'Current anime', catalogTitle = 'Current anime', year = null, manual = false,
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
-  consentState = { version: 1, acceptedAt: 1 }, detectorReply = null,
+  consentState = { version: 1, acceptedAt: 1 }, startScreen = { version: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
   runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime' } = {}) {
   const elements = new Map();
@@ -47,7 +47,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
   let popupReloads = 0;
   let videoReloads = 0;
   const sessionListeners = [];
-  const stored = { 'privacy-consent': consentState, 'auto-mark': true,
+  const stored = { 'privacy-consent': consentState, 'start-screen': startScreen, 'auto-mark': true,
     'sync-account': { id: 18 }, 'resume-bulk': cachedBulk, 'resume-sync-at': cooldownAt, 'watch-history': { records: {
       'current anime::3': { animeId: 1, episode: 3, position: 60, lastWatchedAt: 1 },
     }, days: {} } };
@@ -225,8 +225,42 @@ test('diagnostics cannot become preselected or available under declined/unsuppor
     const ui = popup({ consentState: consent });
     await ui.done; await tick();
     assert.equal(ui.get('diagnostics-option').hidden, true);
-    assert.equal(ui.get('diagnostics-consent').checked, false);
+    assert.equal(ui.get('privacy-disclosure').hidden, false);
   }
+});
+
+test('people who turned AniReko on earlier see the new first screen once and keep their choice', async () => {
+  const consentState = { version: 1, acceptedAt: 1, diagnostics: false };
+  const saved = async () => ({ ok: true, payload: { localWriteRevision: 'next' } });
+  const ui = popup({ consentState, startScreen: null, account: authorized(18), projection: history(true), preferenceReply: saved });
+  await ui.done; await tick();
+  assert.equal(ui.get('privacy-disclosure').hidden, false);
+  const operations = () => ui.calls.filter(call => call.type === 'popup-update-preferences').map(call => call.operation);
+  assert.deepEqual(operations(), ['start-screen-shown'], 'showing the screen changes no choice');
+  ui.publishPlayer({ playing: true });
+  assert.equal(ui.popupReloads(), 0, 'a playing video does not close the screen');
+  await ui.get('privacy-accept').events.click();
+  assert.deepEqual(operations(), ['start-screen-shown', 'accept-consent']);
+  assert.equal(ui.calls.at(-1).diagnostics, true);
+  assert.equal(ui.popupReloads(), 1);
+  assert.equal(ui.videoReloads(), 0, 'the watched page is not reloaded');
+
+  const later = popup({ consentState, account: authorized(18), projection: history(true) });
+  await later.done; await tick();
+  assert.equal(later.get('privacy-disclosure').hidden, true);
+});
+
+test('a new person turns on recognition and statistics with one button', async () => {
+  const ui = popup({ consentState: null, startScreen: null,
+    preferenceReply: async () => ({ ok: true, payload: { localWriteRevision: 'next' } }) });
+  await ui.done; await tick();
+  assert.equal(ui.get('privacy-disclosure').hidden, false);
+  await ui.get('privacy-accept').events.click();
+  const [request, ...rest] = ui.calls.filter(call => call.type === 'popup-update-preferences');
+  assert.equal(rest.length, 0);
+  assert.equal(request.operation, 'accept-consent');
+  assert.equal(request.diagnostics, true);
+  assert.equal(ui.videoReloads(), 1);
 });
 
 test('pending account read cannot reactivate cached account data after preference revocation', async () => {
