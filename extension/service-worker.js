@@ -28,8 +28,9 @@ const USAGE_OPS = { search: 'search', 'session-info': 'account', 'progress-all':
 const apiClient = Object.freeze({
   base: siteApi.base,
   async request(action, input) {
+    const usageEpoch = usageStats.epoch();
     const failed = status => usageStats.apiError(action === 'history-command'
-      ? (input?.command === 'complete' ? 'mark' : 'progress') : USAGE_OPS[action] || 'other', status).catch(() => {});
+      ? (input?.command === 'complete' ? 'mark' : 'progress') : USAGE_OPS[action] || 'other', status, usageEpoch).catch(() => {});
     let response;
     try {
       response = await siteApi.request(action, input);
@@ -1617,22 +1618,24 @@ function scheduleDiagTimer(tabId, delay, attempt, retryMs, writeBinding = captur
 
 // A random name of one opened page for the statistics, never sent anywhere.
 function usagePage(state) {
-  return state.usagePage ||= crypto.randomUUID();
+  return usageStats.enabled ? state.usagePage ||= crypto.randomUUID() : null;
 }
 
 function readablePlayer(state) {
   return Object.values(state.players || {}).some(player => Number.isFinite(player?.duration) && player.duration > 0);
 }
 
-function noteRecognition(state, epoch) {
+function noteRecognition(tabId, state, epoch) {
   const result = { ok: 'recognized', ambiguous: 'ambiguous', none: 'not_found' }[state.match?.status];
-  if (!result) return;
+  // The first answer counts, and only while its page is still the open one.
+  if (!usageStats.enabled || !result || state.usageCounted || !stateMatchesLatestReceipt(tabId, state)) return;
+  state.usageCounted = true;
   usageStats.page({ key: usagePage(state), epoch, result,
     ms: Date.now() - (state.pageNavigationAt || state.recognition.observedAt) }).catch(() => {});
 }
 
 function notePlayerPress(tabId, state, at) {
-  if (state.usagePress) return;
+  if (!usageStats.enabled || state.usagePress) return;
   state.usagePress = at;
   const key = usagePage(state);
   usageStats.press({ key, at }).then((started) => {
@@ -4641,12 +4644,15 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     // A validated page-observed arrival already fences the new native document;
     // its consent read may finish after recognition's independent consent read.
     const pendingNavigation = receipt?.message.type === 'page-observed';
+    // Leaving and coming back inside one document ends with the same address and
+    // token. Only the later opening time tells the two visits apart.
+    const reopened = pendingNavigation && receipt.message.observedAt > current.pageNavigationAt;
     if (changedDocument && message.type !== 'page-observed' && !pendingNavigation) {
       current.lastRejectReason = 'stale_navigation';
       return;
     }
     if ((message.type === 'page-observed' || pendingNavigation)
-      && (changedDocument || (current.pageUrl && current.pageUrl !== documentUrl))) {
+      && (changedDocument || reopened || (current.pageUrl && current.pageUrl !== documentUrl))) {
       invalidateWatchController();
       invalidateActionPresentation(tabId);
       current = { players: {}, frames: [], frameReports: {}, documents: {} };
@@ -4722,6 +4728,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       delete current.playerInteractionPageUrl;
       delete current.playerInteractionNavigationAt;
       delete current.usagePage;
+      delete current.usageCounted;
       delete current.usagePress;
       delete current.usageFound;
       current.pageNavigationAt = message.observedAt;
@@ -4743,7 +4750,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
         || current.pageUrl !== message.url
         || (latestRecognition && latestRecognitionByTab.get(String(tabId)) !== message)) return;
       current.match = resolved;
-      noteRecognition(current, usageEpoch);
+      noteRecognition(tabId, current, usageEpoch);
     }
   }
   if (message.type === 'player-interaction') {
@@ -5016,7 +5023,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       || (latestRecognitionByTab.has(tabId) && latestRecognitionByTab.get(tabId) !== recognition)) return;
     current.match = resolved;
     // The first answer may come only now. A page that already has one is not counted again.
-    noteRecognition(current, usageEpoch);
+    noteRecognition(tabId, current, usageEpoch);
     requireLocalWrite(writeBinding);
   }
   if (current.match?.status === 'ok' && current.match.animeId) {

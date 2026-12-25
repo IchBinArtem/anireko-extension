@@ -55,7 +55,8 @@
   function create({ storage, fetchImpl, now = Date.now, randomUUID, build, baseUrl }) {
     const base = baseUrl && /^\d{1,5}(\.\d{1,5}){1,3}$/.test(build) ? String(baseUrl).replace(/\/+$/, '') : null;
     let queue = Promise.resolve();
-    // Changes with the statistics switch. A lookup that started before it is dropped.
+    // Changes with every answer about statistics and with a deletion. What started
+    // before it, a lookup or a request, changes nothing after it.
     let epoch = 0;
     let checkedDay = '';
     let checkedAt = 0;
@@ -84,6 +85,7 @@
       const stats = counted && consent.diagnostics === true;
       const data = { counted, stats, fresh: start?.fresh === true,
         state: local[STATE_KEY] || { gen: 0 }, run: session[RUN_KEY] || {} };
+      data.stored = [JSON.stringify(data.state), JSON.stringify(data.run)];
       // The stored switch decides, also when it changed while no worker was running.
       if (Boolean(data.state.on) !== stats) {
         data.state = { ...data.state, on: stats, gen: data.state.gen + 1, record: null };
@@ -94,23 +96,26 @@
       return data;
     }
 
-    function save(data) {
-      return Promise.all([
-        storage.local.set({ [STATE_KEY]: data.state }), storage.session.set({ [RUN_KEY]: data.run }),
+    async function save(data) {
+      const next = [JSON.stringify(data.state), JSON.stringify(data.run)];
+      await Promise.all([
+        next[0] !== data.stored[0] && storage.local.set({ [STATE_KEY]: data.state }),
+        next[1] !== data.stored[1] && storage.session.set({ [RUN_KEY]: data.run }),
       ]);
+      data.stored = next;
     }
 
-    // Runs a change of the stored choice, or a deletion of all data, between other operations.
+    // Runs a change of the stored choice, or a deletion of all data, between other
+    // operations. Trouble with the statistics never stops it.
     function change(operation) {
       if (!base) return Promise.resolve().then(operation);
       return run(async () => {
-        const before = (await load()).state.gen;
         try {
           return await operation();
         } finally {
-          const current = epoch;
-          if ((await load()).state.gen !== before && epoch === current) newGeneration();
+          newGeneration();
           checkedDay = '';
+          await load().catch(() => {});
         }
       });
     }
@@ -165,14 +170,14 @@
         const data = await load();
         if (!data.counted) return null;
         const same = data.state.gen === gen;
-        return { gen: data.state.gen, ...post('/ext/1/basic', JSON.stringify({ v: 1, project: PROJECT, build, event,
+        return { epoch, ...post('/ext/1/basic', JSON.stringify({ v: 1, project: PROJECT, build, event,
           stats: data.stats, ...(same && data.stats && totals ? { totals } : {}) })) };
       });
       const reply = await sent?.response;
       if (reply?.status !== 200 || !validPolicy(reply.payload)) return;
       await run(async () => {
         const data = await load();
-        if (data.state.gen !== sent.gen) return;
+        if (epoch !== sent.epoch) return;
         applyPolicy(data, reply.payload);
         await save(data);
       });
@@ -288,14 +293,14 @@
         upload.attempts += 1;
         upload.nextAt = time + MINUTE;
         await save(data);
-        return { id: upload.id, gen: data.state.gen, ...post('/ext/1/history', upload.body) };
+        return { id: upload.id, epoch, ...post('/ext/1/history', upload.body) };
       });
       if (!sent) return;
       const reply = await sent.response;
       await run(async () => {
         const data = await load();
         const history = data.run.history;
-        if (data.state.gen !== sent.gen || history?.upload?.id !== sent.id) return;
+        if (epoch !== sent.epoch || history?.upload?.id !== sent.id) return;
         if ([202, 400, 403, 413, 415].includes(reply.status)) {
           history.upload = null;
           if (reply.status !== 202) history.gap = true;
@@ -361,10 +366,15 @@
       return record((data) => {
         const entry = data.run.pages?.[key];
         if (!data.stats || !entry?.press || entry.press.done) return;
+        // The timer of the page can be late. A player that started after the wait is still missing.
+        if (entry.press.late) readable = false;
         let ms = Math.max(0, at - entry.press.at);
         if (probe && readable) ms = Math.min(ms, PLAYER_WAIT_MS);
         const group = readable ? foundGroup(ms) : null;
-        if (group === null && !probe) return;
+        if (group === null && !probe) {
+          entry.press.late = true;
+          return;
+        }
         entry.press.done = true;
         const signal = probe && (probe.videos > 0 || probe.iframes?.length > 0 || probe.shadowHosts > 0
           || probe.customTags?.length > 0);
@@ -383,14 +393,15 @@
       });
     }
 
-    function event(key, fields) {
-      return base ? record(data => addEvent(data, key, fields)) : Promise.resolve();
+    function event(key, fields, started = epoch) {
+      return base ? record((data) => { if (started === epoch) addEvent(data, key, fields); }) : Promise.resolve();
     }
 
     return Object.freeze({
-      activity, change, page, press, player,
+      enabled: Boolean(base), activity, change, page, press, player,
       epoch: () => epoch,
-      apiError: (op, status) => event(null, { n: 'api_error', op, status: status >= 100 && status <= 599 ? status : 0 }),
+      apiError: (op, status, started) => event(null,
+        { n: 'api_error', op, status: status >= 100 && status <= 599 ? status : 0 }, started),
       choice: key => event(key, { n: 'choice' }),
       reject: key => event(key, { n: 'reject' }),
       report: (key, kind) => event(key, { n: 'report', kind }),

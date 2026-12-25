@@ -40,9 +40,9 @@ cross-extension-ID migration is introduced.
 | Finished-title check on the icon | Anime ID, expected bound user ID | Account sync on + confirmed title without a saved snapshot from the last 24 hours |
 | Status sync | Anime ID, status, expected bound user ID | Explicit account sync + trusted top origin |
 | Progress sync | Anime ID, episode, position, duration, voice, expected bound user ID | Explicit account sync + trusted top origin |
-| Unsupported-player diagnostic | Hostname and compact structural probe | Separate diagnostics opt-in |
-| Launch and day counters | Event (launch, new or returning day), extension version, whether detailed statistics are on | After “Включить AniReko”. Off in this build: no collector address |
-| Detailed statistics | Totals of recognized pages and started players for an earlier day; a short list of the extension's own events with a random session ID; the site name when its player was not found | Same, with detailed statistics on in settings |
+| Unsupported-player diagnostic | Hostname and compact structural probe, sent to the AniReko site | Detailed statistics on, including a choice made in an earlier version |
+| Launch and day counters | Event (launch, new or returning day), extension version, whether detailed statistics are on | After “Включить AniReko” or after turning detailed statistics on in settings. They continue when only detailed statistics are turned off. Off in this build: no collector address |
+| Detailed statistics | Totals of recognized pages and started players for an earlier day; a short list of the extension's own events with a random session ID; the site name when its player was not found | Detailed statistics on. Off in this build: no collector address |
 | Problem report | Page address and title, recognized title, episode and catalog ID, player frame addresses, structural probe, extension and browser version | Explicit click on “Сообщить: аниме не найдено” or “Сообщить: плеер не найден” |
 
 Outside a problem report, third-party URLs, paths, queries and iframe URLs are not sent to AniReko. Full page text and video content are never sent.

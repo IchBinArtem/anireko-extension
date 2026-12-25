@@ -9,9 +9,9 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const settled = async () => { for (let i = 0; i < 30; i += 1) await new Promise(setImmediate); };
 
 function area(data = {}) {
-  return { data, reads: 0,
+  return { data, reads: 0, writes: 0,
     async get(keys) { this.reads += 1; return plain(Object.fromEntries([keys].flat().filter(key => key in data).map(key => [key, data[key]]))); },
-    async set(items) { Object.assign(data, plain(items)); },
+    async set(items) { this.writes += 1; Object.assign(data, plain(items)); },
     async clear() { for (const key of Object.keys(data)) delete data[key]; } };
 }
 
@@ -211,6 +211,73 @@ test('deleting all data leaves nothing behind and stops counting', async () => {
   await settled();
   assert.equal(f.calls.length, calls);
   assert.deepEqual(f.storage.local.data, {});
+});
+
+test('a late counter answer brings nothing back after a deletion or a refusal', async () => {
+  for (const operation of ['delete', 'refuse']) {
+    const f = setup({ local: accepted(false) });
+    const answers = [];
+    f.basic = () => new Promise(done => answers.push(done));
+    const pending = f.stats.activity();
+    await settled();
+    assert.equal(answers.length, 2);
+    await f.stats.change(() => (operation === 'delete' ? Promise.all([f.storage.local.clear(), f.storage.session.clear()])
+      : f.storage.local.set({ 'privacy-consent': { version: 1, declinedAt: 2 } })));
+    assert.equal(f.calls.every(call => call.init.signal.aborted), true);
+    const before = plain([f.storage.local.data, f.storage.session.data]);
+    for (const done of answers) done({ status: 200, json: async () => ({ history: true, sample_bps: 0 }) });
+    await pending;
+    assert.deepEqual([f.storage.local.data, f.storage.session.data], before, operation);
+  }
+});
+
+test('broken statistics storage does not stop a deletion', async () => {
+  const f = setup();
+  f.storage.session.get = async () => { throw new Error('broken'); };
+  assert.equal(await f.stats.change(async () => { await f.storage.local.clear(); return 'done'; }), 'done');
+  assert.deepEqual(f.storage.local.data, {});
+});
+
+test('a request that failed after the switch changed is not recorded', async () => {
+  const f = setup();
+  await f.stats.activity();
+  await settled();
+  const epoch = f.stats.epoch();
+  for (const diagnostics of [false, true]) {
+    await f.stats.change(() => f.storage.local.set({ 'privacy-consent': { version: 1, acceptedAt: 1, diagnostics } }));
+  }
+  // The new choice needs its own policy before any history.
+  await f.stats.apiError('search', 500, epoch);
+  await settled();
+  assert.equal(f.sent('history').length, 0);
+  await f.stats.apiError('search', 500, f.stats.epoch());
+  await settled();
+  assert.equal(f.sent('history').length, 1);
+});
+
+test('a player that started after the wait is missing even when the timer is late', async () => {
+  const f = setup();
+  await f.stats.activity();
+  await settled();
+  await f.stats.page({ key: 'a', epoch: f.stats.epoch(), result: 'recognized', ms: 1 });
+  await f.stats.press({ key: 'a', at: START });
+  await f.stats.player({ key: 'a', readable: true, at: START + 20_000 });
+  await f.stats.player({ key: 'a', readable: true, at: START + 21_000, host: 'example.org', probe: { videos: 1 } });
+  const { found_ms, missing } = f.storage.local.data['usage-stats'].record;
+  assert.deepEqual([found_ms, missing], [[0, 0, 0, 0], 1]);
+});
+
+test('a quiet minute writes nothing', async () => {
+  const f = setup();
+  await f.stats.activity();
+  await f.stats.page({ key: 'a', epoch: f.stats.epoch(), result: 'recognized', ms: 1 });
+  await settled();
+  const writes = () => [f.storage.local.writes, f.storage.session.writes];
+  const before = writes();
+  f.time += 2 * MINUTE;
+  await f.stats.activity();
+  await settled();
+  assert.deepEqual(writes(), before);
 });
 
 test('an upload is repeated byte for byte, at most three times, also by a new worker', async () => {

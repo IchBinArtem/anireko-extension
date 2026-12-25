@@ -292,6 +292,61 @@ test('a title that arrives together with the page keeps the opening time, so a p
   assert.equal(context.testTabs['7'].playerInteractionAt, at + 500);
 });
 
+// Messages of the top document of tab 7, as the listener handles them.
+function topPage(context) {
+  const top = url => ({ topFrame: true, documentId: 'top', documentToken: 'top-document-token', documentUrl: url,
+    topOrigin: 'https://site.example', origin: 'https://site.example' });
+  const sender = url => ({ tab: { id: 7, url }, frameId: 0 });
+  return {
+    receive: message => context.captureRecognitionReceipt(message, sender(message.url), top(message.url)),
+    update: (message, url = message.url) => context.updateTabState(message, sender(url), top(url)),
+  };
+}
+
+test('a press from before leaving and coming back to a page does not count', async () => {
+  const { context } = loadWorker();
+  delete context.testTabs['7'];
+  const { receive, update } = topPage(context);
+  const at = Date.now() - 5000;
+  const first = { type: 'page-observed', url: page, probe, observedAt: at };
+  receive(first);
+  await update(first);
+  const away = { ...first, url: 'https://site.example/other', observedAt: at + 2000 };
+  const back = { ...first, observedAt: at + 3000 };
+  receive(away);
+  receive(back);
+  await update(away);
+  await update(back);
+  await update({ type: 'player-interaction', interactionKind: 'pointer', observedAt: at + 1000 }, page);
+  assert.equal(context.testTabs['7'].playerInteractionAt, undefined);
+  await update({ type: 'player-interaction', interactionKind: 'pointer', observedAt: at + 4000 }, page);
+  assert.equal(context.testTabs['7'].playerInteractionAt, at + 4000);
+});
+
+test('a page counts only while it is open, and nothing is noted without a collector', async () => {
+  for (const [statsBase, leave, counted] of [['https://stats.example', false, 1], ['https://stats.example', true, 0], [null, false, 0]]) {
+    const { context, storage } = loadWorker({ status: 200, statsBase });
+    storage.local.data['privacy-consent'] = { version: 1, acceptedAt: 1, diagnostics: true };
+    storage.local.data['start-screen'] = { version: 1, acceptedAt: 1 };
+    delete context.testTabs['7'];
+    await vm.runInContext('usageStats.activity()', context);
+    let answer;
+    context.resolveAnimeMatch = () => new Promise(done => { answer = done; });
+    const { receive, update } = topPage(context);
+    const at = Date.now() - 1000;
+    const titled = { type: 'recognition', url: page, title: 'Фрирен', alternativeTitles: [], observedAt: at };
+    receive(titled);
+    const pending = update(titled);
+    while (!answer) await new Promise(setImmediate);
+    if (leave) receive({ type: 'page-observed', url: 'https://site.example/other', probe, observedAt: at + 500 });
+    answer({ status: 'none' });
+    await pending.catch(() => {});
+    for (let i = 0; i < 30; i += 1) await new Promise(setImmediate);
+    assert.equal(storage.local.data['usage-stats']?.record?.not_found || 0, counted);
+    if (!statsBase) assert.deepEqual(Object.keys(context.testTabs['7']).filter(key => key.startsWith('usage')), []);
+  }
+});
+
 test('a hidden frame is reported only when there is no other', () => {
   const urls = iframes => build({ kind: 'anime_missing', state: { pageUrl: page, probe: { ...probe, iframes } } }).frame_urls;
   const ad = { src: 'https://ad.example/', visible: false };
