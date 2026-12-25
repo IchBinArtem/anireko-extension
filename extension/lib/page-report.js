@@ -8,7 +8,7 @@
   // The site applies the same rules again (anirekoReportSecretPair).
   // api_key, api_key[], api_key[0] and user[api_key] are the same secret; keyword and author are not.
   const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
-  const SECRET_VALUE = /[^ \t\r\n\f\v@]+@[^ \t\r\n\f\v@]+\.[^ \t\r\n\f\v@]+|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
+  const SECRET_VALUE = /[^ \t\r\n\f\v@]+@[^ \t\r\n\f\v@]+\.[^ \t\r\n\f\v@]+|\/\/[^/?#]*@|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
 
   // Byte by byte, as the site does: decodeURIComponent gives up on addresses in older encodings.
   function decoded(value) {
@@ -21,12 +21,12 @@
 
   function secretPair(key, raw) {
     if (secretKey(key)) return true;
-    // A value can be another address, escaped once or twice, with its own secrets.
+    // A value can be another address, escaped once or twice. With a secret anywhere in it, all of it goes.
     let value = raw;
     for (let i = 0; i < 3; i += 1) {
       value = decoded(value);
       if (SECRET_VALUE.test(value)) return true;
-      for (const [, inner] of value.matchAll(/(?:^|[?&;#])([^=?&;#]+)=[^&;#]/g)) if (secretKey(inner)) return true;
+      for (const [, inner] of value.matchAll(/([^=?&;#]+)=/g)) if (secretKey(inner)) return true;
     }
     return false;
   }
