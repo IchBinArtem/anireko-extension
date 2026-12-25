@@ -4622,6 +4622,36 @@ for (const changeOnRead of [1, 2]) {
   });
 }
 
+test('a new page with the same title stops the pending choice', async () => {
+  const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  vm.runInContext(`stateByTab['5'] = { pageUrl: 'https://anime.example/a', recognition: { title: 'Same title' },
+    match: { status: 'ambiguous', query: 'Same title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+  let reads = 0;
+  chrome.tabs.get = async (id) => {
+    if (++reads === 2) {
+      vm.runInContext(`Object.assign(stateByTab['5'], { pageUrl: 'https://anime.example/b',
+        match: { status: 'ok', query: 'Same title', animeId: 8, exact: true } })`, context);
+    }
+    return { id };
+  };
+  const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same title', title: 'Same title' });
+  assert.equal(bound.payload.error, 'recognition_state_changed');
+  assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), 8);
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+});
+
+test('a choice made for the title shown in the popup is not applied to the next title', async () => {
+  const { context, storage } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [{ id: 7, title: 'First title' }] }) }) });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'First title' }, match: {
+    status: 'ambiguous', query: 'First title', candidates: [{ animeId: 7, title: 'First title' }] } }`, context);
+  const pending = context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'First title', title: 'First title' });
+  vm.runInContext(`stateByTab['5'].recognition = { title: 'Second title' }`, context);
+  assert.equal((await pending).payload.error, 'recognition_state_changed');
+  assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+});
+
 test('unique lexical primary needs no alternative probes even when fallback names are available', async () => {
   const queries = [];
   const { context } = loadServiceWorker({ fetchImpl: async url => {

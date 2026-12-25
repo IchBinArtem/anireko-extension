@@ -4935,9 +4935,11 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   const state = await popupTabState(tabId, writeBinding);
   const recognizedTitle = String(state?.recognition?.title || '').trim();
   const wanted = titleSearchKey(recognizedTitle);
-  if (!state || !wanted) {
+  // The popup names the title it showed: the tab may have moved on since.
+  if (!state || !wanted || (message.title !== undefined && titleSearchKey(message.title) !== wanted)) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   }
+  const pageUrl = state.pageUrl;
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
@@ -4960,18 +4962,19 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
-  // The page can move to another title during any await; the choice belongs
-  // only to the title it was made for.
-  const titleChanged = () => {
+  // The tab can move to another page or title during any await; the choice
+  // belongs only to the one it was made for.
+  const pageChanged = () => {
     const latest = latestRecognitionByTab.get(String(tabId));
-    return titleSearchKey(state.recognition?.title) !== wanted
-      || Boolean(latest && titleSearchKey(latest.title) !== wanted);
+    return state.pageUrl !== pageUrl || !stateMatchesLatestReceipt(tabId, state)
+      || titleSearchKey(state.recognition?.title) !== wanted
+      || Boolean(latest && (latest.url !== pageUrl || titleSearchKey(latest.title) !== wanted));
   };
   const changed = { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
-  if (titleChanged()) return changed;
+  if (pageChanged()) return changed;
   await saveManualMatchBinding(wanted, candidate, undefined, writeBinding);
   requireLocalWrite(writeBinding);
-  if (titleChanged()) return changed;
+  if (pageChanged()) return changed;
   state.match = {
     status: 'ok',
     query: recognizedTitle,
@@ -4983,10 +4986,10 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   const userKey = sessionIdentityKey(await currentSessionInfo(false, writeBinding));
   const freshTaste = await resolveTasteMatch(candidate.animeId, userKey, writeBinding);
   requireLocalWrite(writeBinding);
-  if (titleChanged()) return changed;
+  if (pageChanged()) return changed;
   state.taste = freshTaste;
   const tabExists = await popupTabExists(tabId);
-  if (titleChanged()) return changed;
+  if (pageChanged()) return changed;
   if (tabExists) {
     await syncCurrentOrHistoryFromPopup(state, { confirmLegacyHistory: true }, writeBinding);
   }

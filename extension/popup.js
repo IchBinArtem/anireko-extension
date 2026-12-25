@@ -1022,6 +1022,7 @@
         tabId: tab?.id,
         animeId: candidate.animeId,
         query,
+        title: recognition.title,
       });
       if (!response?.ok) throw new Error(response?.payload?.error || 'bind_failed');
       feedback.textContent = t('animeBound');
