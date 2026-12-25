@@ -8,14 +8,11 @@
   // The site applies the same rules again (anirekoReportSecretPair).
   // api_key, api_key[], api_key[0] and user[api_key] are the same secret; keyword and author are not.
   const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
-  const SECRET_VALUE = /[^\s@]+@[^\s@]+\.[^\s@]+|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
+  const SECRET_VALUE = /[^ \t\r\n\f\v@]+@[^ \t\r\n\f\v@]+\.[^ \t\r\n\f\v@]+|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
 
+  // Byte by byte, as the site does: decodeURIComponent gives up on addresses in older encodings.
   function decoded(value) {
-    try {
-      return decodeURIComponent(value.replace(/\+/g, ' '));
-    } catch {
-      return value;
-    }
+    return value.replace(/\+/g, ' ').replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   }
 
   function secretKey(key) {
@@ -34,6 +31,16 @@
     return false;
   }
 
+  // Some sites separate parameters with a semicolon.
+  function cleanPairs(query) {
+    return query.split(/(&|;(?=[^&;=]+=[^&;=]))/).map((pair) => {
+      const at = pair.indexOf('=');
+      if (at < 0 || at === pair.length - 1) return pair;
+      const key = pair.slice(0, at);
+      return secretPair(key, pair.slice(at + 1)) ? `${key}=removed` : pair;
+    }).join('');
+  }
+
   function cleanUrl(value, max = URL_MAX) {
     let url;
     try {
@@ -42,16 +49,10 @@
       return null;
     }
     if (!['http:', 'https:'].includes(url.protocol) || !url.hostname.includes('.')) return null;
-    const base = `${url.protocol}//${url.host}${url.pathname}`;
+    const base = `${url.protocol}//${url.host}${url.pathname.replace(/;[^/]+/g, cleanPairs)}`;
     if (base.length > max) return null;
     if (url.search.length < 2) return base;
-    const query = url.search.slice(1).split('&').map((pair) => {
-      const at = pair.indexOf('=');
-      if (at < 0 || at === pair.length - 1) return pair;
-      const key = pair.slice(0, at);
-      return secretPair(key, pair.slice(at + 1)) ? `${key}=removed` : pair;
-    }).join('&');
-    const full = `${base}?${query}`;
+    const full = `${base}?${cleanPairs(url.search.slice(1))}`;
     return full.length <= max ? full : base;
   }
 

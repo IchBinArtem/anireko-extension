@@ -22,6 +22,10 @@ test('page address loses the fragment, login and secret values only', () => {
     ['https://site.example/a?back=https%3A%2F%2Fb.example%2F%3Ftoken%3D1&twice=%252Fb%253Fapi_key%253D1&next=%2Fb%3Fep%3D5',
       'https://site.example/a?back=removed&twice=removed&next=%2Fb%3Fep%3D5'],
     ['https://site.example/a?author=1&design=2&keyword=3&token=', 'https://site.example/a?author=1&design=2&keyword=3&token='],
+    ['https://site.example/a?x=%FF%3Ftoken%3D1&y=%E0%26u%3Da%40b.example', 'https://site.example/a?x=removed&y=removed'],
+    ['https://site.example/a?ep=5;token=abc;s=2&t=1;2', 'https://site.example/a?ep=5;token=removed;s=2&t=1;2'],
+    ['https://site.example/a?token=abc;def&ep=5', 'https://site.example/a?token=removed&ep=5'],
+    ['https://site.example/a;jsessionid=1/b;v=2?ep=5', 'https://site.example/a;jsessionid=removed/b;v=2?ep=5'],
     ['https://site.example/a?bad=%E0%A4&x=1', 'https://site.example/a?bad=%E0%A4&x=1'],
     [`https://site.example/a?x=${'y'.repeat(3000)}`, 'https://site.example/a'],
   ]) assert.equal(cleanUrl(input), expected);
