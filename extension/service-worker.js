@@ -253,9 +253,15 @@ function noteSessionIdentity(result) {
   }
   if (previousKey !== nextKey) {
     dismissForeignResumeHints(nextKey, captureLocalWrite());
-    // The first sign-in check of a restarted worker is not an account change:
-    // each tab draws its icon after its own check.
     if (previousKey !== null || nextKey === 'guest') refreshActionIcons();
+    else {
+      // The first sign-in check of a restarted worker: old icons stay only when
+      // the previous worker saw the same account. This read is queued before the
+      // caller replaces the saved account.
+      chrome.storage.session.get(POPUP_SESSION_KEY).then(stored => {
+        if (nextKey !== `user:${stored[POPUP_SESSION_KEY]?.user?.id}`) refreshActionIcons(true);
+      }).catch(() => {});
+    }
   }
   return result;
 }
@@ -1059,10 +1065,12 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
   // The hint also says that the title is already finished. A slow account
   // answer must not hold back the saved position.
   if (titleCheck) await Promise.race([titleCheck, new Promise(resolve => setTimeout(resolve, 1500))]);
-  if (titleCheck && localWriteCurrent(writeBinding) && titleCompleted(current)
-    && current.resumeAtOpen?.navigationToken === token && !current.resumeAtOpen.userId) {
+  // Decided once: an answer that comes later has no saved owner to dismiss it.
+  const known = titleCheck && localWriteCurrent(writeBinding) && titleCompleted(current)
+    ? titleCompletions.get(current) : null;
+  if (known && current.resumeAtOpen?.navigationToken === token && !current.resumeAtOpen.userId) {
     // Saved before the hint appears: a restarted worker must still find its owner.
-    current.resumeAtOpen.finishedUserId = titleCompletions.get(current).userId;
+    current.resumeAtOpen.finishedUserId = known.userId;
     await setSession(writeBinding, { [`tab:${tabId}`]: current });
   }
   try {
@@ -1073,7 +1081,8 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
       || current.navigationToken !== token || watchingPlayer(current.player) || current.hintCancelledToken === token
       || !confirmedAnimeMatch(current.match) || Number(current.match.animeId) !== animeId
       || (best.source !== 'browser' && !accountStillCurrent())) return;
-    const finished = titleCheck && titleCompleted(current) ? titleCompletions.get(current) : null;
+    const owner = current.resumeAtOpen?.userId ?? current.resumeAtOpen?.finishedUserId;
+    const finished = known && owner === known.userId && titleCompleted(current) ? known : null;
     await chrome.tabs.sendMessage(tabId, { type: 'anireko-resume-hint', documentToken: token,
       accountBacked: best.source !== 'browser' || Boolean(finished),
       userId: current.resumeAtOpen.userId ?? finished?.userId ?? null, resumeRoute: reply.resumeRoute,
@@ -1115,8 +1124,10 @@ function titleCompleted(state) {
     && sessionIdentityKey(sessionInfoCache) === `user:${known.userId}`;
 }
 
-function refreshActionIcons() {
+function refreshActionIcons(skipChecked = false) {
   for (const [tabId, state] of Object.entries(stateByTab)) {
+    // This tab draws its icon after its own check.
+    if (skipChecked && titleCompletionChecks.has(state)) continue;
     updateActionIcon(Number(tabId), state).catch(() => {});
   }
   // Tabs that this worker has not touched yet still show their last icon.
@@ -1149,7 +1160,7 @@ async function checkTitleCompletion(state, writeBinding) {
   if (!account) return;
   const { userId } = account;
   const key = popupHistoryKey(userId, animeId);
-  const saved = (await chrome.storage.local.get(key))[key];
+  const saved = await savedPopupHistory(key);
   requireLocalWrite(writeBinding);
   const age = Date.now() - saved?.fetchedAt;
   if (age >= 0 && age < POPUP_HISTORY_TTL_MS && validWatchHistorySnapshot(saved.snapshot, userId, animeId)) {
@@ -1167,7 +1178,7 @@ async function checkTitleCompletion(state, writeBinding) {
   let latest, revisionRead;
   do {
     revisionRead = popupHistorySaveRevision;
-    latest = (await chrome.storage.local.get(key))[key];
+    latest = await savedPopupHistory(key);
   } while (revisionRead !== popupHistorySaveRevision);
   requireLocalWrite(writeBinding);
   if (latest?.fetchedAt !== saved?.fetchedAt && validWatchHistorySnapshot(latest?.snapshot, userId, animeId)) {
@@ -1847,6 +1858,18 @@ const POPUP_HISTORY_LIMIT = 100;
 const popupHistoryKey = (userId, animeId) => `popup-history:${userId}:${animeId}`;
 let popupHistoryPrune = Promise.resolve();
 let popupHistorySaveRevision = 0;
+let popupHistoryWrites = Promise.resolve();
+
+// The saved snapshot after every write that started before or during the read.
+async function savedPopupHistory(key) {
+  let revision, saved;
+  do {
+    revision = popupHistorySaveRevision;
+    await popupHistoryWrites;
+    saved = (await chrome.storage.local.get(key))[key];
+  } while (revision !== popupHistorySaveRevision);
+  return saved;
+}
 
 async function savePopupHistory(binding, userId, animeId, snapshot) {
   const key = popupHistoryKey(userId, animeId);
@@ -1854,6 +1877,7 @@ async function savePopupHistory(binding, userId, animeId, snapshot) {
   // Preserve the original ordering against history invalidation. Only the
   // eviction pass waits behind other eviction passes.
   const saved = setLocal(binding, { [key]: { fetchedAt: Date.now(), snapshot } });
+  popupHistoryWrites = Promise.allSettled([popupHistoryWrites, saved]);
   saved.then(() => {
     if (localWriteCurrent(binding)) publishTitleCompletion(userId, animeId, snapshot);
   }).catch(() => {});

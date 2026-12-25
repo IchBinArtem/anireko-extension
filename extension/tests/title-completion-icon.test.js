@@ -339,3 +339,64 @@ test('a snapshot saved during the last storage read is not overwritten', async (
   assert.equal(f.local.data['popup-history:18:101'].snapshot.previously_completed, true);
   assert.equal(f.icons.at(-1), 'recognized:completed');
 });
+
+test('an answer after the hint deadline does not turn the hint green without a saved owner', async () => {
+  let release;
+  const f = hintFixture({ history: () => new Promise(resolve => { release = () => resolve({ previously_completed: true }); }) });
+  const state = await f.prepare();
+  const send = f.context.chrome.tabs.sendMessage;
+  f.context.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === 'anireko-detector-status') { release(); await f.settle(); }
+    return send(id, message);
+  };
+  await f.hint(state);
+  const shown = f.messages.find(message => message.type === 'anireko-resume-hint');
+  assert.equal(f.context.titleCompleted(state), true, 'the answer arrived during the detector round trip');
+  assert.equal(shown.finished, null);
+  assert.equal(shown.userId, null);
+  assert.equal(shown.position, 93);
+});
+
+test('a restarted worker clears untouched icons only when another account signed in', async () => {
+  for (const [previousUser, expected] of [[18, []], [19, [[7, 'recognized:idle']]]]) {
+    const f = fixture();
+    const drawn = [];
+    const session = f.context.chrome.storage.session;
+    await session.set({
+      // Expired: the worker has to ask who is signed in.
+      'popup-session-info-v1': { fetchedAt: Date.now() - 11 * 60_000, user: { id: previousUser, name: 'User' } },
+      'tab:7': { tabId: 7, navigationToken: 'old', recognition: { title: 'Title' },
+        match: { status: 'ok', animeId: 101, exact: true } },
+    });
+    f.context.chrome.action.setIcon = async value => { drawn.push([value.tabId, value.imageData[16]]); };
+    await f.context.currentSessionInfo();
+    await f.settle();
+    assert.deepEqual(drawn, expected);
+    assert.equal(session.data['popup-session-info-v1'].user.id, 18);
+  }
+});
+
+test('an old cached snapshot does not replace the icon of a snapshot saved during the read', async () => {
+  for (const startedBeforeRead of [false, true]) {
+    const f = fixture();
+    const save = () => f.context.savePopupHistory(f.context.captureLocalWrite(), 18, 101,
+      snapshot(18, 101, { previously_completed: true }));
+    await f.local.set({ 'popup-history:18:101': { fetchedAt: Date.now() - 1000,
+      snapshot: snapshot(18, 101, { previously_completed: false }) } });
+    const state = f.open(1);
+    const { get, set } = f.local;
+    f.local.set = async items => { await f.settle(); return set(items); };
+    let reads = 0;
+    f.local.get = async keys => {
+      const value = await get(keys);
+      if (keys === 'popup-history:18:101' && ++reads === 1 && !startedBeforeRead) await save();
+      return value;
+    };
+    const saving = startedBeforeRead ? save() : null;
+    await f.check(state);
+    await saving;
+    await f.settle();
+    assert.equal(f.historyReads, 0);
+    assert.equal(f.icons.at(-1), 'recognized:completed');
+  }
+});
