@@ -158,13 +158,40 @@ test('declining stops the detector on open pages and forgets them', async () => 
   const stopped = [];
   context.chrome.tabs.sendMessage = async (id, message) => { stopped.push([id, message.type]); };
   storage.session.data['tab:9'] = { pageUrl: 'https://site.example/9' };
+  context.chrome.tabs.query = async () => [{ id: 7 }, { id: 11 }];
   const reply = await context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'decline-consent',
     expectedRevision: context.testRevision() });
   assert.equal(reply.ok, true);
-  assert.deepEqual(stopped.sort(), [[7, 'anireko-disable-detector'], [9, 'anireko-disable-detector']]);
+  assert.deepEqual(stopped.map(([id, type]) => `${id} ${type}`).sort(),
+    ['11 anireko-disable-detector', '7 anireko-disable-detector', '9 anireko-disable-detector']);
   assert.deepEqual(Object.keys(context.testTabs), []);
   assert.equal(storage.session.data['tab:9'], undefined);
   assert.ok(storage.local.data['privacy-consent'].declinedAt);
+});
+
+test('a report stops when the tab moves on during the last read', async () => {
+  const { context, calls, storage } = loadWorker();
+  const get = storage.session.get;
+  storage.session.get = async function read(keys) {
+    const value = await get.call(this, keys);
+    if (keys === 'page-reports-sent') {
+      context.captureRecognitionReceipt({ type: 'page-observed', url: 'https://site.example/next', observedAt: Date.now() },
+        { tab: { id: 7 } }, { topFrame: true, documentId: 'new', documentToken: 'new-document-token' });
+    }
+    return value;
+  };
+  const reply = await context.sendPageReport(7, 'anime_missing');
+  assert.deepEqual([reply.status, calls.length], [409, 0]);
+});
+
+test('two reports that finish together are both remembered', async () => {
+  const { context, calls, storage } = loadWorker();
+  const other = 'https://site.example/other';
+  context.testTabs['8'] = { pageUrl: other, probe, players: {} };
+  context.chrome.tabs.get = async id => ({ id, url: id === 7 ? page : other, title: '' });
+  await Promise.all([context.sendPageReport(7, 'anime_missing'), context.sendPageReport(8, 'anime_missing')]);
+  assert.equal(calls.length, 2);
+  assert.equal(storage.session.data['page-reports-sent'].length, 2);
 });
 
 test('a hidden frame is reported only when there is no other', () => {
@@ -172,6 +199,7 @@ test('a hidden frame is reported only when there is no other', () => {
   const ad = { src: 'https://ad.example/', visible: false };
   assert.deepEqual(urls([ad, { src: 'https://player.example/1', visible: true }]), ['https://player.example/1']);
   assert.deepEqual(urls([ad]), ['https://ad.example/']);
+  assert.deepEqual(urls([ad, { src: 'about:blank', visible: true }]), ['https://ad.example/']);
 });
 
 test('a failed report can be sent again', async () => {
