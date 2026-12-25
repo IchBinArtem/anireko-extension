@@ -4594,6 +4594,34 @@ test('candidates left from another recognized title cannot be bound without a fr
   assert.equal(bound.payload.error, 'candidate_not_confirmed');
 });
 
+test('an offered candidate survives a case-only change of the recognized title', async () => {
+  const { context } = loadServiceWorker({ fetchImpl: async () => (
+    { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'SAME TITLE' }, match: {
+    status: 'ambiguous', query: 'Same Title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+  assert.equal((await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same Title' })).ok, true);
+});
+
+for (const changeOnRead of [1, 2]) {
+  test(`a title change during tab check ${changeOnRead} stops the pending choice`, async () => {
+    const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async () => (
+      { ok: true, status: 200, json: async () => ({ data: [] }) }) });
+    vm.runInContext(`stateByTab['5'] = { recognition: { title: 'First title' }, match: {
+      status: 'ambiguous', query: 'First title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+    let reads = 0;
+    chrome.tabs.get = async (id) => {
+      if (++reads === changeOnRead) {
+        vm.runInContext(`stateByTab['5'].recognition = { title: 'Second title' }`, context);
+      }
+      return { id };
+    };
+    const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'First title' });
+    assert.equal(bound.payload.error, 'recognition_state_changed');
+    assert.equal(vm.runInContext("stateByTab['5'].match.status", context), 'ambiguous');
+    assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
+  });
+}
+
 test('unique lexical primary needs no alternative probes even when fallback names are available', async () => {
   const queries = [];
   const { context } = loadServiceWorker({ fetchImpl: async url => {

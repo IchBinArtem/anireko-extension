@@ -4943,7 +4943,7 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   }
   // Offered candidates may come from an alternative page title, so searching
   // the main title again cannot be required to confirm them.
-  let candidate = state.match?.status === 'ambiguous' && state.match.query === recognizedTitle
+  let candidate = state.match?.status === 'ambiguous' && titleSearchKey(state.match.query) === wanted
     ? state.match.candidates?.find((item) => item.animeId === animeId)
     : null;
   if (!candidate) {
@@ -4960,8 +4960,18 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
+  // The page can move to another title during any await; the choice belongs
+  // only to the title it was made for.
+  const titleChanged = () => {
+    const latest = latestRecognitionByTab.get(String(tabId));
+    return titleSearchKey(state.recognition?.title) !== wanted
+      || Boolean(latest && titleSearchKey(latest.title) !== wanted);
+  };
+  const changed = { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
+  if (titleChanged()) return changed;
   await saveManualMatchBinding(wanted, candidate, undefined, writeBinding);
   requireLocalWrite(writeBinding);
+  if (titleChanged()) return changed;
   state.match = {
     status: 'ok',
     query: recognizedTitle,
@@ -4973,8 +4983,11 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   const userKey = sessionIdentityKey(await currentSessionInfo(false, writeBinding));
   const freshTaste = await resolveTasteMatch(candidate.animeId, userKey, writeBinding);
   requireLocalWrite(writeBinding);
+  if (titleChanged()) return changed;
   state.taste = freshTaste;
-  if (await popupTabExists(tabId)) {
+  const tabExists = await popupTabExists(tabId);
+  if (titleChanged()) return changed;
+  if (tabExists) {
     await syncCurrentOrHistoryFromPopup(state, { confirmLegacyHistory: true }, writeBinding);
   }
   await persistPopupTabState(tabId, state, writeBinding);
