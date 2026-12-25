@@ -402,7 +402,7 @@ function dreamCastSensorFixture(url = 'https://dreamerscast.com/home/release/621
   const context=vm.createContext({document,window,location:new URL(url),
     chrome:{runtime:{id:'test-extension-id',onMessage:{addListener(){}},sendMessage(m){sent.push(m);return Promise.resolve();}}},
     getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'}),MutationObserver:class{observe(){} disconnect(){}},
-    Element:class{},Node:{ELEMENT_NODE:1},setTimeout(){},setInterval(){return 1;},clearInterval(){},queueMicrotask(){},URL});
+    Element:class{},Node:{ELEMENT_NODE:1},setTimeout(){},clearTimeout(){},setInterval(){return 1;},clearInterval(){},queueMicrotask(){},URL});
   for(const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(extensionDir,file),'utf8'),context,{filename:file});
   return {old,next,url,sent,proof(n){for(const fn of listeners.get('anireko-dreamcast-prototype')||[])fn({detail:JSON.stringify({episode:n})});},

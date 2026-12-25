@@ -317,7 +317,7 @@ function receiptFixture() {
     chrome:{runtime:{id:'extension',onMessage:{addListener(){}},sendMessage(m){sent.push(m);return Promise.resolve();}}},
     getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'}),
     MutationObserver:class {observe(){} disconnect(){}},Element:class{},Node:{ELEMENT_NODE:1},
-    setTimeout(){},setInterval(){return 1;},clearInterval(){},queueMicrotask(){},URL});
+    setTimeout(){},clearTimeout(){},setInterval(){return 1;},clearInterval(){},queueMicrotask(){},URL});
   for(const file of ['lib/recognition.js','lib/progress.js','content/media-detector.js'])
     vm.runInContext(fs.readFileSync(path.join(root,file),'utf8'),context,{filename:file});
   const source=fs.readFileSync(path.join(root,'service-worker.js'),'utf8');

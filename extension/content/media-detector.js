@@ -19,6 +19,11 @@
   let metadataSignature = '';
   let observedUrl = '';
   let lastShadowScanAt = 0;
+  let shadowPlayer = null;
+  let lastPlayerWalkAt = -Infinity;
+  let changedSincePlayerWalk = false;
+  let playerWalkTimer = null;
+  let pollingUndecided = false;
   let playerInteractionReported = false;
   let dreamCastProof = null;
   const supportsNavigation = Boolean(window.navigation?.addEventListener);
@@ -340,7 +345,51 @@
     });
   }
 
-  function hasPlayerElement() {
+  function resetPlayerWalk() {
+    clearTimeout(playerWalkTimer);
+    playerWalkTimer = null;
+    shadowPlayer = null;
+    lastPlayerWalkAt = -Infinity;
+    pollingUndecided = false;
+  }
+
+  // A change arrived during the pause, so look once more when it ends.
+  function schedulePlayerWalk(delay) {
+    playerWalkTimer ??= setTimeout(() => {
+      playerWalkTimer = null;
+      // After a navigation the new page is evaluated by its own change.
+      if (location.href !== observedUrl) return;
+      reportTopMetadata(true);
+      if (pollingUndecided) updateFrameVisibilityPolling(true);
+    }, delay);
+  }
+
+  function hasShadowPlayer(isPlayer, onPageChange) {
+    // A player moved into a frame stays connected, but to another document.
+    if (shadowPlayer?.isConnected && shadowPlayer.ownerDocument === document && isPlayer(shadowPlayer)) return true;
+    shadowPlayer = null;
+    const now = Date.now();
+    const elapsed = now - lastPlayerWalkAt;
+    // Page changes can come on every frame. Clicks, navigation and timers
+    // are rare and always get a fresh answer.
+    if (onPageChange) {
+      if (!changedSincePlayerWalk) return false;
+      if (elapsed >= 0 && elapsed < 1000) {
+        schedulePlayerWalk(1000 - elapsed);
+        return false;
+      }
+    }
+    lastPlayerWalkAt = now;
+    changedSincePlayerWalk = false;
+    const inShadow = [];
+    forEachShadowRoot((root) => inShadow.push(...root.querySelectorAll('video, iframe')));
+    shadowPlayer = inShadow.find(isPlayer) || null;
+    // A waiting timer stays: it may still have to decide about frame polling.
+    // It does not walk again unless the page changes after this walk.
+    return Boolean(shadowPlayer);
+  }
+
+  function hasPlayerElement(onPageChange = false) {
     // Player containers count too: animevost-style pages ship empty
     // `<div id="player">` shells and build the actual video/iframe with JS
     // much later (or on click) — recognition must not wait for that.
@@ -350,11 +399,10 @@
       return width >= 240 && height >= 135 && isLocallyVisible(element);
     };
     // This runs on every page change. The shadow walk visits thousands of
-    // elements, so do it only when the document itself shows no player.
+    // elements, so do it only when the document itself shows no player, and
+    // at most once per second while the page keeps changing.
     if (Array.from(document.querySelectorAll('video, iframe')).some(isPlayer)) return true;
-    const inShadow = [];
-    forEachShadowRoot((root) => inShadow.push(...root.querySelectorAll('video, iframe')));
-    return inShadow.some(isPlayer);
+    return hasShadowPlayer(isPlayer, onPageChange);
   }
 
   function isPlayerInteractionTarget(target) {
@@ -1215,7 +1263,7 @@
     if (video) reportPlayerState(video, 'episode-change');
   }, true);
 
-  function likelyAnimePage(title) {
+  function likelyAnimePage(title, onPageChange = false) {
     // location.href в haystack: SPA-сайты (anilibria) не пишут «аниме» в
     // метаданные, но путь содержит /anime/ — лукараунды матчат по границе '/'.
     const haystack = [
@@ -1229,7 +1277,7 @@
     ].join(' ');
     const hasAnimeSignal = /(?<![a-zа-яё])(?:аниме|anime)(?![a-zа-яё])/iu.test(haystack)
       || recognitionApi.hasEpisodeMarker(title + ' ' + document.title);
-    return (hasAnimeSignal || isDreamCastRelease()) && hasPlayerElement();
+    return (hasAnimeSignal || isDreamCastRelease()) && hasPlayerElement(onPageChange);
   }
 
   function topPageTitle() {
@@ -1243,10 +1291,10 @@
     });
   }
 
-  function reportTopMetadata() {
+  function reportTopMetadata(onPageChange = false) {
     if (window !== window.top) return;
     const title = topPageTitle();
-    if (!title || !likelyAnimePage(title)) return;
+    if (!title || !likelyAnimePage(title, onPageChange)) return;
     const alternativeTitles = recognitionApi.currentTitleAlternatives(document, title);
     const signature = JSON.stringify([location.href, title, alternativeTitles]);
     if (metadataSignature === signature) return;
@@ -1300,7 +1348,22 @@
     if (nativeFrameSlotId(replacement) !== previousSlot) replacedFrameSlots.set(replacement, previousSlot);
   }
 
-  function reportFrameVisibility() {
+  function updateFrameVisibilityPolling(onPageChange) {
+    const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle(), onPageChange)
+      : Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
+    // The answer is not known until the postponed walk, so keep things as they are.
+    pollingUndecided = !shouldPoll && changedSincePlayerWalk && playerWalkTimer !== null;
+    if (pollingUndecided) return;
+    if (!frameVisibilityTimer && shouldPoll) {
+      frameVisibilityTimer = setInterval(reportFrameVisibility, 5000);
+    } else if (frameVisibilityTimer && !shouldPoll) {
+      clearInterval(frameVisibilityTimer);
+      frameVisibilityTimer = null;
+    }
+  }
+
+  // Also used as an event listener, so only an explicit true means a page change.
+  function reportFrameVisibility(onPageChange) {
     const childFrames = deepQueryAll('iframe')
       .filter((frame) => /^https?:/iu.test(frame.src || '') && frame.src.length <= 2000)
       .slice(0, 50);
@@ -1336,14 +1399,7 @@
           }
         };
       });
-    const ownsVideo = Boolean(document.querySelector('video')) || deepQueryAll('video').length > 0;
-    const shouldPoll = window === window.top ? likelyAnimePage(topPageTitle()) : ownsVideo;
-    if (!frameVisibilityTimer && shouldPoll) {
-      frameVisibilityTimer = setInterval(reportFrameVisibility, 5000);
-    } else if (frameVisibilityTimer && !shouldPoll) {
-      clearInterval(frameVisibilityTimer);
-      frameVisibilityTimer = null;
-    }
+    updateFrameVisibilityPolling(onPageChange === true);
     safeSendMessage({
       type: 'frame-visibility',
       visibilitySequence: ++frameVisibilitySequence,
@@ -1410,6 +1466,7 @@
     if (supportsNavigation && location.href.split('#', 1)[0] !== initialDreamCastUrl) dreamCastNavigatedAway = true;
     if (location.href === observedUrl) return;
     refreshResumeRoute();
+    resetPlayerWalk();
     if (!supportsNavigation || dreamCastNavigatedAway) dreamCastProof = null;
     lastEpisode = null;
     eventEpisode = null;
@@ -1446,6 +1503,7 @@
   function activateObserver(isTop) {
     if (mediaObserver) return;
     mediaObserver = new MutationObserver((records) => {
+      changedSincePlayerWalk = true;
       handleUrlChangeIfAny();
       for (const video of connectedVideos) {
         if (video.isConnected) continue;
@@ -1533,10 +1591,10 @@
       if (episodeUiAdded || voiceUiChanged) reportVoiceIfChanged();
       // Metadata can hydrate or disappear independently of player mutations.
       // The signature suppresses unchanged rescans and repeated network work.
-      if (isTop) reportTopMetadata();
+      if (isTop) reportTopMetadata(true);
       if (mediaAdded || episodeUiAdded || visibilityChanged) {
-        if (isTop) reportTopMetadata();
-        reportFrameVisibility();
+        if (isTop) reportTopMetadata(true);
+        reportFrameVisibility(true);
       }
     });
     mediaObserver.observe(document.documentElement, {
