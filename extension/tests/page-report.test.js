@@ -313,18 +313,41 @@ test('a press from before leaving and coming back to a page does not count', asy
   await update(first);
   const away = { ...first, url: 'https://site.example/other', observedAt: at + 2000 };
   const back = { ...first, observedAt: at + 3000 };
+  const { players } = context.testTabs['7'];
+  players[3] = { position: 360, duration: 1400 };
   receive(away);
   receive(back);
   await update(away);
   await update(back);
+  assert.equal(context.testTabs['7'].players[3].position, 360);
   await update({ type: 'player-interaction', interactionKind: 'pointer', observedAt: at + 1000 }, page);
   assert.equal(context.testTabs['7'].playerInteractionAt, undefined);
   await update({ type: 'player-interaction', interactionKind: 'pointer', observedAt: at + 4000 }, page);
   assert.equal(context.testTabs['7'].playerInteractionAt, at + 4000);
 });
 
+test('the end of the wait from an earlier visit does not settle a new attempt', async () => {
+  const { context, storage } = loadWorker({ status: 200, statsBase: 'https://stats.example',
+    consent: { version: 1, acceptedAt: 1, diagnostics: true } });
+  storage.local.data['start-screen'] = { version: 1, acceptedAt: 1 };
+  const { update } = topPage(context);
+  const at = Date.now() - 5000;
+  Object.assign(context.testTabs['7'], { navigationToken: 'top-document-token', topDocumentId: 'top', pageNavigationAt: at, usagePage: 'p' });
+  vm.runInContext('globalThis.testUsage = usageStats', context);
+  await context.testUsage.activity();
+  await context.testUsage.page({ key: 'p', epoch: context.testUsage.epoch(), result: 'recognized', ms: 1 });
+  assert.equal(await context.testUsage.press({ key: 'p', at: at + 10 }), true);
+  for (const [observedAt, missing] of [[at - 1, 0], [at + 15_010, 1]]) {
+    await update({ type: 'player-deadline', url: page, probe, observedAt });
+    for (let i = 0; i < 30; i += 1) await new Promise(setImmediate);
+    assert.equal(storage.local.data['usage-stats'].record.missing, missing);
+  }
+});
+
 test('a page counts only while it is open, and nothing is noted without a collector', async () => {
-  for (const [statsBase, leave, counted] of [['https://stats.example', false, 1], ['https://stats.example', true, 0], [null, false, 0]]) {
+  for (const [statsBase, leave, counted] of [['https://stats.example', null, 1],
+    ['https://stats.example', ['https://site.example/other'], 0], ['https://stats.example', ['https://site.example/other', page], 0],
+    [null, null, 0]]) {
     const { context, storage } = loadWorker({ status: 200, statsBase });
     storage.local.data['privacy-consent'] = { version: 1, acceptedAt: 1, diagnostics: true };
     storage.local.data['start-screen'] = { version: 1, acceptedAt: 1 };
@@ -338,7 +361,7 @@ test('a page counts only while it is open, and nothing is noted without a collec
     receive(titled);
     const pending = update(titled);
     while (!answer) await new Promise(setImmediate);
-    if (leave) receive({ type: 'page-observed', url: 'https://site.example/other', probe, observedAt: at + 500 });
+    leave?.forEach((url, i) => receive({ type: 'page-observed', url, probe, observedAt: at + 500 + i }));
     answer({ status: 'none' });
     await pending.catch(() => {});
     for (let i = 0; i < 30; i += 1) await new Promise(setImmediate);

@@ -238,6 +238,23 @@ test('broken statistics storage does not stop a deletion', async () => {
   assert.deepEqual(f.storage.local.data, {});
 });
 
+test('details from before a switch off are never sent, also when storage failed meanwhile', async () => {
+  const f = setup();
+  await f.stats.activity();
+  await settled();
+  await f.stats.page({ key: 'old', epoch: f.stats.epoch(), result: 'recognized', ms: 1 });
+  const turn = diagnostics => f.stats.change(() => f.storage.local.set({ 'privacy-consent': { version: 1, acceptedAt: 1, diagnostics } }));
+  const { get } = f.storage.session;
+  f.storage.session.get = async () => { throw new Error('broken'); };
+  await turn(false);
+  f.storage.session.get = get;
+  await turn(true);
+  await f.stats.apiError('search', 500, f.stats.epoch());
+  await settled();
+  assert.deepEqual(f.sent('history').flatMap(body => body.events.map(event => event.n)), ['api_error']);
+  assert.equal(f.storage.local.data['usage-stats'].record, null);
+});
+
 test('a request that failed after the switch changed is not recorded', async () => {
   const f = setup();
   await f.stats.activity();

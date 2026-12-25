@@ -1628,7 +1628,8 @@ function readablePlayer(state) {
 function noteRecognition(tabId, state, epoch) {
   const result = { ok: 'recognized', ambiguous: 'ambiguous', none: 'not_found' }[state.match?.status];
   // The first answer counts, and only while its page is still the open one.
-  if (!usageStats.enabled || !result || state.usageCounted || !stateMatchesLatestReceipt(tabId, state)) return;
+  if (!usageStats.enabled || !result || state.usageCounted || !stateMatchesLatestReceipt(tabId, state)
+    || pageReopened(tabId, state)) return;
   state.usageCounted = true;
   usageStats.page({ key: usagePage(state), epoch, result,
     ms: Date.now() - (state.pageNavigationAt || state.recognition.observedAt) }).catch(() => {});
@@ -4644,15 +4645,12 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     // A validated page-observed arrival already fences the new native document;
     // its consent read may finish after recognition's independent consent read.
     const pendingNavigation = receipt?.message.type === 'page-observed';
-    // Leaving and coming back inside one document ends with the same address and
-    // token. Only the later opening time tells the two visits apart.
-    const reopened = pendingNavigation && receipt.message.observedAt > current.pageNavigationAt;
     if (changedDocument && message.type !== 'page-observed' && !pendingNavigation) {
       current.lastRejectReason = 'stale_navigation';
       return;
     }
     if ((message.type === 'page-observed' || pendingNavigation)
-      && (changedDocument || reopened || (current.pageUrl && current.pageUrl !== documentUrl))) {
+      && (changedDocument || (current.pageUrl && current.pageUrl !== documentUrl))) {
       invalidateWatchController();
       invalidateActionPresentation(tabId);
       current = { players: {}, frames: [], frameReports: {}, documents: {} };
@@ -4666,6 +4664,12 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     // A title that arrives right behind page-observed supersedes it before its
     // state is published. The receipt still knows when the page was opened.
     if (receipt) current.pageNavigationAt ||= receipt.message.observedAt;
+    if (pageReopened(tabId, current)) {
+      // A new visit needs its own press. Players stay: their last sample rejects late older ones.
+      current.pageNavigationAt = receipt.message.observedAt;
+      for (const key of ['playerInteractionAt', 'playerInteractionPageUrl', 'playerInteractionNavigationAt',
+        'usagePage', 'usageCounted', 'usagePress', 'usageFound']) delete current[key];
+    }
   } else {
     const receipt = latestTopDocumentByTab.get(tabId);
     const topPending = receipt && !sameTopDocument(receipt,
@@ -4700,7 +4704,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.probe = message.probe;
     current.pageUrl ||= message.url;
   }
-  if (message.type === 'player-deadline' && current.usagePage) {
+  if (message.type === 'player-deadline' && current.usagePage && message.observedAt > current.pageNavigationAt) {
     usageStats.player({ key: current.usagePage, readable: readablePlayer(current), at: message.observedAt,
       probe: message.probe || {}, host: httpHost(current.pageUrl) }).catch(() => {});
   }
@@ -5839,6 +5843,12 @@ function sameTopDocument(receipt, context, url) {
     && receipt.documentToken === context.documentToken && receipt.url === url;
 }
 
+// Leaving and coming back inside one document ends with the same address and
+// token. Only the later opening time tells the two visits apart.
+function pageReopened(tabId, state) {
+  const opened = latestTopDocumentByTab.get(String(tabId))?.message;
+  return opened?.type === 'page-observed' && opened.observedAt > state.pageNavigationAt;
+}
 function stateMatchesLatestReceipt(tabId, state) {
   const receipt = latestTopDocumentByTab.get(String(tabId));
   if (receipt && !sameTopDocument(receipt,

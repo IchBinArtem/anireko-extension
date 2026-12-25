@@ -58,6 +58,8 @@
     // Changes with every answer about statistics and with a deletion. What started
     // before it, a lookup or a request, changes nothing after it.
     let epoch = 0;
+    // The storage failed right after a change: details from before it may still be there.
+    let unsettled = false;
     let checkedDay = '';
     let checkedAt = 0;
     const requests = new Set();
@@ -87,12 +89,13 @@
         state: local[STATE_KEY] || { gen: 0 }, run: session[RUN_KEY] || {} };
       data.stored = [JSON.stringify(data.state), JSON.stringify(data.run)];
       // The stored switch decides, also when it changed while no worker was running.
-      if (Boolean(data.state.on) !== stats) {
+      if (Boolean(data.state.on) !== stats || (unsettled && data.state.on)) {
         data.state = { ...data.state, on: stats, gen: data.state.gen + 1, record: null };
         data.run = { ...data.run, pages: {}, history: null };
         newGeneration();
         await save(data);
       }
+      unsettled = false;
       return data;
     }
 
@@ -115,7 +118,7 @@
         } finally {
           newGeneration();
           checkedDay = '';
-          await load().catch(() => {});
+          await load().catch(() => { unsettled = true; });
         }
       });
     }
