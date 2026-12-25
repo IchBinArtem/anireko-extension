@@ -4929,9 +4929,6 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
     || query.length < 2 || query.length > 180) {
     return { ok: false, status: 400, payload: { error: 'invalid_binding' } };
   }
-  if (!await privacyConsentAccepted()) {
-    return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
-  }
   const state = await popupTabState(tabId, writeBinding);
   const recognizedTitle = String(state?.recognition?.title || '').trim();
   const wanted = titleSearchKey(recognizedTitle);
@@ -4940,6 +4937,10 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   }
   const pageUrl = state.pageUrl;
+  const page = { documentId: state.topDocumentId, documentToken: state.navigationToken };
+  if (!await privacyConsentAccepted()) {
+    return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
+  }
   if (!await popupTabExists(tabId)) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
@@ -4966,7 +4967,9 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   // belongs only to the one it was made for.
   const pageChanged = () => {
     const latest = latestRecognitionByTab.get(String(tabId));
-    return state.pageUrl !== pageUrl || !stateMatchesLatestReceipt(tabId, state)
+    // Late alternative titles on the same page must not cancel the choice.
+    const receipt = latestTopDocumentByTab.get(String(tabId));
+    return state.pageUrl !== pageUrl || (receipt && !sameTopDocument(receipt, page, pageUrl))
       || titleSearchKey(state.recognition?.title) !== wanted
       || Boolean(latest && (latest.url !== pageUrl || titleSearchKey(latest.title) !== wanted));
   };

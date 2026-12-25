@@ -4652,6 +4652,38 @@ test('a choice made for the title shown in the popup is not applied to the next 
   assert.equal((await storage.local.get('manual-match-bindings'))['manual-match-bindings'], undefined);
 });
 
+for (const [name, readsBefore, latest, expected] of [
+  ['late alternative titles keep the choice', 2, { url: 'https://anime.example/a', title: 'Same title', alternativeTitles: ['Late'] }, true],
+  ['a same-title page opened right after the click cancels it', 0, { url: 'https://anime.example/b', title: 'Same title' }, false],
+]) {
+  test(name, async () => {
+    const { context, chrome, storage } = loadServiceWorker({ fetchImpl: async () => (
+      { ok: true, status: 200, json: async () => ({ data: [{ id: 7, title: 'Same title' }] }) }) });
+    vm.runInContext(`stateByTab['5'] = { pageUrl: 'https://anime.example/a',
+      recognition: { url: 'https://anime.example/a', title: 'Same title' },
+      match: { status: 'ambiguous', query: 'Same title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+    const arrive = () => vm.runInContext(`{ const latest = ${JSON.stringify(latest)};
+      latestRecognitionByTab.set('5', latest);
+      if (latest.url !== stateByTab['5'].pageUrl) Object.assign(stateByTab['5'], { pageUrl: latest.url,
+        recognition: latest, match: { status: 'ok', query: latest.title, animeId: 8, exact: true } }); }`, context);
+    let reads = 0;
+    chrome.tabs.get = async (id) => { if (++reads === readsBefore) arrive(); return { id }; };
+    if (!readsBefore) {
+      const get = storage.local.get;
+      let first = true;
+      storage.local.get = async (...args) => {
+        if (first) { first = false; arrive(); }
+        return get.apply(storage.local, args);
+      };
+    }
+    const bound = await context.bindPopupAnime({ tabId: 5, animeId: 7, query: 'Same title', title: 'Same title' });
+    assert.equal(bound.ok, expected);
+    const saved = (await storage.local.get('manual-match-bindings'))['manual-match-bindings'];
+    assert.equal(Boolean(saved), expected);
+    assert.equal(vm.runInContext("stateByTab['5'].match.animeId", context), expected ? 7 : 8);
+  });
+}
+
 test('unique lexical primary needs no alternative probes even when fallback names are available', async () => {
   const queries = [];
   const { context } = loadServiceWorker({ fetchImpl: async url => {
