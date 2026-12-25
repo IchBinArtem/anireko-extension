@@ -722,6 +722,37 @@ for (const scenario of ['same-episode', 'waiting', 'not-started'] as const) {
   });
 }
 
+test('a finished title marks the toolbar icon and the page hint before the popup is opened', async ({}, testInfo) => {
+  const { page, tabId } = await localPopupPage('TestUser', '?resume=active', false);
+  try {
+    const animeId = (await storedTabState(tabId))!.match!.animeId;
+    await worker.evaluate(async (id) => {
+      await (globalThis as any).AniRekoTestHooks.seedLocalHistory({ days: {}, records: { recent: {
+        animeId: id, episode: 1, position: 93, duration: 1400, lastWatchedAt: Date.now(), voice: 'AniStar',
+      } } });
+      const scope = globalThis as any;
+      scope.sentHints = [];
+      scope.originalSendMessage = chrome.tabs.sendMessage;
+      chrome.tabs.sendMessage = ((...args: any[]) => {
+        if (args[1]?.type === 'anireko-resume-hint') scope.sentHints.push(args[1]);
+        return scope.originalSendMessage.apply(chrome.tabs, args);
+      }) as typeof chrome.tabs.sendMessage;
+    }, animeId);
+    await page.reload();
+    await page.bringToFront();
+    await expect.poll(() => worker.evaluate((id) => {
+      const scope = globalThis as any;
+      return scope.actionIconRenderKey(scope.AniRekoTestHooks.stateForTab(id) || {});
+    }, tabId)).toBe('recognized:completed');
+    await expect(page.locator('[data-anireko-resume-hint]')).toBeVisible();
+    expect(await worker.evaluate(() => (globalThis as any).sentHints.at(-1).finished)).toEqual({ rewatch: 2 });
+    await page.screenshot({ path: testInfo.outputPath('page-hint.png') });
+  } finally {
+    await worker.evaluate(() => { chrome.tabs.sendMessage = (globalThis as any).originalSendMessage; });
+    await page.close();
+  }
+});
+
 for (const status of ['active', 'rewatch', 'paused', 'noDate'] as const) {
   test(`popup current-cycle resume restores saved position and voice (${status})`, async ({}, testInfo) => {
     const accountName = status === 'active' ? 'Александра ОченьДлиннаяФамилияБезПробелов' : 'TestUser';

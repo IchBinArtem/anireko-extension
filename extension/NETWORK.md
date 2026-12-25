@@ -14,7 +14,11 @@ for popup rendering. Missing snapshots load asynchronously, and snapshots at
 least 24 hours old refresh in the background. The journal's authoritative history
 read after a write also updates the saved popup snapshot. Playback can reuse
 that same snapshot for up to 24 hours within the existing account and document
-guards. The command receipt is historical, so it cannot replace the readback.
+guards. With account sync on, a confirmed title without a fresh snapshot causes one
+history GET per opened page, and one more if the account or extension settings change there. It decides whether the toolbar icon and the page
+hint show the green "finished" state, and fills the same
+snapshot that the popup and playback reuse. A sign-out made outside the extension is
+noticed at the next session check. The command receipt is historical, so it cannot replace the readback.
 Account, history and resume render in order. When a navigation interrupts the
 refresh after an acknowledged progress POST, the popup can finish the
 account-bound history GET described below. Unknown adopted history still suppresses resume.
@@ -33,6 +37,7 @@ cross-extension-ID migration is introduced.
 | Catalog match | Cleaned current anime title, up to four adjacent alternative titles, or a manual catalog-search query | After first-run disclosure, when Chrome allows AniReko on a page that looks like anime; manual search requires an explicit popup action |
 | Taste match | AniReko anime ID | Signed-in user on a recognized title |
 | Account check | AniReko session cookie | Popup on a recognized anime page / account-bound sync and progress-read checks |
+| Finished-title check on the icon | Anime ID, expected bound user ID | Account sync on + confirmed title without a saved snapshot from the last 24 hours |
 | Status sync | Anime ID, status, expected bound user ID | Explicit account sync + trusted top origin |
 | Progress sync | Anime ID, episode, position, duration, voice, expected bound user ID | Explicit account sync + trusted top origin |
 | Unsupported-player diagnostic | Hostname and compact structural probe | Separate diagnostics opt-in |
