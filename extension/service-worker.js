@@ -1740,6 +1740,7 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
 // page from trusted tab state, never from the popup. One report per page and kind
 // in a browser session; the site keeps one a day.
 const PAGE_REPORTS_KEY = 'page-reports-sent';
+const pageReportsSent = new Set();
 let pageReportsSaving = Promise.resolve();
 async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite()) {
   if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
@@ -1749,8 +1750,11 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite()) {
     return { ok: false, status: 403, payload: { error: 'privacy_consent_required' } };
   }
   const saved = await popupTabState(tabId, writeBinding);
+  const stored = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
+  // The last read. From here to the request nothing waits, so a refusal, another
+  // page or a late recognition cannot slip in between the checks and the sending.
   const tab = await chrome.tabs.get(tabId);
-  // The reads above yielded: the page may have been recognized or left meanwhile.
+  requireLocalWrite(writeBinding);
   const state = stateByTab[String(tabId)] || saved;
   const report = state?.pageUrl && stateMatchesLatestReceipt(tabId, state) && state.pageUrl === saved?.pageUrl && normalizedUrl(tab.url) === normalizedUrl(state.pageUrl)
     ? AniRekoPageReport.build({
@@ -1762,28 +1766,25 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite()) {
     }) : null;
   if (!report) return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   const pageKey = `${kind}:${report.page_url}`;
+  if (pageReportsSent.has(pageKey) || stored.includes(pageKey)) {
+    return { ok: true, status: 200, payload: { duplicate: true } };
+  }
   if (diagInFlight.has(pageKey)) return { ok: true, status: 202, payload: { pending: true } };
   diagInFlight.add(pageKey);
   try {
-    const session = await chrome.storage.session.get(PAGE_REPORTS_KEY);
-    if ((session[PAGE_REPORTS_KEY] || []).includes(pageKey)) {
-      return { ok: true, status: 200, payload: { duplicate: true } };
-    }
-    // «Не использовать» in another window may have come while this one waited.
-    requireLocalWrite(writeBinding);
-    // So may have another page in the same tab.
-    if ((stateByTab[String(tabId)] || state).pageUrl !== state.pageUrl || !stateMatchesLatestReceipt(tabId, state)) {
-      return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
-    }
     usageStats.report(usagePage(state), kind === 'anime_missing' ? 'page' : 'player').catch(() => {});
     const response = await apiClient.request('page-report', { payload: report });
     if (!response.ok) return response;
-    // One writer at a time: two reports may finish together.
-    pageReportsSaving = pageReportsSaving.catch(() => {}).then(async () => {
-      const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
-      await chrome.storage.session.set({ [PAGE_REPORTS_KEY]: [...sent, pageKey].slice(-50) });
-    });
-    await pageReportsSaving;
+    // Local data deleted meanwhile stays deleted.
+    if (localWriteCurrent(writeBinding)) {
+      pageReportsSent.add(pageKey);
+      // One writer at a time: two reports may finish together.
+      pageReportsSaving = pageReportsSaving.then(async () => {
+        const sent = (await chrome.storage.session.get(PAGE_REPORTS_KEY))[PAGE_REPORTS_KEY] || [];
+        await setSession(writeBinding, { [PAGE_REPORTS_KEY]: [...sent, pageKey].slice(-50) });
+      }).catch(() => {});
+      await pageReportsSaving;
+    }
     return { ok: true, status: 204, payload: { duplicate: false } };
   } finally {
     diagInFlight.delete(pageKey);
@@ -5802,6 +5803,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       historyCache = null;
       historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;
+      pageReportsSent.clear();
       searchInFlight.clear();
       tasteCache.clear();
       tasteInFlight.clear();
