@@ -3685,9 +3685,11 @@ test('clear during later diagnostics read cannot resurrect the old accepted choi
   const pending = context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'set-diagnostics',
     diagnostics: true, expectedRevision: runtime.payload.localWriteRevision });
   await entered;
-  await context.handlePopupRequest({ type: 'popup-delete-local-data' });
+  // The deletion cancels the choice in progress and waits for it to end.
+  const deletion = context.handlePopupRequest({ type: 'popup-delete-local-data' });
   release();
   await assert.rejects(pending, /write_binding_changed/);
+  await deletion;
   assert.deepEqual(await original(null), {});
 });
 
