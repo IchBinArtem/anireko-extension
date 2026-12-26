@@ -63,6 +63,8 @@
     let checkedDay = '';
     let checkedAt = 0;
     const requests = new Set();
+    let posted = 0;
+    let policyFrom = 0;
 
     // One owner of the state: operations run one by one and never wait for the network.
     function run(operation) {
@@ -83,8 +85,10 @@
       const consent = local[CONSENT_KEY];
       const start = local[START_KEY];
       const counted = consent?.version === 1 && Number.isFinite(consent.acceptedAt)
-        && !Object.hasOwn(consent, 'declinedAt') && Number.isFinite(start?.acceptedAt);
-      const stats = counted && consent.diagnostics === true;
+        && !Object.hasOwn(consent, 'declinedAt');
+      // Launches and days are counted for everyone who uses AniReko. An answer given
+      // before the start screen existed does not cover the detailed statistics.
+      const stats = counted && consent.diagnostics === true && Number.isFinite(start?.acceptedAt);
       const data = { counted, stats, fresh: start?.fresh === true,
         state: local[STATE_KEY] || { gen: 0 }, run: session[RUN_KEY] || {} };
       data.stored = [JSON.stringify(data.state), JSON.stringify(data.run)];
@@ -144,7 +148,7 @@
           requests.delete(controller);
         }
       })();
-      return { response };
+      return { response, order: posted += 1 };
     }
 
     // Marks the launch and the day before anything is sent: a lost request is not repeated.
@@ -181,12 +185,15 @@
       await run(async () => {
         const data = await load();
         if (epoch !== sent.epoch) return;
-        applyPolicy(data, reply.payload);
+        applyPolicy(data, reply.payload, sent.order);
         await save(data);
       });
     }
 
-    function applyPolicy(data, { history, sample_bps }) {
+    // A late answer to an earlier request does not replace a newer one.
+    function applyPolicy(data, { history, sample_bps }, order) {
+      if (order < policyFrom) return;
+      policyFrom = order;
       data.state.policy = { history, sample_bps, at: now() };
       if (!history) data.run.history = null;
     }
@@ -307,7 +314,7 @@
         if ([202, 400, 403, 413, 415].includes(reply.status)) {
           history.upload = null;
           if (reply.status !== 202) history.gap = true;
-          if (reply.status === 403 && validPolicy(reply.payload)) applyPolicy(data, reply.payload);
+          if (reply.status === 403 && validPolicy(reply.payload)) applyPolicy(data, reply.payload, sent.order);
         } else {
           history.upload.nextAt = now() + Math.max(MINUTE, Math.min(reply.retryAfter * 1000 || 0, DAY));
         }

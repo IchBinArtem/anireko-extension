@@ -64,6 +64,33 @@ test('site names, sample and time groups follow the contract examples', () => {
   }
 });
 
+test('a user of an earlier version is counted at once, without detailed statistics', async () => {
+  for (const start of [{}, { 'start-screen': { version: 1 } }]) {
+    const f = setup({ local: { 'privacy-consent': { version: 1, acceptedAt: 1, diagnostics: true }, ...start } });
+    await f.stats.activity();
+    await f.missing('a').catch(() => {});
+    assert.deepEqual(f.sent('basic').map(({ event, stats }) => [event, stats]), [['launch', false], ['day_returning', false]]);
+    assert.equal(f.storage.local.data['usage-stats'].record, null);
+    assert.equal(f.sent('history').length, 0);
+  }
+  const refused = setup({ local: { 'privacy-consent': { version: 1, declinedAt: 1 } } });
+  await refused.stats.activity();
+  assert.equal(refused.calls.length, 0);
+});
+
+test('a late answer to an earlier request does not replace the newer policy', async () => {
+  const f = setup();
+  const answers = [];
+  f.basic = () => new Promise(done => answers.push(policy => done({ status: 200, json: async () => policy })));
+  const opened = f.stats.activity();
+  while (answers.length < 2) await new Promise(setImmediate);
+  answers[1]({ history: false, sample_bps: 0 });
+  await settled();
+  answers[0]({ history: true, sample_bps: 10_000 });
+  await opened;
+  assert.equal(f.storage.local.data['usage-stats'].policy.history, false);
+});
+
 test('without a collector address nothing is read, stored or sent', async () => {
   const f = setup({ baseUrl: null });
   await f.stats.activity();
@@ -74,9 +101,8 @@ test('without a collector address nothing is read, stored or sent', async () => 
   assert.deepEqual([f.calls.length, f.storage.local.reads, f.storage.session.reads], [0, 0, 0]);
 });
 
-test('nothing is counted before the first screen is accepted or after a refusal', async () => {
-  for (const local of [{}, { 'privacy-consent': { version: 1, acceptedAt: 1, diagnostics: true } },
-    { ...accepted(), 'privacy-consent': { version: 1, declinedAt: 1 } }]) {
+test('nothing is counted before AniReko is turned on or after a refusal', async () => {
+  for (const local of [{}, { 'start-screen': { version: 1 } }, { ...accepted(), 'privacy-consent': { version: 1, declinedAt: 1 } }]) {
     const f = setup({ local });
     await f.stats.activity();
     await f.stats.page({ key: 'a', epoch: f.stats.epoch(), result: 'not_found', ms: 1 });

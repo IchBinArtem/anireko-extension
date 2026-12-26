@@ -11,6 +11,9 @@ test('native Chrome host access recognizes the real animesss page in all frames'
   const extensionPath = path.join(root, 'extension');
   const userDataDir = path.join(root, 'profile');
   fs.cpSync(sourceExtensionPath, extensionPath, { recursive: true });
+  // The real site and catalog, but no counters in the real statistics.
+  fs.writeFileSync(path.join(extensionPath, 'lib', 'runtime-config.js'),
+    "globalThis.AniRekoRuntimeConfig = Object.freeze({ apiBase: 'https://anireko.com', statsBase: null, testMode: false });\n", 'utf8');
   let context: BrowserContext | null = null;
   try {
     context = await chromium.launchPersistentContext(userDataDir, {

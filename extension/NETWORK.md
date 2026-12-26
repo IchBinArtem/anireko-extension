@@ -1,6 +1,6 @@
 # Network boundary
 
-All production requests are built by `lib/api-client.js` from the immutable `https://anireko.com` base and an action allowlist. Content scripts and the popup have no direct `fetch` egress. User-writable storage cannot redirect the API.
+Production requests to the site are built by `lib/api-client.js` from the immutable `https://anireko.com` base and an action allowlist. Usage statistics go to `https://metrics.ponomarevapps.com` from `lib/usage-stats.js`. Content scripts and the popup have no direct `fetch` egress. User-writable storage cannot redirect the API.
 
 Popup renders the validated current document's local title/player/progress and
 browser activity before waiting for account/history reads. Popup reads reuse a
@@ -41,8 +41,8 @@ cross-extension-ID migration is introduced.
 | Status sync | Anime ID, status, expected bound user ID | Explicit account sync + trusted top origin |
 | Progress sync | Anime ID, episode, position, duration, voice, expected bound user ID | Explicit account sync + trusted top origin |
 | Unsupported-player diagnostic | Hostname and compact structural probe, sent to the AniReko site | Detailed statistics on, including a choice made in an earlier version |
-| Launch and day counters | Event (launch, new or returning day), extension version, whether detailed statistics are on | After “Включить AniReko” or after turning detailed statistics on in settings. They continue when only detailed statistics are turned off. Off in this build: no collector address |
-| Detailed statistics | Totals of recognized pages and started players for an earlier day; a short list of the extension's own events with a random session ID; the site name when its player was not found | Detailed statistics on. Off in this build: no collector address |
+| Launch and day counters | Event (launch, new or returning day), extension version, whether detailed statistics are on | AniReko is turned on, including in an earlier version. They continue when detailed statistics are off |
+| Detailed statistics | Totals of recognized pages and started players for an earlier day; a short list of the extension's own events with a random session ID; the site name when its player was not found | Detailed statistics turned on with “Включить AniReko” on the new start screen or in settings. The event list also needs the permission of the collector |
 | Problem report | Page address and title, recognized title, episode and catalog ID, player frame addresses, structural probe, extension and browser version | Explicit click on “Сообщить: аниме не найдено” or “Сообщить: плеер не найден” |
 
 Outside a problem report, third-party URLs, paths, queries and iframe URLs are not sent to AniReko. Full page text and video content are never sent.
@@ -64,11 +64,11 @@ and exact state expectations. POST uses JSON and `X-Anireko-Watch-History: 1`, n
 client-supplied credential. Inputs reject unknown fields/coercion; POST bodies are bounded
 at 64 KiB without truncating selection choices. GET cannot initialize a history.
 `lib/usage-stats.js` counts launches and days and keeps the extension's own recent events in
-browser-session storage. It sends them only after a failure or for a small random share of sessions.
+browser-session storage. It sends them after a failure, a manual choice or a report, or for a random share of sessions.
 There is no permanent ID, page address, title, text or account in them. Turning statistics off clears
 the stored events and totals and aborts a request in progress. The code is part of the package; the
-collector's answer only stops the history or sets the random share. `statsBase` in
-`lib/runtime-config.js` is empty until the collector is approved, so nothing is collected or sent.
+collector's answer only turns the history on or off and sets the random share. The address is
+`statsBase` in `lib/runtime-config.js`; without it nothing is collected or sent.
 Automatic diagnostics contain no anime ID or title; the backend also discards those legacy fields from older clients.
 The `watch-command-journal` stores at most one unresolved immutable
 history command globally (70,000 UTF-8 bytes maximum), without source URLs or cookies.

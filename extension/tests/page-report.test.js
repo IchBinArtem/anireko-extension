@@ -92,12 +92,19 @@ function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tab
   context.self = context;
   context.importScripts = (...files) => {
     files.forEach(file => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context));
-    if (statsBase) context.AniRekoRuntimeConfig = { ...context.AniRekoRuntimeConfig, statsBase };
+    context.AniRekoRuntimeConfig = { ...context.AniRekoRuntimeConfig, statsBase };
   };
   vm.runInContext(`${fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8')}\n;globalThis.testTabs = stateByTab; globalThis.testRevision = () => localWriteRevision;`, context);
   context.testTabs['7'] = { pageUrl: page, probe, players: {} };
   return { context, calls, storage };
 }
+
+test('the package names the production site and the statistics collector', () => {
+  const context = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(root, 'lib/runtime-config.js'), 'utf8'), context);
+  assert.deepEqual({ ...context.AniRekoRuntimeConfig },
+    { apiBase: 'https://anireko.com', statsBase: 'https://metrics.ponomarevapps.com', testMode: false });
+});
 
 test('a click sends the exact page once and without cookies', async () => {
   const { context, calls } = loadWorker();
@@ -291,18 +298,20 @@ test('statistics follow the answers on the first screen and in settings', async 
   assert.equal(sent().length, 2);
 });
 
-test('an earlier user is counted only after an answer, as a returning one', async () => {
+test('an earlier user is counted at once as a returning one, and the detailed statistics wait for an answer', async () => {
   const { context, calls, storage } = loadWorker({ consent: { version: 1, acceptedAt: 1, diagnostics: true }, status: 200,
     statsBase: 'https://stats.example' });
   const update = (operation, fields) => context.handlePopupRequest({ type: 'popup-update-preferences', operation,
     expectedRevision: context.testRevision(), ...fields });
   await update('start-screen-shown');
   await vm.runInContext('usageStats.activity()', context);
-  assert.equal(calls.length, 0);
+  assert.deepEqual(calls.map(call => `${call.body.event} ${call.body.stats}`).sort(), ['day_returning false', 'launch false']);
+  assert.equal(Boolean(storage.local.data['usage-stats'].on), false);
   assert.equal((await update('set-diagnostics', { diagnostics: true })).ok, true);
   await vm.runInContext('usageStats.activity()', context);
   for (let i = 0; i < 30; i += 1) await new Promise(setImmediate);
-  assert.deepEqual(calls.map(call => call.body.event).sort(), ['day_returning', 'launch']);
+  assert.equal(calls.length, 2);
+  assert.equal(storage.local.data['usage-stats'].on, true);
   assert.ok(storage.local.data['start-screen'].acceptedAt);
 });
 
