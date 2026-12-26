@@ -246,6 +246,12 @@ async function setupExtension() {
     const stored = await chrome.storage.local.get('privacy-consent');
     return Number(stored['privacy-consent']?.acceptedAt || 0);
   })).toBeGreaterThan(0);
+  // One button turns on statistics too. The tests below start with them off.
+  await worker.evaluate(async () => {
+    const { 'privacy-consent': consent } = await chrome.storage.local.get('privacy-consent');
+    if (consent.diagnostics !== true) throw new Error('statistics were not turned on');
+    await chrome.storage.local.set({ 'privacy-consent': { ...consent, diagnostics: false } });
+  });
   await setupPopup.close();
   const setupPage = await context.newPage();
   await setupPage.goto(`${siteBase}/anime.html`);
@@ -1978,7 +1984,7 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
 
     await expect(englishPopup.locator('html')).toHaveAttribute('lang', 'en');
     await expect(englishPopup.locator('.brand h1')).toHaveText('AniReko');
-    await expect(englishPopup.locator('#privacy-accept')).toHaveText('Got it, enable AniReko');
+    await expect(englishPopup.locator('#privacy-accept')).toHaveText('Turn on AniReko');
     await expect(englishPopup.locator('#anime-check-title')).toHaveText('Enable AniReko');
     await expect(englishPopup.locator('#page-recovery')).toBeHidden();
     await expect(englishPopup.locator('#privacy-policy')).toHaveAttribute(
@@ -1998,7 +2004,7 @@ test('renders the English manifest and popup for an English Chrome UI', async ({
           currentTime: 20, duration: 1200, progress: 20 / 1200 } };
       chrome.tabs.get = async () => ({ id: 1, url: pageUrl } as chrome.tabs.Tab);
       chrome.tabs.sendMessage = async () => ({ ok: true, documentUrl: pageUrl, documentToken: 'fixture-token' });
-      chrome.storage.local.get = async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 }, 'watch-history': { records: {}, days: {} } });
+      chrome.storage.local.get = async () => ({ 'privacy-consent': { version: 1, acceptedAt: 1 }, 'start-screen': { version: 1 }, 'watch-history': { records: {}, days: {} } });
       chrome.storage.session.get = async () => ({ 'tab:1': state });
       chrome.runtime.sendMessage = async (message: any) => message.type === 'popup-runtime-info'
         ? { ok: true, payload: { siteBase: 'https://anireko.com', localWriteRevision: 'fixture' } }
@@ -3519,19 +3525,54 @@ test('shows only an anime-not-found state and manually reports a recognition mis
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/diagnostics')).json()));
   expect(diagnostics).toHaveLength(1);
   expect(diagnostics[0]).toMatchObject({
-    report_kind: 'recognition_miss',
-    host: '127.0.0.2',
+    report_kind: 'anime_missing',
+    page_url: `${siteBase}/generic-video.html`,
+    title: '',
+    anime_id: null,
     probe: { videos: 4 },
   });
-  expect(diagnostics[0]).not.toHaveProperty('anime_id');
-  expect(diagnostics[0]).not.toHaveProperty('title');
-  const serialized = JSON.stringify(diagnostics[0]);
-  expect(serialized).not.toContain('generic-video.html');
-  expect(serialized).not.toContain('Kimi WebBridge');
+  expect(diagnostics[0]).not.toHaveProperty('host');
 
   const after = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/request-counts')).json()));
   expect(after).toMatchObject({ search: 0, sessionInfo: 0, diagnostics: 1 });
+  await popup.close();
+  await page.close();
+});
+
+test('one click reports a recognized page without a player and keeps secrets out', async ({}, testInfo) => {
+  const page = await context.newPage();
+  const address = `${siteBase}/broken-anime.html?ep=5&token=secret-value`;
+  await page.goto(`${address}#comments`);
+  const tabId = await extensionTabId(address);
+  await expect.poll(async () => {
+    const state = await storedTabState(tabId);
+    return Boolean(state?.recognition?.title && state?.probe);
+  }).toBe(true);
+  // Only the shell of the player goes away, so no player is left to find.
+  await page.locator('#opaque-player').evaluate(frame => frame.remove());
+  const popup = await openPopup(tabId);
+  const button = popup.locator('#report-player-miss');
+  await expect(button).toBeVisible();
+  await expect(button).toHaveText('Сообщить: плеер не найден');
+  await expect(popup.locator('#not-found-report')).toBeHidden();
+  await fitPopup(popup, 850);
+  expect(await popup.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  const screenshot = testInfo.outputPath('report-player-miss-ru.png');
+  await popup.screenshot({ path: screenshot, fullPage: true });
+  await testInfo.attach('report-player-miss-ru', { path: screenshot, contentType: 'image/png' });
+  await worker.evaluate(async () => {
+    await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/reset');
+  });
+  await button.click();
+  await expect(button).toHaveText('Отправлено, спасибо');
+  const reports = await worker.evaluate(async () =>
+    (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/diagnostics')).json()));
+  expect(reports).toHaveLength(1);
+  expect(reports[0]).toMatchObject({ report_kind: 'player_missing',
+    page_url: `${siteBase}/broken-anime.html?ep=5&token=removed` });
+  expect(reports[0].title).toContain('Расхититель гробниц');
+  expect(JSON.stringify(reports[0])).not.toContain('secret-value');
   await popup.close();
   await page.close();
 });
@@ -5678,6 +5719,24 @@ test('popup keeps its own size like a real Chrome popup in every state and scree
     await expect(popup.locator('#privacy-disclosure')).toBeVisible();
     await check('consent', popup);
     await popup.close();
+
+    // Someone who turned AniReko on earlier sees it once; closing it changes nothing.
+    await worker.evaluate(async (value) => {
+      await chrome.storage.local.set({ 'privacy-consent': value });
+      await chrome.storage.local.remove('start-screen');
+    }, savedConsent);
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-disclosure')).toBeVisible();
+    await expect(popup.locator('#anime-check')).toBeHidden();
+    await expect.poll(() => worker.evaluate(async () =>
+      (await chrome.storage.local.get('start-screen'))['start-screen'])).toEqual({ version: 1 });
+    await popup.close();
+    popup = await openPopup(tabId);
+    await expect(popup.locator('#anime-check')).toBeVisible();
+    await expect(popup.locator('#privacy-disclosure')).toBeHidden();
+    expect(await worker.evaluate(async () =>
+      (await chrome.storage.local.get('privacy-consent'))['privacy-consent'])).toEqual(savedConsent);
+    await popup.close();
   } finally {
     await worker.evaluate(async (value) => { await chrome.storage.local.set({ 'privacy-consent': value }); }, savedConsent);
     await popup_layout_restore();
@@ -5688,6 +5747,30 @@ test('popup keeps its own size like a real Chrome popup in every state and scree
     const restore = await openPopup(tabId);
     await restore.evaluate(key => localStorage.setItem(key, JSON.stringify({ activity: true, settings: true, syncPromptAnswered: true })), POPUP_LAYOUT_KEY);
     await restore.close();
+  }
+});
+
+test('refusing on the new first screen stops AniReko on an open page at once', async () => {
+  const consent = await worker.evaluate(async () => (await chrome.storage.local.get('privacy-consent'))['privacy-consent']);
+  const page = await context.newPage();
+  await page.goto(`${siteBase}/anime.html`);
+  const tabId = await extensionTabId(`${siteBase}/anime.html`);
+  await expect.poll(async () => (await storedTabState(tabId))?.match?.status ?? null).toBe('ok');
+  try {
+    await worker.evaluate(async () => { await chrome.storage.local.remove('start-screen'); });
+    const popup = await openPopup(tabId);
+    await expect(popup.locator('#privacy-decline')).toBeVisible();
+    await Promise.all([popup.waitForEvent('close'), popup.locator('#privacy-decline').click()]);
+    expect(await worker.evaluate(async () =>
+      Number((await chrome.storage.local.get('privacy-consent'))['privacy-consent'].declinedAt) > 0)).toBe(true);
+    expect(await storedTabState(tabId)).toBeFalsy();
+    expect(await worker.evaluate(async id => (await chrome.tabs.sendMessage(id,
+      { type: 'anireko-detector-status' }, { frameId: 0 }).catch(() => null))?.ok ?? false, tabId)).toBe(false);
+  } finally {
+    await worker.evaluate(async (value) => {
+      await chrome.storage.local.set({ 'privacy-consent': value, 'start-screen': { version: 1 } });
+    }, consent);
+    await page.close();
   }
 });
 
@@ -5741,7 +5824,7 @@ test('deletes local history, caches, account binding, settings and tab state', a
 test('manual sync imports old positions without a separate popup panel', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
-      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'privacy-consent': { version: 1, acceptedAt: Date.now() }, 'start-screen': { version: 1 },
       'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
       'watch-history': { days: {}, records: {
         saved: { animeId: 4242, title: 'Local episode', episode: 2, position: 180,
@@ -5910,7 +5993,7 @@ test('the voice survives hidden translation controls and clears when they are re
 for (const control of ['click', 'select', 'reload', 'provider'] as const) test('returning to the original voice via ' + control + ' updates where playback stopped', async () => {
   await worker.evaluate(async () => {
     await chrome.storage.local.set({
-      'privacy-consent': { version: 1, acceptedAt: Date.now() },
+      'privacy-consent': { version: 1, acceptedAt: Date.now() }, 'start-screen': { version: 1 },
       'auto-mark': true, 'sync-account': { id: 18, name: 'TestUser' },
     });
     const base = (globalThis as any).AniRekoRuntimeConfig.apiBase;

@@ -239,6 +239,16 @@
           };
           break;
         }
+        case 'page-report': {
+          const body = JSON.stringify(input.payload ?? null);
+          if (!input.payload?.page_url || new TextEncoder().encode(body).length > 32_768) {
+            throw new Error('payload_invalid');
+          }
+          path = '/api/extension/page-report.php';
+          init = { ...init, credentials: 'omit', method: 'POST',
+            headers: { 'Content-Type': 'application/json' }, body };
+          break;
+        }
         default:
           throw new Error('endpoint_not_allowed');
       }

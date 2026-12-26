@@ -20,6 +20,7 @@
     "taste-match": { "method": "GET", "path": "/api/anime/{anime_id}/match", "credentials": true },
     "progress-import": { "method": "POST", "path": "/api/extension/progress-import.php", "credentials": true, "body": ["expected_user_id", "operation", "positions"] },
     "progress-all": { "method": "GET", "path": "/api/extension/progress.php?all=1", "credentials": true, "query": ["expected_user_id"], "response_item": ["episode", "position_sec", "duration_sec", "voice", "watched_at"], "optional_response_item": ["title", "title_ru"], "max_items": 500, "max_response_bytes": 2097152 },
-    "diagnostic": { "method": "POST", "path": "/api/extension/diagnostic.php", "credentials": false, "body": ["report_kind", "host", "ext_version", "probe"] }
+    "diagnostic": { "method": "POST", "path": "/api/extension/diagnostic.php", "credentials": false, "body": ["report_kind", "host", "ext_version", "probe"] },
+    "page-report": { "method": "POST", "path": "/api/extension/page-report.php", "credentials": false, "body": ["report_kind", "page_url", "page_title", "title", "episode", "anime_id", "ext_version", "browser", "frame_urls", "probe"] }
   }
 }

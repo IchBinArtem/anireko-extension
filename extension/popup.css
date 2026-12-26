@@ -70,23 +70,22 @@ h1 { margin: 0; font-size: 14.5px; line-height: 1.15; letter-spacing: -.01em; }
 
 /* ---------- Onboarding ---------- */
 .privacy-disclosure {
-  margin: 0 0 12px; padding: 14px; border: 1px solid var(--line); border-radius: 14px;
-  background: var(--surface); font-size: 12px; line-height: 1.45;
+  display: grid; margin: 0 0 12px; padding: 18px 16px 14px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--surface);
 }
-.privacy-disclosure > strong { display: block; font-size: 15px; }
-.privacy-disclosure ul { display: grid; gap: 6px; margin: 10px 0 12px; padding-left: 18px; color: var(--text-2); }
-.privacy-disclosure li::marker { color: var(--accent-light); }
+.privacy-disclosure p { margin: 0 0 8px; font-size: 14px; line-height: 1.5; }
+.privacy-disclosure .start-note { margin-bottom: 16px; color: var(--text-2); font-size: 13px; }
+.privacy-disclosure button { border: 0; cursor: pointer; }
+#privacy-accept { min-height: 50px; border-radius: 12px; background: var(--accent); color: #fff; font-size: 16px; font-weight: 700; }
+#privacy-accept:hover { background: #ff5a68; }
+#privacy-decline {
+  justify-self: center; margin: 8px 0 6px; padding: 8px 12px; background: none; color: var(--text-2);
+  font-size: 14px; text-decoration: underline; text-underline-offset: 3px;
+}
+#privacy-decline:hover { color: var(--text); }
 .privacy-disclosure a, .privacy-controls a { color: var(--text-2); }
 .privacy-disclosure a:hover, .privacy-controls a:hover { color: var(--accent-light); }
-.privacy-actions { display: flex; gap: 8px; margin: 12px 0 10px; }
-.privacy-actions button {
-  min-height: 36px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--accent);
-  color: #fff; font-weight: 650; cursor: pointer;
-}
-.privacy-actions button:first-child { flex: 1; }
-.privacy-actions button:hover { background: #ff5a68; }
-.privacy-actions button.secondary { background: transparent; color: var(--text-3); }
-.privacy-actions button.secondary:hover { color: var(--text); background: var(--surface-2); }
+#privacy-policy { justify-self: center; font-size: 12px; }
 .hint { margin: 10px 2px 0; color: var(--text-3); font-size: 11.5px; line-height: 1.45; }
 
 /* ---------- Status cards ---------- */
@@ -233,6 +232,17 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 .not-found-report p { margin: 9px 1px 0; color: var(--text-2); font-size: 11.5px; line-height: 1.45; }
 .not-found-report p.ok { color: var(--success); }
 .not-found-report p.warn { color: var(--warn); }
+
+.player-report { margin: 10px 0; }
+.player-report button {
+  width: 100%; min-height: 38px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 10px;
+  background: transparent; color: var(--text); font-size: 13px; font-weight: 650; cursor: pointer;
+}
+.player-report button:hover:not(:disabled) { background: var(--surface-2); }
+.player-report button:disabled { opacity: .6; cursor: default; }
+.player-report p { margin: 6px 1px 0; color: var(--text-2); font-size: 11.5px; line-height: 1.45; }
+.player-report p.ok { color: var(--success); }
+.player-report p.warn { color: var(--warn); }
 
 /* ---------- Resume + watch history ---------- */
 .resume-card {
@@ -399,7 +409,6 @@ a.taste-match[href]:hover { background: var(--surface-3); }
 .automark:has(input:disabled) { opacity: .55; cursor: default; }
 .automark > span { flex: 1; min-width: 0; order: -1; }
 .switch-row { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
-.privacy-disclosure .switch-row { color: var(--text-2); }
 input.switch {
   appearance: none; position: relative; flex: none; width: 34px; height: 20px; margin: 0;
   border-radius: 999px; background: var(--surface-3); cursor: pointer; transition: background .15s;

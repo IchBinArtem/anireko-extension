@@ -1,0 +1,250 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const test = require('node:test');
+const root = path.join(__dirname, '..');
+
+require('../lib/page-report.js');
+const { cleanUrl, browserLabel, build } = globalThis.AniRekoPageReport;
+
+test('page address loses the fragment, login and secret values only', () => {
+  for (const [input, expected] of [
+    ['https://site.example/anime/frieren?ep=5&q=a%20b#player', 'https://site.example/anime/frieren?ep=5&q=a%20b'],
+    ['https://user:pass@site.example/a', 'https://site.example/a'],
+    ['https://site.example:8443/', 'https://site.example:8443/'],
+    ['https://site.example/a?access_token=1&PHPSESSION=2&apikey=3&d_sign=4&password=5&e-mail=6&auth=7',
+      'https://site.example/a?access_token=removed&PHPSESSION=removed&apikey=removed&d_sign=removed&password=removed&e-mail=removed&auth=removed'],
+    ['https://site.example/a?%74oken=1&u=me%40mail.example&j=eyJhbGci.eyJzdWIi.x', 'https://site.example/a?%74oken=removed&u=removed&j=removed'],
+    ['https://site.example/a?api_key[]=1&api_key%5B0%5D=2&user[token]=3&u[sid]=4&monkeys=5',
+      'https://site.example/a?api_key[]=removed&api_key%5B0%5D=removed&user[token]=removed&u[sid]=removed&monkeys=5'],
+    ['https://site.example/a?back=https%3A%2F%2Fb.example%2F%3Ftoken%3D1&twice=%252Fb%253Fapi_key%253D1&next=%2Fb%3Fep%3D5',
+      'https://site.example/a?back=removed&twice=removed&next=%2Fb%3Fep%3D5'],
+    ['https://site.example/a?author=1&design=2&keyword=3&token=', 'https://site.example/a?author=1&design=2&keyword=3&token='],
+    ['https://site.example/a?x=%FF%3Ftoken%3D1&y=%E0%26u%3Da%40b.example', 'https://site.example/a?x=removed&y=removed'],
+    ['https://site.example/a?ep=5;token=abc;s=2&t=1;2', 'https://site.example/a?ep=5;token=removed;s=2&t=1;2'],
+    ['https://site.example/a?ep=5;token==abc;s=2', 'https://site.example/a?ep=5;token=removed;s=2'],
+    ['https://site.example/a;password=x&y/b;v=1;sid=2&3?ep=5', 'https://site.example/a;password=removed/b;v=1;sid=removed?ep=5'],
+    ['https://site.example/a?token=abc;ZGVm==&ep=5', 'https://site.example/a?token=removed&ep=5'],
+    ['https://site.example/a;v=1;password=&x;ep=5', 'https://site.example/a;v=1;password=removed;ep=5'],
+    ['https://site.example/a?ep=5&x=1;token=;abc', 'https://site.example/a?ep=5&x=removed'],
+    ['https://site.example/a?ep=5&next=%2Fb%3Btoken%3D%26x&r=a%3D%3Ftoken%3D1', 'https://site.example/a?ep=5&next=removed&r=removed'],
+    ['https://site.example/a?ep=5&next=http%3A%2F%2Fme%3Apw%40localhost%2F&n=%2F%2Fme%3Apw%40%5B%3A%3A1%5D%2F', 'https://site.example/a?ep=5&next=removed&n=removed'],
+    ['https://site.example/a?code=4%2F0Ab&state=x&next=%2Fb%3Fcode%3D1&encode=2', 'https://site.example/a?code=removed&state=x&next=removed&encode=2'],
+    ['https://site.example/a?token=abc;def&ep=5', 'https://site.example/a?token=removed&ep=5'],
+    ['https://site.example/a;jsessionid=1/b;v=2?ep=5', 'https://site.example/a;jsessionid=removed/b;v=2?ep=5'],
+    ['https://site.example/a?bad=%E0%A4&x=1', 'https://site.example/a?bad=%E0%A4&x=1'],
+    [`https://site.example/a?x=${'y'.repeat(3000)}`, 'https://site.example/a'],
+  ]) assert.equal(cleanUrl(input), expected);
+  for (const input of ['javascript:alert(1)', 'file:///c:/a.b', 'chrome://extensions', 'https://localhost/a', '', null, undefined,
+    `https://site.example/${'y'.repeat(3000)}`]) assert.equal(cleanUrl(input), null);
+});
+
+test('browser label skips the filler brand', () => {
+  assert.equal(browserLabel([{ brand: 'Not_A Brand', version: '99' }, { brand: 'Chromium', version: '143' },
+    { brand: 'Google Chrome', version: '143' }]), 'Google Chrome 143');
+  assert.equal(browserLabel([{ brand: 'Not)A;Brand', version: '8' }, { brand: 'Chromium', version: '143' }]), 'Chromium 143');
+  assert.equal(browserLabel(undefined, 'Mozilla/5.0 Chrome/143.0.0.0 Safari/537.36'), 'Chrome/143.0.0.0');
+  assert.equal(browserLabel(undefined, undefined), '');
+});
+
+const page = 'https://site.example/frieren?ep=5&token=abc#top';
+const probe = { videos: 0, shadowHosts: 1, customTags: ['my-player'], readyState: 'complete', selectSamples: ['private choice'],
+  iframes: [{ src: 'https://player.example/serial/1?token=1' }, { src: 'about:blank' }, { src: 'https://player.example/serial/1?token=2' }] };
+
+test('a report is built only for the state it describes', () => {
+  const found = { pageUrl: page, probe, recognition: { title: 'Фрирен', episode: 5 }, match: { status: 'ok', animeId: 42 }, players: {} };
+  const report = build({ kind: 'player_missing', state: found, pageTitle: ' Фрирен\n5 серия ', extVersion: '0.3.33', browser: 'Chrome 143' });
+  assert.deepEqual(report, { report_kind: 'player_missing', page_url: 'https://site.example/frieren?ep=5&token=removed',
+    page_title: 'Фрирен 5 серия', title: 'Фрирен', episode: 5, anime_id: 42, ext_version: '0.3.33', browser: 'Chrome 143',
+    frame_urls: ['https://player.example/serial/1?token=removed'],
+    probe: { videos: 0, shadowHosts: 1, episodeAttrElements: 0, episodeParsed: null, readyState: 'complete', customTags: ['my-player'] } });
+  assert.equal(build({ kind: 'anime_missing', state: found }), null);
+  assert.equal(build({ kind: 'player_missing', state: { ...found, players: { 0: { duration: 1400 } } } }), null);
+  assert.equal(build({ kind: 'player_missing', state: { pageUrl: page, probe } }), null);
+  assert.equal(build({ kind: 'anime_missing', state: { pageUrl: page } }), null);
+  assert.equal(build({ kind: 'other', state: { pageUrl: page, probe } }), null);
+});
+
+function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tabUrl = page, hold } = {}) {
+  const calls = [];
+  const area = data => ({ data,
+    async get(keys) { return keys === null ? { ...data } : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in data).map(k => [k, data[k]])); },
+    async set(items) { Object.assign(data, items); }, async remove(keys) { for (const key of [keys].flat()) delete data[key]; }, async clear() { for (const key of Object.keys(data)) delete data[key]; }, async setAccessLevel() {} });
+  const event = { addListener() {} };
+  const storage = { local: area(consent ? { 'privacy-consent': consent } : {}), session: area({}), onChanged: event };
+  const context = vm.createContext({ console, URL, URLSearchParams, TextEncoder, AbortSignal, setTimeout() {}, clearTimeout() {},
+    structuredClone, crypto: globalThis.crypto, navigator: { userAgentData: { brands: [{ brand: 'Google Chrome', version: '143' }] } },
+    fetch: async (url, init) => { calls.push({ url, init, body: init.body && JSON.parse(init.body) });
+      await hold;
+      return { ok: status < 300, status, headers: { get: () => null }, json: async () => ({}) }; },
+    chrome: { storage, runtime: { id: 'x', getManifest: () => ({ version: '0.3.33' }), getURL: p => p, onMessage: event, onInstalled: event, onStartup: event },
+      tabs: { get: async id => ({ id, url: tabUrl, title: 'Название страницы' }), query: async () => [], sendMessage: async () => {},
+        onRemoved: event, onUpdated: event, onActivated: event, onReplaced: event },
+      windows: { onFocusChanged: event }, webNavigation: undefined,
+      action: { setIcon: async () => {}, setTitle: async () => {}, setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      i18n: { getMessage: key => key, getUILanguage: () => 'ru' } } });
+  context.globalThis = context;
+  context.self = context;
+  context.importScripts = (...files) => files.forEach(file => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context));
+  vm.runInContext(`${fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8')}\n;globalThis.testTabs = stateByTab; globalThis.testRevision = () => localWriteRevision;`, context);
+  context.testTabs['7'] = { pageUrl: page, probe, players: {} };
+  return { context, calls, storage };
+}
+
+test('a click sends the exact page once and without cookies', async () => {
+  const { context, calls } = loadWorker();
+  const first = await context.sendPageReport(7, 'anime_missing');
+  assert.equal(first.payload.duplicate, false);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/api\/extension\/page-report\.php$/);
+  assert.equal(calls[0].init.credentials, 'omit');
+  assert.equal(calls[0].body.page_url, 'https://site.example/frieren?ep=5&token=removed');
+  assert.equal(calls[0].body.page_title, 'Название страницы');
+  assert.equal(calls[0].init.body.includes('private choice'), false);
+  const second = await context.sendPageReport(7, 'anime_missing');
+  assert.equal(second.payload.duplicate, true);
+  assert.equal(calls.length, 1);
+  // Another page of the same site is a new report.
+  context.testTabs['7'] = { pageUrl: 'https://site.example/other', probe, players: {} };
+  context.chrome.tabs.get = async () => ({ url: 'https://site.example/other', title: '' });
+  await context.sendPageReport(7, 'anime_missing');
+  assert.equal(calls.length, 2);
+});
+
+test('two quick clicks send one report', async () => {
+  const { context, calls } = loadWorker();
+  const results = await Promise.all([context.sendPageReport(7, 'anime_missing'), context.sendPageReport(7, 'anime_missing')]);
+  assert.equal(calls.length, 1);
+  assert.equal(results.filter(result => result.payload.pending).length, 1);
+});
+
+test('nothing is sent without consent, for a changed page or a wrong kind', async () => {
+  for (const [options, kind, status] of [
+    [{ consent: null }, 'anime_missing', 403],
+    [{ consent: { version: 1, declinedAt: 1 } }, 'anime_missing', 403],
+    [{ tabUrl: 'https://site.example/other' }, 'anime_missing', 409],
+    [{}, 'player_missing', 409],
+    [{}, 'recognition_miss', 400],
+  ]) {
+    const { context, calls } = loadWorker(options);
+    const result = await context.sendPageReport(7, kind);
+    assert.deepEqual([result.ok, result.status, calls.length], [false, status, 0]);
+  }
+});
+
+test('a report stops when the person declines or the page reloads meanwhile', async () => {
+  for (const interrupt of [
+    context => context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'decline-consent',
+      expectedRevision: context.testRevision() }),
+    context => context.captureRecognitionReceipt({ type: 'page-observed', url: page, observedAt: Date.now() },
+      { tab: { id: 7 } }, { topFrame: true, documentId: 'new', documentToken: 'new-document-token' }),
+  ]) {
+    const { context, calls } = loadWorker();
+    let release;
+    const held = new Promise(done => { release = done; });
+    context.chrome.tabs.get = async () => { await held; return { url: page, title: '' }; };
+    const pending = context.sendPageReport(7, 'anime_missing').catch(() => ({ ok: false }));
+    await new Promise(setImmediate);
+    await interrupt(context);
+    release();
+    assert.equal((await pending).ok, false);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('declining stops the detector on open pages and forgets them', async () => {
+  const { context, storage } = loadWorker();
+  const stopped = [];
+  context.chrome.tabs.sendMessage = async (id, message) => { stopped.push([id, message.type]); };
+  storage.session.data['tab:9'] = { pageUrl: 'https://site.example/9' };
+  context.chrome.tabs.query = async () => [{ id: 7 }, { id: 11 }];
+  const reply = await context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'decline-consent',
+    expectedRevision: context.testRevision() });
+  assert.equal(reply.ok, true);
+  assert.deepEqual(stopped.map(([id, type]) => `${id} ${type}`).sort(),
+    ['11 anireko-disable-detector', '7 anireko-disable-detector', '9 anireko-disable-detector']);
+  assert.deepEqual(Object.keys(context.testTabs), []);
+  assert.equal(storage.session.data['tab:9'], undefined);
+  assert.ok(storage.local.data['privacy-consent'].declinedAt);
+});
+
+test('a report stops when the tab moves on during the last read', async () => {
+  const { context, calls, storage } = loadWorker();
+  const get = storage.session.get;
+  storage.session.get = async function read(keys) {
+    const value = await get.call(this, keys);
+    if (keys === 'page-reports-sent') {
+      context.captureRecognitionReceipt({ type: 'page-observed', url: 'https://site.example/next', observedAt: Date.now() },
+        { tab: { id: 7 } }, { topFrame: true, documentId: 'new', documentToken: 'new-document-token' });
+    }
+    return value;
+  };
+  const reply = await context.sendPageReport(7, 'anime_missing');
+  assert.deepEqual([reply.status, calls.length], [409, 0]);
+});
+
+test('a report uses what is true at the last read', async () => {
+  for (const change of [
+    context => { context.chrome.tabs.get = async () => ({ url: 'https://site.example/next', title: '' }); },
+    // The next episode of a player that keeps it after the hash.
+    context => { context.chrome.tabs.get = async () => ({ url: `${page.split('#')[0]}#episode-2`, title: '' }); },
+    context => { context.testTabs['7'].recognition = { title: 'Фрирен' }; },
+  ]) {
+    const { context, calls, storage } = loadWorker();
+    const get = storage.session.get;
+    storage.session.get = async function read(keys) {
+      const value = await get.call(this, keys);
+      if (keys === 'page-reports-sent') change(context);
+      return value;
+    };
+    const reply = await context.sendPageReport(7, 'anime_missing');
+    assert.deepEqual([reply.status, calls.length], [409, 0]);
+  }
+});
+
+test('a click is only about the page the popup showed', async () => {
+  const { context, calls } = loadWorker();
+  const click = pageUrl => context.handlePopupRequest({ type: 'popup-report-page', tabId: 7, kind: 'anime_missing', pageUrl });
+  assert.equal((await click('https://site.example/before')).status, 409);
+  assert.equal((await click(undefined)).status, 409);
+  assert.equal(calls.length, 0);
+  assert.equal((await click(page)).status, 204);
+});
+
+test('an answer that comes after deleting all data writes nothing back', async () => {
+  let release;
+  const { context, calls, storage } = loadWorker({ hold: new Promise(done => { release = done; }) });
+  const pending = context.sendPageReport(7, 'anime_missing');
+  while (!calls.length) await new Promise(setImmediate);
+  await context.handlePopupRequest({ type: 'popup-delete-local-data' });
+  release();
+  await pending;
+  assert.equal(storage.session.data['page-reports-sent'], undefined);
+});
+
+test('two reports that finish together are both remembered', async () => {
+  const { context, calls, storage } = loadWorker();
+  const other = 'https://site.example/other';
+  context.testTabs['8'] = { pageUrl: other, probe, players: {} };
+  context.chrome.tabs.get = async id => ({ id, url: id === 7 ? page : other, title: '' });
+  await Promise.all([context.sendPageReport(7, 'anime_missing'), context.sendPageReport(8, 'anime_missing')]);
+  assert.equal(calls.length, 2);
+  assert.equal(storage.session.data['page-reports-sent'].length, 2);
+});
+
+test('a hidden frame is reported only when there is no other', () => {
+  const urls = iframes => build({ kind: 'anime_missing', state: { pageUrl: page, probe: { ...probe, iframes } } }).frame_urls;
+  const ad = { src: 'https://ad.example/', visible: false };
+  assert.deepEqual(urls([ad, { src: 'https://player.example/1', visible: true }]), ['https://player.example/1']);
+  assert.deepEqual(urls([ad]), ['https://ad.example/']);
+  assert.deepEqual(urls([ad, { src: 'about:blank', visible: true }]), ['https://ad.example/']);
+});
+
+test('a failed report can be sent again', async () => {
+  const { context, calls } = loadWorker({ status: 500 });
+  assert.equal((await context.sendPageReport(7, 'anime_missing')).ok, false);
+  await context.sendPageReport(7, 'anime_missing');
+  assert.equal(calls.length, 2);
+});

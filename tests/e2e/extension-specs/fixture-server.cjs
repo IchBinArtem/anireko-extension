@@ -882,7 +882,7 @@ const server = http.createServer((request, response) => {
     response.end(JSON.stringify({ success: true, data: { status: watchStatus } }));
     return;
   }
-  if (request.url.startsWith('/api/extension/diagnostic.php')) {
+  if (['/api/extension/diagnostic.php', '/api/extension/page-report.php'].includes(request.url)) {
     let body = '';
     request.on('data', (chunk) => { body += chunk; });
     request.on('end', () => {
@@ -1113,8 +1113,9 @@ const server = http.createServer((request, response) => {
     fs.createReadStream(file).pipe(response);
     return;
   }
-  const [contentType, body] = pages[request.url] || ['text/plain', 'not found'];
-  response.writeHead(pages[request.url] ? 200 : 404, {
+  const found = pages[request.url] || pages[mediaPath];
+  const [contentType, body] = found || ['text/plain', 'not found'];
+  response.writeHead(found ? 200 : 404, {
     'content-type': contentType,
     'cache-control': 'no-store',
   });
