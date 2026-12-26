@@ -105,6 +105,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
     for (const listener of sessionListeners) listener(changes, 'local');
   }, publishSession(changes) {
     for (const listener of sessionListeners) listener(changes, 'session');
+  }, publishState(fields) {
+    this.publishSession({ 'tab:1': { newValue: { ...state, ...fields } } });
   }, publishPlayer(fields) {
     for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, ...fields } } } }, 'session');
   }, publishProgress(progress) {
@@ -199,6 +201,38 @@ test('the player report appears in an open popup 15 seconds after the press', as
   const later = popup({ account: { ok: false, status: 401 }, statePatch: { ...statePatch, playerInteractionAt: Date.now() - 15000 } });
   await later.done;
   assert.equal(later.get('player-report').hidden, false);
+});
+
+test('a press that comes to an open popup starts the wait for the player report', async () => {
+  const timers = [];
+  const ui = popup({ account: { ok: false, status: 401 }, timers, statePatch: { player: { player: 'iframe-shell' }, players: {} } });
+  await ui.done;
+  assert.equal(timers.some(timer => timer.delay > 1000), false);
+  const press = { playerInteractionPageUrl: 'https://example.test/anime', playerInteractionAt: Date.now() };
+  ui.publishState(press);
+  assert.equal(ui.popupReloads(), 0);
+  assert.equal(ui.get('player-report').hidden, true);
+  const wait = timers.find(timer => timer.delay > 1000);
+  assert.ok(wait.delay > 14000 && wait.delay <= 15000);
+  ui.publishState({ ...press, playerInteractionAt: Date.now() - 15000 });
+  assert.equal(ui.get('player-report').hidden, false);
+});
+
+test('a reopened popup learns that the earlier sending has finished', async () => {
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} } });
+  await ui.done;
+  const button = ui.get('report-player-miss');
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/other'] } });
+  assert.equal(button.disabled, false);
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/anime'] } });
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'reportAlreadySent');
+});
+
+test('an address that cannot be reported has no report button', async () => {
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} }, pageUrl: 'http://localhost/anime' });
+  await ui.done;
+  assert.equal(ui.get('player-report').hidden, true);
 });
 
 test('a report button tells the true outcome and remembers a sent page', async () => {

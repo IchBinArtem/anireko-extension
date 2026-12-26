@@ -312,7 +312,8 @@
       }
       const hadDisplayFallback = Boolean(latestDisplayState?.displayPlayer);
       latestDisplayState = nextState;
-      if (hadDisplayFallback || nextState.displayPlayer) {
+      // Until the player is readable, a press on it also decides about the report button.
+      if (hadDisplayFallback || nextState.displayPlayer || !playbackReady(nextState.player)) {
         if (playerFieldsReady) renderPlayerFields(nextState);
         return;
       }
@@ -889,7 +890,7 @@
     hideSyncPromptView();
     setCheck('anime-check', 'pending', '·', t('animeNotFoundTitle'), t('animeNotFoundDetail'));
     for (const id of animeDetailIds) document.getElementById(id).hidden = true;
-    reportSection.hidden = false;
+    reportSection.hidden = reportedUrl === null;
     if (!canReport) reportButton.disabled = true;
     if (!canReport) {
       reportDetail.textContent = t('reloadBeforeReport');
@@ -917,14 +918,21 @@
     });
   }
 
+  // Null: an address that cannot be reported, such as a local one.
   const reportedUrl = globalThis.AniRekoPageReport?.cleanUrl(state?.pageUrl);
   function bindReport(button, detail, kind) {
-    if (reportedUrl && sessionStored[PAGE_REPORTS_KEY]?.includes(`${kind}:${reportedUrl}`)) {
+    const showSent = (sent) => {
+      if (!reportedUrl || !sent?.includes(`${kind}:${reportedUrl}`)) return;
       button.disabled = true;
       button.textContent = t('reportAlreadySent');
       detail.textContent = '';
-      return;
-    }
+      detail.className = '';
+    };
+    showSent(sessionStored[PAGE_REPORTS_KEY]);
+    // A sending started before this popup was opened may finish now.
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'session') showSent(changes[PAGE_REPORTS_KEY]?.newValue);
+    });
     button.addEventListener('click', async () => {
       if (button.disabled || !Number.isInteger(tab?.id)) return;
       button.disabled = true;
@@ -1169,7 +1177,7 @@
     const reportWait = playerFound ? (Number.isFinite(pressedAt) ? pressedAt + 15000 - Date.now() : Infinity) : 0;
     const playerReadable = playerReady
       || Object.values(value.players || {}).some(item => Number.isFinite(item?.duration) && item.duration > 0);
-    document.getElementById('player-report').hidden = playerReadable || reportWait > 0;
+    document.getElementById('player-report').hidden = reportedUrl === null || playerReadable || reportWait > 0;
     // An open popup shows the button when the time comes, without a reopening.
     if (playerReportTimer) clearTimeout(playerReportTimer);
     if (!playerReadable && reportWait > 0 && Number.isFinite(reportWait)) {
