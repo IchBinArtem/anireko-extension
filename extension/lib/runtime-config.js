@@ -4,6 +4,8 @@
   // no user-writable storage key can redirect production traffic.
   global.AniRekoRuntimeConfig = Object.freeze({
     apiBase: 'https://anireko.com',
+    // Address of the statistics collector. Without it nothing is collected or sent.
+    statsBase: null,
     testMode: false,
   });
 })(typeof globalThis !== 'undefined' ? globalThis : self);

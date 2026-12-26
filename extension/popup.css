@@ -228,6 +228,8 @@ a.taste-match[href]:hover { background: var(--surface-3); }
   background: var(--accent); color: #fff; font-size: 13px; font-weight: 650; cursor: pointer;
 }
 .not-found-report button:hover:not(:disabled) { background: #ff5a68; }
+.not-found-report.quiet button { border: 1px solid rgba(255, 71, 87, .6); background: rgba(255, 71, 87, .18); color: var(--text); }
+.not-found-report.quiet button:hover:not(:disabled) { background: rgba(255, 71, 87, .3); }
 .not-found-report button:disabled { opacity: .6; cursor: default; }
 .not-found-report p { margin: 9px 1px 0; color: var(--text-2); font-size: 11.5px; line-height: 1.45; }
 .not-found-report p.ok { color: var(--success); }

@@ -3449,6 +3449,7 @@ function loadServiceWorker({ fetchImpl, historyFetchImpl, localStorage, sessionS
       onRemoved: { addListener() {} },
       onActivated: { addListener(listener) { this.listener = listener; } },
       get: async (tabId) => ({ id: tabId }),
+      query: async () => [],
       sendMessage: async () => {},
     },
     action: {
@@ -3678,7 +3679,7 @@ test('clear during later diagnostics read cannot resurrect the old accepted choi
   const held = new Promise(done => { release = done; });
   storage.local.get = async keys => {
     const snapshot = await original(keys);
-    if (keys === 'privacy-consent') { enter(); await held; }
+    if ([keys].flat()[0] === 'privacy-consent') { enter(); await held; }
     return snapshot;
   };
   const pending = context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'set-diagnostics',

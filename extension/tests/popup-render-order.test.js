@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const { webcrypto } = require('node:crypto');
 require('../lib/activity.js');
+require('../lib/page-report.js');
 const activity = globalThis.AniRekoActivity;
 
 const popupPath = process.env.ANIREKO_POPUP_SOURCE || path.join(__dirname, '..', 'popup.js');
@@ -20,7 +21,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, startScreen = { version: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
-  runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime' } = {}) {
+  runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime',
+  statePatch = {}, sentReports = [], reportReply = null, searchReply = null, timers = [] } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -42,7 +44,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
     taste: { status: tasteStatus, userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: tastePercent, labelKey: 'likely' },
     resumeAtOpen,
     player: { player: 'html5', playbackStarted: true, playing, currentTime: 100,
-      duration: 1000, episode: 3, progress: .1 } };
+      duration: 1000, episode: 3, progress: .1 }, ...statePatch };
   const calls = [];
   let popupReloads = 0;
   let videoReloads = 0;
@@ -61,7 +63,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
       removeItem: key => sessionValues.delete(key),
     },
     window: { close() {} }, confirm,
-    setTimeout: (callback, delay) => { if (delay === 100) queueMicrotask(callback); },
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); if (delay === 100) queueMicrotask(callback); return timers.length; },
+    clearTimeout() {}, AniRekoPageReport: globalThis.AniRekoPageReport,
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
@@ -72,7 +75,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
         const snapshot = structuredClone(stored);
         return keys === 'privacy-consent' && privacyRead ? privacyRead(snapshot) : snapshot;
       } },
-        session: { get: async () => ({ 'tab:1': state }) },
+        session: { get: async () => ({ 'tab:1': state, 'page-reports-sent': sentReports }) },
         onChanged: { addListener(listener) { sessionListeners.push(listener); } } },
       runtime: { sendMessage: async message => {
         calls.push(message);
@@ -81,6 +84,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
           return revision ? { ok: true, payload: { siteBase: 'https://anireko.com', localWriteRevision: revision } }
             : { ok: false, status: 503 };
         }
+        if (message.type === 'popup-report-page' && reportReply) return reportReply(message);
+        if (message.type === 'popup-search-anime' && searchReply) return searchReply(message);
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply(message) : syncReply;
@@ -101,6 +106,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
     for (const listener of sessionListeners) listener(changes, 'local');
   }, publishSession(changes) {
     for (const listener of sessionListeners) listener(changes, 'session');
+  }, publishState(fields) {
+    this.publishSession({ 'tab:1': { newValue: { ...state, ...fields } } });
   }, publishPlayer(fields) {
     for (const listener of sessionListeners) listener({ 'tab:1': { newValue: { ...state, player: { ...state.player, ...fields } } } }, 'session');
   }, publishProgress(progress) {
@@ -167,6 +174,126 @@ test('player refresh restores settings once after the current account and route 
     await reopened.done;
     assert.equal(reopened.get('settings-toggle').attributes['aria-expanded'], 'false');
   }
+});
+
+test('changing detailed statistics keeps the settings open', async () => {
+  const popupSession = new Map();
+  const options = { account: authorized(18), projection: history(true), popupSession };
+  const ui = popup({ ...options, preferenceReply: async () => ({ ok: true, payload: { localWriteRevision: 'fresh' } }) });
+  await ui.done;
+  ui.get('settings-toggle').events.click();
+  await ui.get('diagnostics-setting').events.change();
+  assert.equal(ui.popupReloads(), 1);
+  const reloaded = popup(options);
+  await reloaded.done;
+  assert.equal(reloaded.get('settings-toggle').attributes['aria-expanded'], 'true');
+});
+
+test('the player report appears in an open popup 15 seconds after the press', async () => {
+  const pageUrl = 'https://example.test/anime';
+  const timers = [];
+  const statePatch = { player: { player: 'iframe-shell' }, players: {}, playerInteractionPageUrl: pageUrl, playerInteractionAt: Date.now() - 5000 };
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch, timers });
+  await ui.done;
+  assert.equal(ui.get('player-report').hidden, true);
+  const wait = timers.find(timer => timer.delay > 1000);
+  assert.ok(wait.delay > 9000 && wait.delay <= 10000);
+  statePatch.playerInteractionAt = 0;
+  const later = popup({ account: { ok: false, status: 401 }, statePatch: { ...statePatch, playerInteractionAt: Date.now() - 15000 } });
+  await later.done;
+  assert.equal(later.get('player-report').hidden, false);
+});
+
+test('a press that comes to an open popup starts the wait for the player report', async () => {
+  const timers = [];
+  const ui = popup({ account: { ok: false, status: 401 }, timers, statePatch: { player: { player: 'iframe-shell' }, players: {} } });
+  await ui.done;
+  assert.equal(timers.some(timer => timer.delay > 1000), false);
+  const press = { playerInteractionPageUrl: 'https://example.test/anime', playerInteractionAt: Date.now() };
+  ui.publishState(press);
+  assert.equal(ui.popupReloads(), 0);
+  assert.equal(ui.get('player-report').hidden, true);
+  const wait = timers.find(timer => timer.delay > 1000);
+  assert.ok(wait.delay > 14000 && wait.delay <= 15000);
+  ui.publishState({ ...press, playerInteractionAt: Date.now() - 15000 });
+  assert.equal(ui.get('player-report').hidden, false);
+});
+
+test('a reopened popup learns that the earlier sending has finished', async () => {
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} } });
+  await ui.done;
+  const button = ui.get('report-player-miss');
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/other'] } });
+  assert.equal(button.disabled, false);
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/anime'] } });
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'reportAlreadySent');
+});
+
+test('a press that fails after the page was confirmed as sent stays sent', async () => {
+  const reply = deferred();
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} }, reportReply: () => reply.promise });
+  await ui.done;
+  const button = ui.get('report-player-miss');
+  const press = button.events.click();
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/anime'] } });
+  assert.equal(button.textContent, 'sending');
+  reply.resolve({ ok: false, status: 500 });
+  await press;
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'reportAlreadySent');
+});
+
+test('the popup that sent a report keeps its thanks', async () => {
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} },
+    reportReply: async () => ({ ok: true, payload: { duplicate: false } }) });
+  await ui.done;
+  await ui.get('report-player-miss').events.click();
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/anime'] } });
+  assert.equal(ui.get('report-player-miss').textContent, 'reportSent');
+});
+
+test('a name the catalog does not know can be reported after a manual search', async () => {
+  const account = { ok: false, status: 401 };
+  const candidate = { animeId: 7, title: 'Another anime' };
+  for (const [status, reply, shown] of [
+    ['none', { ok: true, payload: { candidates: [] } }, true],
+    ['none', { ok: true, payload: { candidates: [candidate] } }, true],
+    ['none', { ok: false, status: 500 }, false],
+    ['ambiguous', { ok: true, payload: { candidates: [] } }, false],
+  ]) {
+    const ui = popup({ account, searchReply: async () => reply,
+      statePatch: { probe: { videos: 0 }, player: null, players: {}, match: { status } } });
+    await ui.done;
+    assert.equal(ui.get('not-found-report').hidden, true, 'the search comes first');
+    assert.equal(ui.get('player-report').hidden, status === 'none', status);
+    ui.get('match-search-query').value = 'Typed name';
+    await ui.get('match-search').events.submit({ preventDefault() {} });
+    assert.equal(ui.get('not-found-report').hidden, !shown, status);
+  }
+});
+
+test('an address that cannot be reported has no report button', async () => {
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} }, pageUrl: 'http://localhost/anime' });
+  await ui.done;
+  assert.equal(ui.get('player-report').hidden, true);
+});
+
+test('a report button tells the true outcome and remembers a sent page', async () => {
+  const statePatch = { player: null, players: {} };
+  const account = { ok: false, status: 401 };
+  for (const [status, text] of [[429, 'reportTooManyDetail'], [409, 'reportPageChangedDetail'], [500, 'reportFailedDetail']]) {
+    const ui = popup({ account, statePatch, reportReply: async () => ({ ok: false, status }) });
+    await ui.done;
+    await ui.get('report-player-miss').events.click();
+    assert.equal(ui.get('report-player-miss-detail').textContent, text);
+    assert.equal(ui.get('report-player-miss').disabled, false);
+  }
+  const again = popup({ account, statePatch, sentReports: ['player_missing:https://example.test/anime'] });
+  await again.done;
+  assert.equal(again.get('report-player-miss').disabled, true);
+  assert.equal(again.get('report-player-miss').textContent, 'reportAlreadySent');
+  assert.notEqual(again.get('report-anime-miss').textContent, 'reportAlreadySent');
 });
 
 test('diagnostics remains optional and available after onboarding even for a guest', async () => {

@@ -251,11 +251,23 @@
       settingsRefreshPage = Array.from(new Uint8Array(digest));
     } catch { /* settings can still be opened normally */ }
   }
-  const sessionStored = key ? await chrome.storage.session.get(key) : {};
+  const PAGE_REPORTS_KEY = 'page-reports-sent';
+  const sessionStored = key ? await chrome.storage.session.get([key, PAGE_REPORTS_KEY]) : {};
   const state = sessionStored[key];
   const settingsRefreshContext = () => settingsRefreshPage && state?.navigationToken === detectorDocumentToken
     && state.pageUrl === tab.url && localWriteRevision
     ? JSON.stringify([tab.id, detectorDocumentToken, localWriteRevision, settingsRefreshPage]) : null;
+  // Carry the open panel only to the next load of this popup for the same tab,
+  // document and account revision.
+  function keepSettingsOpen() {
+    try {
+      sessionStorage.removeItem(settingsRefreshKey);
+      const context = settingsRefreshContext();
+      if (context && settingsDisclosure.isOpen()) {
+        sessionStorage.setItem(settingsRefreshKey, JSON.stringify({ context, at: Date.now() }));
+      }
+    } catch { /* leave settings closed on the next load */ }
+  }
   const displayPlayer = (value) => value?.displayPlayer || value?.player;
   const displayVoice = (value) => value?.displayPlayer
     ? value.displayPlayer.voice
@@ -293,22 +305,15 @@
       if (pauseSessionStateReload) return;
       const nextState = changes[key].newValue;
       if (displayFingerprint(nextState) !== initialDisplayFingerprint) {
-        // Player changes still refresh the data. Carry the open panel only to
-        // the next load of this popup for the same tab, document and account revision.
-        try {
-          sessionStorage.removeItem(settingsRefreshKey);
-          const context = settingsRefreshContext();
-          if (context && settingsDisclosure.isOpen()
-            && nextState.navigationToken === state.navigationToken && nextState.pageUrl === state.pageUrl) {
-            sessionStorage.setItem(settingsRefreshKey, JSON.stringify({ context, at: Date.now() }));
-          }
-        } catch { /* leave settings closed on the next load */ }
+        // Player changes still refresh the data.
+        if (nextState.navigationToken === state?.navigationToken && nextState.pageUrl === state?.pageUrl) keepSettingsOpen();
         location.reload();
         return;
       }
       const hadDisplayFallback = Boolean(latestDisplayState?.displayPlayer);
       latestDisplayState = nextState;
-      if (hadDisplayFallback || nextState.displayPlayer) {
+      // Until the player is readable, a press on it also decides about the report button.
+      if (hadDisplayFallback || nextState.displayPlayer || !playbackReady(nextState.player)) {
         if (playerFieldsReady) renderPlayerFields(nextState);
         return;
       }
@@ -370,6 +375,7 @@
     diagnosticsError.hidden = true;
     try {
       await updatePreferences('set-diagnostics', { diagnostics });
+      keepSettingsOpen();
       location.reload();
     } catch {
       // The local write may have committed before a port failure. Never invent
@@ -390,13 +396,13 @@
       if (consentAccepted) return void location.reload();
       if (Number.isInteger(tab?.id)) await chrome.tabs.reload(tab.id).catch(() => {});
       window.close();
-    } catch { document.getElementById('privacy-accept').textContent = t('syncFailed'); }
+    } catch { document.getElementById('privacy-accept').textContent = t('actionFailed'); }
   });
   document.getElementById('privacy-decline').addEventListener('click', async () => {
     try {
       await updatePreferences('decline-consent');
       window.close();
-    } catch { document.getElementById('privacy-decline').textContent = t('syncFailed'); }
+    } catch { document.getElementById('privacy-decline').textContent = t('actionFailed'); }
   });
   if (showStartOnce) {
     await updatePreferences('start-screen-shown').catch(() => { /* shown again next time */ });
@@ -424,7 +430,7 @@
       localStorage.removeItem(LAYOUT_KEY);
       location.reload();
     } catch {
-      deleteLocalDataButton.textContent = t('syncFailed');
+      deleteLocalDataButton.textContent = t('actionFailed');
       deleteLocalDataButton.disabled = false;
     }
   });
@@ -884,8 +890,8 @@
     hideSyncPromptView();
     setCheck('anime-check', 'pending', '·', t('animeNotFoundTitle'), t('animeNotFoundDetail'));
     for (const id of animeDetailIds) document.getElementById(id).hidden = true;
-    reportSection.hidden = false;
-    reportButton.disabled = !canReport;
+    reportSection.hidden = reportedUrl === null;
+    if (!canReport) reportButton.disabled = true;
     if (!canReport) {
       reportDetail.textContent = t('reloadBeforeReport');
     }
@@ -912,26 +918,49 @@
     });
   }
 
+  // Null: an address that cannot be reported, such as a local one.
+  const reportedUrl = globalThis.AniRekoPageReport?.cleanUrl(state?.pageUrl);
   function bindReport(button, detail, kind) {
+    let ownPress = false;
+    let confirmed = false;
+    const showSent = (sent) => {
+      if (!reportedUrl || !sent?.includes(`${kind}:${reportedUrl}`)) return;
+      confirmed = true;
+      // The reply to a press in this popup tells its own outcome.
+      if (!ownPress) showAlreadySent();
+    };
+    const showAlreadySent = () => {
+      button.disabled = true;
+      button.textContent = t('reportAlreadySent');
+      detail.textContent = '';
+      detail.className = '';
+    };
+    showSent(sessionStored[PAGE_REPORTS_KEY]);
+    // A sending started before this popup was opened may finish now.
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'session') showSent(changes[PAGE_REPORTS_KEY]?.newValue);
+    });
     button.addEventListener('click', async () => {
       if (button.disabled || !Number.isInteger(tab?.id)) return;
+      ownPress = true;
       button.disabled = true;
       button.textContent = t('sending');
       detail.className = '';
+      let failure = 'reportFailedDetail';
       try {
-        const response = await requestBackground('popup-report-page', { tabId: tab.id, kind, pageUrl: state?.pageUrl });
+        const response = await requestBackground('popup-report-page',
+          { tabId: tab.id, kind, pageUrl: state?.pageUrl, title: state?.recognition?.title || null });
+        if (response?.status === 429) failure = 'reportTooManyDetail';
+        else if (response?.status === 409) failure = 'reportPageChangedDetail';
         if (!response?.ok) throw new Error('report_failed');
-        if (response.payload?.pending) {
-          button.textContent = t('reportAlreadySending');
-          detail.textContent = t('waitForCurrentReport');
-          return;
-        }
         button.textContent = t(response.payload?.duplicate ? 'reportAlreadySent' : 'reportSent');
         detail.textContent = '';
       } catch {
+        ownPress = false;
+        if (confirmed) return showAlreadySent();
         button.disabled = false;
         button.textContent = t('retrySend');
-        detail.textContent = t('reportFailedDetail');
+        detail.textContent = t(failure);
         detail.className = 'warn';
       }
     });
@@ -967,11 +996,16 @@
     renderAnimeNotFound(Boolean(state.probe && Number.isInteger(tab?.id)));
     return;
   }
+  const match = state.match;
+  // The page gave a name, but the catalog has no such anime.
+  const animeMissing = reportedUrl !== null && match?.status === 'none'
+    && AniRekoPageReport.matchesState('anime_missing', state);
+  // First the person searches by hand; the report appears after that search.
   reportSection.hidden = true;
+  if (animeMissing) reportSection.classList.add('quiet');
   for (const id of animeDetailIds) document.getElementById(id).hidden = false;
   document.getElementById('account-warning').hidden = true;
   renderStats(stored['watch-history']);
-  const match = state.match;
   const matchConfirmed = match?.status === 'ok' && (match.exact === true || match.manual === true);
 
   setCheck(
@@ -1124,6 +1158,7 @@
       const candidates = response.payload?.candidates || [];
       const shown = renderCandidates(candidates, query);
       feedback.textContent = shown ? '' : t('manualSearchEmpty', query);
+      if (animeMissing) reportSection.hidden = false;
     } catch {
       feedback.textContent = t('searchError');
     } finally {
@@ -1146,6 +1181,7 @@
   // Compatibility is supporting context here; the anime page is the popup's
   // single primary destination, so we deliberately avoid a competing link.
   // Publish validated local fields before any account/history network wait.
+  let playerReportTimer = null;
   function renderPlayerFields(value) {
     const player = displayPlayer(value);
     const playerFound = Boolean(player);
@@ -1155,9 +1191,16 @@
     document.getElementById('player-check').hidden = playerReady;
     // A found player that stays unreadable is a failure only some time after the user pressed it.
     const pressedAt = value.playerInteractionPageUrl === value.pageUrl ? value.playerInteractionAt : null;
-    document.getElementById('player-report').hidden = playerReady
-      || Object.values(value.players || {}).some(item => Number.isFinite(item?.duration) && item.duration > 0)
-      || (playerFound && !(Number.isFinite(pressedAt) && Date.now() - pressedAt >= 15000));
+    const reportWait = playerFound ? (Number.isFinite(pressedAt) ? pressedAt + 15000 - Date.now() : Infinity) : 0;
+    const playerReadable = playerReady
+      || Object.values(value.players || {}).some(item => Number.isFinite(item?.duration) && item.duration > 0);
+    // One report button at a time: the anime report describes the player too.
+    document.getElementById('player-report').hidden = reportedUrl === null || animeMissing || playerReadable || reportWait > 0;
+    // An open popup shows the button when the time comes, without a reopening.
+    if (playerReportTimer) clearTimeout(playerReportTimer);
+    if (!playerReadable && reportWait > 0 && Number.isFinite(reportWait)) {
+      playerReportTimer = setTimeout(() => renderPlayerFields(latestDisplayState), reportWait);
+    }
     setCheck(
       'player-check',
       playerFound ? 'waiting' : 'pending',

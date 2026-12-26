@@ -25,6 +25,7 @@
   let playerWalkTimer = null;
   let pollingUndecided = false;
   let playerInteractionReported = false;
+  let playerDeadline = null;
   let dreamCastProof = null;
   const supportsNavigation = Boolean(window.navigation?.addEventListener);
   const initialDreamCastUrl = location.href.split('#', 1)[0];
@@ -79,8 +80,13 @@
       }
       return;
     }
+    if (message?.type === 'anireko-await-player') {
+      if (extensionContextAlive && window.top === window && message.documentToken === documentToken) awaitPlayer(message.until);
+      return;
+    }
     if (message?.type !== 'anireko-disable-detector') return;
     extensionContextAlive = false;
+    clearTimeout(playerDeadline);
     revokeResumeHint?.(undefined, true);
     mediaObserver?.disconnect();
     if (frameVisibilityTimer) clearInterval(frameVisibilityTimer);
@@ -427,6 +433,16 @@
       frameUrl: location.href,
       observedAt: Date.now()
     }).catch(() => {});
+  }
+
+  // The page itself waits after a press on the player: Chrome may stop the worker meanwhile.
+  function awaitPlayer(until) {
+    clearTimeout(playerDeadline);
+    const url = location.href;
+    playerDeadline = setTimeout(() => {
+      if (!extensionContextAlive || location.href !== url) return;
+      safeSendMessage({ type: 'player-deadline', url, probe: collectDomProbe(), observedAt: Date.now() }).catch(() => {});
+    }, Math.min(15000, Math.max(0, until - Date.now())));
   }
 
   // Diagnostic DOM probe (KAN-2714): a compact structural summary of the top
@@ -1476,6 +1492,7 @@
     eventEpisode = null;
     lastVoice = '';
     playerInteractionReported = false;
+    clearTimeout(playerDeadline);
     observedUrl = location.href;
     if (window === window.top) {
       reportPageObserved();

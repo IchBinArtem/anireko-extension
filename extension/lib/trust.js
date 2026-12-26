@@ -1,6 +1,6 @@
 (function initTrust(global) {
   const TOP_ONLY = new Set([
-    'page-observed', 'probe-update', 'recognition',
+    'page-observed', 'probe-update', 'recognition', 'player-deadline',
   ]);
   const ALLOWED_TYPES = new Set([
     ...TOP_ONLY, 'voice-change', 'episode-observed', 'player-progress',
