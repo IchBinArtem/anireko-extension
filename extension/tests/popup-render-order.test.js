@@ -229,6 +229,39 @@ test('a reopened popup learns that the earlier sending has finished', async () =
   assert.equal(button.textContent, 'reportAlreadySent');
 });
 
+test('a press that fails after the page was confirmed as sent stays sent', async () => {
+  const reply = deferred();
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} }, reportReply: () => reply.promise });
+  await ui.done;
+  const button = ui.get('report-player-miss');
+  const press = button.events.click();
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/anime'] } });
+  assert.equal(button.textContent, 'sending');
+  reply.resolve({ ok: false, status: 500 });
+  await press;
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'reportAlreadySent');
+});
+
+test('the popup that sent a report keeps its thanks', async () => {
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} },
+    reportReply: async () => ({ ok: true, payload: { duplicate: false } }) });
+  await ui.done;
+  await ui.get('report-player-miss').events.click();
+  ui.publishSession({ 'page-reports-sent': { newValue: ['player_missing:https://example.test/anime'] } });
+  assert.equal(ui.get('report-player-miss').textContent, 'reportSent');
+});
+
+test('a name the catalog does not know can be reported with one button', async () => {
+  const account = { ok: false, status: 401 };
+  for (const [status, hidden] of [['none', false], ['ambiguous', true], ['error', true]]) {
+    const ui = popup({ account, statePatch: { probe: { videos: 0 }, player: null, players: {}, match: { status } } });
+    await ui.done;
+    assert.equal(ui.get('not-found-report').hidden, hidden, status);
+    assert.equal(ui.get('player-report').hidden, !hidden, status);
+  }
+});
+
 test('an address that cannot be reported has no report button', async () => {
   const ui = popup({ account: { ok: false, status: 401 }, statePatch: { player: null, players: {} }, pageUrl: 'http://localhost/anime' });
   await ui.done;

@@ -79,7 +79,8 @@
   // The page may have changed between opening the popup and the click.
   function matchesState(kind, state) {
     if (!state?.probe) return false;
-    return kind === 'anime_missing' ? !state.recognition?.title
+    // A name taken from the page that the catalog does not know is a miss as well.
+    return kind === 'anime_missing' ? !state.recognition?.title || state.match?.status === 'none'
       : Boolean(state.recognition?.title) && !hasReadablePlayer(state);
   }
 

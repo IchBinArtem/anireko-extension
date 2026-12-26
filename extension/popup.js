@@ -921,8 +921,15 @@
   // Null: an address that cannot be reported, such as a local one.
   const reportedUrl = globalThis.AniRekoPageReport?.cleanUrl(state?.pageUrl);
   function bindReport(button, detail, kind) {
+    let ownPress = false;
+    let confirmed = false;
     const showSent = (sent) => {
       if (!reportedUrl || !sent?.includes(`${kind}:${reportedUrl}`)) return;
+      confirmed = true;
+      // The reply to a press in this popup tells its own outcome.
+      if (!ownPress) showAlreadySent();
+    };
+    const showAlreadySent = () => {
       button.disabled = true;
       button.textContent = t('reportAlreadySent');
       detail.textContent = '';
@@ -935,6 +942,7 @@
     });
     button.addEventListener('click', async () => {
       if (button.disabled || !Number.isInteger(tab?.id)) return;
+      ownPress = true;
       button.disabled = true;
       button.textContent = t('sending');
       detail.className = '';
@@ -947,6 +955,8 @@
         button.textContent = t(response.payload?.duplicate ? 'reportAlreadySent' : 'reportSent');
         detail.textContent = '';
       } catch {
+        ownPress = false;
+        if (confirmed) return showAlreadySent();
         button.disabled = false;
         button.textContent = t('retrySend');
         detail.textContent = t(failure);
@@ -985,11 +995,14 @@
     renderAnimeNotFound(Boolean(state.probe && Number.isInteger(tab?.id)));
     return;
   }
-  reportSection.hidden = true;
+  const match = state.match;
+  // The page gave a name, but the catalog has no such anime.
+  const animeMissing = reportedUrl !== null && match?.status === 'none'
+    && AniRekoPageReport.matchesState('anime_missing', state);
+  reportSection.hidden = !animeMissing;
   for (const id of animeDetailIds) document.getElementById(id).hidden = false;
   document.getElementById('account-warning').hidden = true;
   renderStats(stored['watch-history']);
-  const match = state.match;
   const matchConfirmed = match?.status === 'ok' && (match.exact === true || match.manual === true);
 
   setCheck(
@@ -1177,7 +1190,8 @@
     const reportWait = playerFound ? (Number.isFinite(pressedAt) ? pressedAt + 15000 - Date.now() : Infinity) : 0;
     const playerReadable = playerReady
       || Object.values(value.players || {}).some(item => Number.isFinite(item?.duration) && item.duration > 0);
-    document.getElementById('player-report').hidden = reportedUrl === null || playerReadable || reportWait > 0;
+    // One report button at a time: the anime report describes the player too.
+    document.getElementById('player-report').hidden = reportedUrl === null || animeMissing || playerReadable || reportWait > 0;
     // An open popup shows the button when the time comes, without a reopening.
     if (playerReportTimer) clearTimeout(playerReportTimer);
     if (!playerReadable && reportWait > 0 && Number.isFinite(reportWait)) {

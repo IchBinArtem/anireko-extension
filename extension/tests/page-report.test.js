@@ -62,6 +62,8 @@ test('a report is built only for the state it describes', () => {
     frame_urls: ['https://player.example/serial/1?token=removed'],
     probe: { videos: 0, shadowHosts: 1, episodeAttrElements: 0, episodeParsed: null, readyState: 'complete', customTags: ['my-player'] } });
   assert.equal(build({ kind: 'anime_missing', state: found }), null);
+  assert.equal(build({ kind: 'anime_missing', state: { ...found, match: { status: 'ambiguous' } } }), null);
+  assert.equal(build({ kind: 'anime_missing', state: { ...found, match: { status: 'none' } } }).title, 'Фрирен');
   assert.equal(build({ kind: 'player_missing', state: { ...found, players: { 0: { duration: 1400 } } } }), null);
   assert.equal(build({ kind: 'player_missing', state: { pageUrl: page, probe } }), null);
   assert.equal(build({ kind: 'anime_missing', state: { pageUrl: page } }), null);
