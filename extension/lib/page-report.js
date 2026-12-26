@@ -7,7 +7,7 @@
   const KINDS = ['anime_missing', 'player_missing'];
   // The site applies the same rules again (anirekoReportSecretPair).
   // api_key, api_key[], api_key[0] and user[api_key] are the same secret; keyword and author are not.
-  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|(^|[^a-z])code($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
+  const SECRET_KEY = /token|session|sess_?id|(^|[^a-z])sid($|[^a-z])|auth(?!or)|(^|[^a-z])sign|signature|(^|[^a-z])sig($|[^a-z])|key($|[^a-z])|(^|[^a-z])code($|[^a-z])|(^|[^a-z])ticket($|[^a-z])|passw|pwd|secret|e-?mail|jwt/;
   const SECRET_VALUE = /[^ \t\r\n\f\v@]+@[^ \t\r\n\f\v@]+\.[^ \t\r\n\f\v@]+|\/\/[^/?#]*@|(^|[^\w-])eyJ[\w-]+\.[\w-]+\./;
 
   // Byte by byte, as the site does: decodeURIComponent gives up on addresses in older encodings.
@@ -79,7 +79,8 @@
   // The page may have changed between opening the popup and the click.
   function matchesState(kind, state) {
     if (!state?.probe) return false;
-    return kind === 'anime_missing' ? !state.recognition?.title
+    // A name taken from the page that the catalog does not know is a miss as well.
+    return kind === 'anime_missing' ? !state.recognition?.title || state.match?.status === 'none'
       : Boolean(state.recognition?.title) && !hasReadablePlayer(state);
   }
 

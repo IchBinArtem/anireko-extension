@@ -40,7 +40,9 @@ cross-extension-ID migration is introduced.
 | Finished-title check on the icon | Anime ID, expected bound user ID | Account sync on + confirmed title without a saved snapshot from the last 24 hours |
 | Status sync | Anime ID, status, expected bound user ID | Explicit account sync + trusted top origin |
 | Progress sync | Anime ID, episode, position, duration, voice, expected bound user ID | Explicit account sync + trusted top origin |
-| Unsupported-player diagnostic | Hostname and compact structural probe | Separate diagnostics opt-in |
+| Unsupported-player diagnostic | Hostname and compact structural probe, sent to the AniReko site | Detailed statistics on, including a choice made in an earlier version |
+| Launch and day counters | Event (launch, new or returning day), extension version, whether detailed statistics are on | After “Включить AniReko” or after turning detailed statistics on in settings. They continue when only detailed statistics are turned off. Off in this build: no collector address |
+| Detailed statistics | Totals of recognized pages and started players for an earlier day; a short list of the extension's own events with a random session ID; the site name when its player was not found | Detailed statistics on. Off in this build: no collector address |
 | Problem report | Page address and title, recognized title, episode and catalog ID, player frame addresses, structural probe, extension and browser version | Explicit click on “Сообщить: аниме не найдено” or “Сообщить: плеер не найден” |
 
 Outside a problem report, third-party URLs, paths, queries and iframe URLs are not sent to AniReko. Full page text and video content are never sent.
@@ -61,6 +63,12 @@ anime/account IDs; writes additionally carry immutable command/history/cycle ide
 and exact state expectations. POST uses JSON and `X-Anireko-Watch-History: 1`, not a
 client-supplied credential. Inputs reject unknown fields/coercion; POST bodies are bounded
 at 64 KiB without truncating selection choices. GET cannot initialize a history.
+`lib/usage-stats.js` counts launches and days and keeps the extension's own recent events in
+browser-session storage. It sends them only after a failure or for a small random share of sessions.
+There is no permanent ID, page address, title, text or account in them. Turning statistics off clears
+the stored events and totals and aborts a request in progress. The code is part of the package; the
+collector's answer only stops the history or sets the random share. `statsBase` in
+`lib/runtime-config.js` is empty until the collector is approved, so nothing is collected or sent.
 Automatic diagnostics contain no anime ID or title; the backend also discards those legacy fields from older clients.
 The `watch-command-journal` stores at most one unresolved immutable
 history command globally (70,000 UTF-8 bytes maximum), without source URLs or cookies.

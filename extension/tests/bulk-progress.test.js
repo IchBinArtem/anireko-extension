@@ -20,7 +20,7 @@ function worker(local = storage()) {
   Object.assign(local.data, { 'privacy-consent': { version: 1, acceptedAt: Date.now() },
     'auto-mark': true, 'sync-account': { id: 1 } });
   const chrome = { runtime: { id: 'id', onMessage: { addListener() {} } }, storage: { local, session },
-    tabs: { onRemoved: { addListener() {} } }, action: {} };
+    tabs: { onRemoved: { addListener() {} }, query: async () => [] }, action: {} };
   const context = vm.createContext({ chrome, console, crypto: require('node:crypto').webcrypto, URL, URLSearchParams,
     TextEncoder, AbortSignal, setTimeout, fetch: async () => { throw Error('unexpected fetch'); } });
   context.importScripts = (...files) => files.forEach(file => {

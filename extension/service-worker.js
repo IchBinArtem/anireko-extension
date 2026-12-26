@@ -8,12 +8,41 @@ importScripts(
   'lib/watch-write-barrier.js',
   'lib/watch-request-hash.js',
   'lib/watch-command-journal.js',
-  'lib/page-report.js'
+  'lib/page-report.js',
+  'lib/usage-stats.js'
 );
 
-const apiClient = AniRekoApiClient.create({
+const siteApi = AniRekoApiClient.create({
   baseUrl: AniRekoRuntimeConfig.apiBase,
   fetchImpl: fetch.bind(globalThis),
+});
+const usageStats = AniRekoUsageStats.create({
+  storage: chrome.storage,
+  fetchImpl: fetch.bind(globalThis),
+  randomUUID: () => crypto.randomUUID(),
+  build: chrome.runtime.getManifest?.().version,
+  baseUrl: AniRekoRuntimeConfig.statsBase,
+});
+const USAGE_OPS = { search: 'search', 'session-info': 'account', 'progress-all': 'progress', 'progress-import': 'progress',
+  'history-initialize': 'progress', 'history-read': 'progress', 'history-select': 'progress', 'history-settle': 'progress' };
+const apiClient = Object.freeze({
+  base: siteApi.base,
+  async request(action, input) {
+    const usageEpoch = usageStats.epoch();
+    const failed = status => usageStats.apiError(action === 'history-command'
+      ? (input?.command === 'complete' ? 'mark' : 'progress') : USAGE_OPS[action] || 'other', status, usageEpoch).catch(() => {});
+    let response;
+    try {
+      response = await siteApi.request(action, input);
+    } catch (error) {
+      // A request that this extension refused to build never reached the network.
+      if (!['payload_invalid', 'endpoint_not_allowed'].includes(error?.message)) failed(0);
+      throw error;
+    }
+    // Signed out and "changed meanwhile" are ordinary answers.
+    if (!response.ok && ![401, 409].includes(response.status)) failed(response.status);
+    return response;
+  },
 });
 
 const stateByTab = {};
@@ -194,6 +223,20 @@ async function privacyConsentAccepted() {
   const stored = await chrome.storage.local.get(PRIVACY_CONSENT_KEY);
   const consent = stored[PRIVACY_CONSENT_KEY];
   return consent?.version === PRIVACY_CONSENT_VERSION && Number.isFinite(consent.acceptedAt);
+}
+
+// True for someone who never answered an earlier version. Statistics count them as new.
+async function firstTimeHere() {
+  const stored = await chrome.storage.local.get([PRIVACY_CONSENT_KEY, START_SCREEN_KEY]);
+  return stored[START_SCREEN_KEY] ? stored[START_SCREEN_KEY].fresh === true : !stored[PRIVACY_CONSENT_KEY];
+}
+
+function httpHost(value) {
+  try {
+    return new URL(value).hostname;
+  } catch {
+    return '';
+  }
 }
 
 async function disableTab(tabId, writeBinding = captureLocalWrite()) {
@@ -1573,6 +1616,45 @@ function scheduleDiagTimer(tabId, delay, attempt, retryMs, writeBinding = captur
   }, delay);
 }
 
+// A random name of one opened page for the statistics, never sent anywhere.
+function usagePage(state) {
+  return usageStats.enabled ? state.usagePage ||= crypto.randomUUID() : null;
+}
+
+// Samples kept from an earlier visit to the page say nothing about this one.
+function readablePlayer(state) {
+  return Object.values(state.players || {}).some(player => Number.isFinite(player?.duration) && player.duration > 0
+    && !(player.observedAt < state.pageNavigationAt));
+}
+
+function noteRecognition(tabId, state, epoch) {
+  const result = { ok: 'recognized', ambiguous: 'ambiguous', none: 'not_found' }[state.match?.status];
+  // The first answer counts, and only while its page is still the open one.
+  if (!usageStats.enabled || !result || state.usageCounted || !stateMatchesLatestReceipt(tabId, state)
+    || pageReopened(tabId, state) || state.recognition.observedAt < state.pageNavigationAt) return;
+  state.usageCounted = true;
+  usageStats.page({ key: usagePage(state), epoch, result,
+    ms: Date.now() - (state.pageNavigationAt || state.recognition.observedAt) }).catch(() => {});
+}
+
+function notePlayerPress(tabId, state, at) {
+  if (!usageStats.enabled || state.usagePress) return;
+  state.usagePress = at;
+  const key = usagePage(state);
+  usageStats.press({ key, at }).then((started) => {
+    if (!started || stateByTab[tabId] !== state || state.usagePage !== key) return;
+    if (readablePlayer(state)) return void notePlayerFound(state, at);
+    chrome.tabs.sendMessage(Number(tabId), { type: 'anireko-await-player', documentToken: state.navigationToken,
+      until: at + 15000 }, { frameId: 0 }).catch(() => {});
+  }).catch(() => {});
+}
+
+function notePlayerFound(state, at) {
+  if (!state.usagePress || state.usageFound) return;
+  state.usageFound = true;
+  usageStats.player({ key: usagePage(state), readable: true, at }).catch(() => {});
+}
+
 // In-memory (сознательно НЕ в persisted-state): рестарт SW должен уметь
 // начать цикл заново — diagSentAt/diagDone в состоянии защищают от дублей.
 const diagCycles = new Set();
@@ -1665,8 +1747,9 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
 // in a browser session; the site keeps one a day.
 const PAGE_REPORTS_KEY = 'page-reports-sent';
 const pageReportsSent = new Set();
+const pageReportsInFlight = new Map();
 let pageReportsSaving = Promise.resolve();
-async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), shownUrl = undefined) {
+async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), shown = undefined) {
   if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
     return { ok: false, status: 400, payload: { error: 'invalid_report' } };
   }
@@ -1688,17 +1771,18 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), s
       extVersion: chrome.runtime.getManifest().version,
       browser: AniRekoPageReport.browserLabel(globalThis.navigator?.userAgentData?.brands, globalThis.navigator?.userAgent),
     }) : null;
-  // The popup only names the page it showed: the click was about that one.
-  if (!report || (shownUrl !== undefined && shownUrl !== state.pageUrl)) {
+  // The popup only names the page and title it showed: the click was about those.
+  if (!report || (shown && (shown.pageUrl !== state.pageUrl || shown.title !== (state.recognition?.title || null)))) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   }
   const pageKey = `${kind}:${report.page_url}`;
   if (pageReportsSent.has(pageKey) || stored.includes(pageKey)) {
     return { ok: true, status: 200, payload: { duplicate: true } };
   }
-  if (diagInFlight.has(pageKey)) return { ok: true, status: 202, payload: { pending: true } };
-  diagInFlight.add(pageKey);
-  try {
+  // A second press, also from a reopened popup, gets the outcome of the first one.
+  if (pageReportsInFlight.has(pageKey)) return pageReportsInFlight.get(pageKey);
+  const sending = (async () => {
+    usageStats.report(usagePage(state), kind === 'anime_missing' ? 'page' : 'player').catch(() => {});
     const response = await apiClient.request('page-report', { payload: report });
     if (!response.ok) return response;
     // Local data deleted meanwhile stays deleted.
@@ -1712,9 +1796,27 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), s
       await pageReportsSaving;
     }
     return { ok: true, status: 204, payload: { duplicate: false } };
+  })();
+  pageReportsInFlight.set(pageKey, sending);
+  try {
+    return await sending;
   } finally {
-    diagInFlight.delete(pageKey);
+    if (pageReportsInFlight.get(pageKey) === sending) pageReportsInFlight.delete(pageKey);
   }
+}
+
+// Open pages stop at once: no hint, no detector, no icon of a found title.
+async function stopOpenTabs() {
+  const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
+  // All tabs: a page that is just opening has no state here yet.
+  const open = (await chrome.tabs.query({}).catch(() => [])).map(tab => tab.id).filter(Number.isInteger);
+  const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4)), ...open].map(Number))];
+  await Promise.all(tabIds.map(async (tabId) => {
+    await disableTab(tabId, false);
+    updateActionIcon(tabId, {}).catch(() => {});
+    updateMatchBadge(tabId, {}).catch(() => {});
+  }));
+  if (stored.length) await chrome.storage.session.remove(stored);
 }
 
 // Auto-mark «watching» on the site (KAN-2695/KAN-2743). Storage key
@@ -4580,6 +4682,15 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.navigationToken = messageContext.documentToken;
     current.sourceOrigin = messageContext.topOrigin;
     current.topDocumentId = messageContext.documentId;
+    // A title that arrives right behind page-observed supersedes it before its
+    // state is published. The receipt still knows when the page was opened.
+    if (receipt) current.pageNavigationAt ||= receipt.message.observedAt;
+    if (pageReopened(tabId, current)) {
+      // A new visit needs its own press. Players stay: their last sample rejects late older ones.
+      current.pageNavigationAt = receipt.message.observedAt;
+      for (const key of ['playerInteractionAt', 'playerInteractionPageUrl', 'playerInteractionNavigationAt',
+        'usagePage', 'usageCounted', 'usagePress', 'usageFound']) delete current[key];
+    }
   } else {
     const receipt = latestTopDocumentByTab.get(tabId);
     const topPending = receipt && !sameTopDocument(receipt,
@@ -4610,9 +4721,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.pageNavigationAt ||= message.observedAt;
     if (message.probe) current.probe = message.probe;
   }
-  if (message.type === 'probe-update') {
+  if ((message.type === 'probe-update' || message.type === 'player-deadline')
+    && !(message.observedAt <= current.pageNavigationAt)) {
     current.probe = message.probe;
     current.pageUrl ||= message.url;
+    if (message.type === 'player-deadline' && current.usagePage) {
+      usageStats.player({ key: current.usagePage, readable: readablePlayer(current), at: message.observedAt,
+        probe: message.probe || {}, host: httpHost(current.pageUrl) }).catch(() => {});
+    }
   }
   if (message.type === 'recognition') {
     const latestRecognition = latestRecognitionByTab.get(String(tabId));
@@ -4637,6 +4753,10 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       delete current.playerInteractionAt;
       delete current.playerInteractionPageUrl;
       delete current.playerInteractionNavigationAt;
+      delete current.usagePage;
+      delete current.usageCounted;
+      delete current.usagePress;
+      delete current.usageFound;
       current.pageNavigationAt = message.observedAt;
     }
     const nextSearchIdentity = recognitionSearchIdentity(message.title, message.alternativeTitles);
@@ -4649,12 +4769,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.recognition = message;
     current.pageUrl = message.url;
     if ((current.match?.searchIdentity || titleSearchKey(current.match?.query)) !== nextSearchIdentity) {
+      const usageEpoch = usageStats.epoch();
       const resolved = await resolveAnimeMatch(message.title, { alternativeTitles: message.alternativeTitles, writeBinding });
       requireLocalWrite(writeBinding);
       if ((stateByTab[tabId] && stateByTab[tabId] !== current) || current.recognition !== message
         || current.pageUrl !== message.url
         || (latestRecognition && latestRecognitionByTab.get(String(tabId)) !== message)) return;
       current.match = resolved;
+      noteRecognition(tabId, current, usageEpoch);
     }
   }
   if (message.type === 'player-interaction') {
@@ -4665,6 +4787,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       current.playerInteractionAt = message.observedAt;
       current.playerInteractionPageUrl = current.pageUrl || current.recognition?.url || sender.tab.url;
       current.playerInteractionNavigationAt = current.pageNavigationAt;
+      // The press counts only on a page that is already recognised.
+      if (current.match?.status === 'ok') notePlayerPress(tabId, current, message.observedAt);
     }
   }
   if (message.type === 'voice-change') {
@@ -4918,11 +5042,14 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     && matchAge > SEARCH_TTL_PARTIAL_MS;
   if (current.recognition?.title && (retryMatch || retryCompletionMetadata)) {
     const recognition = current.recognition;
+    const usageEpoch = usageStats.epoch();
     const resolved = await resolveAnimeMatch(recognition.title, { alternativeTitles: recognition.alternativeTitles, writeBinding });
     requireLocalWrite(writeBinding);
     if (stateByTab[tabId] !== current || current.recognition !== recognition
       || (latestRecognitionByTab.has(tabId) && latestRecognitionByTab.get(tabId) !== recognition)) return;
     current.match = resolved;
+    // The first answer may come only now. A page that already has one is not counted again.
+    noteRecognition(tabId, current, usageEpoch);
     requireLocalWrite(writeBinding);
   }
   if (current.match?.status === 'ok' && current.match.animeId) {
@@ -4985,6 +5112,9 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
   }
   requireLocalWrite(writeBinding);
   const now = Date.now();
+  if (message.type === 'player-progress' && current.usagePress && !current.usageFound && readablePlayer(current)) {
+    notePlayerFound(current, message.observedAt);
+  }
   current.updatedAt = now;
   stateByTab[tabId] = current;
   if (messageContext.topFrame && current.pageUrl) refreshEarlyDetectors(tabId, current);
@@ -5173,6 +5303,7 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
     manual: true,
     resolvedAt: Date.now(),
   };
+  usageStats.choice(usagePage(state)).catch(() => {});
   const userKey = sessionIdentityKey(await currentSessionInfo(false, writeBinding));
   const freshTaste = await resolveTasteMatch(candidate.animeId, userKey, writeBinding);
   requireLocalWrite(writeBinding);
@@ -5202,6 +5333,7 @@ async function unbindPopupAnime(message, writeBinding = captureLocalWrite()) {
     return { ok: false, status: 404, payload: { error: 'tab_not_found' } };
   }
   await removeManualMatchBinding(wanted, writeBinding);
+  usageStats.reject(usagePage(state)).catch(() => {});
   const recognition = state.recognition;
   const refreshed = await resolveAnimeMatch(recognizedTitle, {
     forceRefresh: true, alternativeTitles: recognition?.alternativeTitles, writeBinding,
@@ -5584,19 +5716,25 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       let items;
       let clearResume = false;
       switch (message.operation) {
-        case 'accept-consent':
+        case 'accept-consent': {
           if (typeof message.diagnostics !== 'boolean') return { ok: false, status: 400, payload: null };
+          const fresh = await firstTimeHere();
+          requireLocalWrite(writeBinding);
           items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION,
             acceptedAt: Date.now(), diagnostics: message.diagnostics },
-            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION, acceptedAt: Date.now() } };
+            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION, acceptedAt: Date.now(), fresh } };
           break;
-        case 'decline-consent':
+        }
+        case 'decline-consent': {
+          const fresh = await firstTimeHere();
+          requireLocalWrite(writeBinding);
           items = { [PRIVACY_CONSENT_KEY]: { version: PRIVACY_CONSENT_VERSION, declinedAt: Date.now() },
-            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION } };
+            [START_SCREEN_KEY]: { version: START_SCREEN_VERSION, fresh } };
           break;
+        }
         case 'set-diagnostics': {
           if (typeof message.diagnostics !== 'boolean') return { ok: false, status: 400, payload: null };
-          const stored = await chrome.storage.local.get(PRIVACY_CONSENT_KEY);
+          const stored = await chrome.storage.local.get([PRIVACY_CONSENT_KEY, START_SCREEN_KEY]);
           requireLocalWrite(writeBinding);
           const consent = stored[PRIVACY_CONSENT_KEY];
           if (consent?.version !== PRIVACY_CONSENT_VERSION || !Number.isFinite(consent.acceptedAt)
@@ -5604,6 +5742,10 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
             return { ok: false, status: 409, payload: { error: 'privacy_consent_required' } };
           }
           items = { [PRIVACY_CONSENT_KEY]: { ...consent, diagnostics: message.diagnostics } };
+          // Turning the switch on is the same answer as the button of the first screen.
+          if (message.diagnostics && !Number.isFinite(stored[START_SCREEN_KEY]?.acceptedAt)) {
+            items[START_SCREEN_KEY] = { ...stored[START_SCREEN_KEY], version: START_SCREEN_VERSION, acceptedAt: Date.now() };
+          }
           break;
         }
         case 'disable-sync':
@@ -5647,8 +5789,11 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
         default:
           return { ok: false, status: 400, payload: { error: 'request_not_allowed' } };
       }
-      requireLocalWrite(writeBinding);
-      await exclusiveLocalControl(async () => {
+      const control = operation => () => {
+        requireLocalWrite(writeBinding);
+        return exclusiveLocalControl(operation);
+      };
+      const applied = control(async () => {
         await chrome.storage.local.set(items);
         if (Object.hasOwn(items, 'auto-mark')) {
           const keys = Object.keys(await chrome.storage.session.get(null))
@@ -5664,20 +5809,9 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           sessionInfoCache = null;
           sessionInfoExpiresAt = 0;
         }
-        // Open pages stop at once: no hint, no detector, no icon of a found title.
-        if (message.operation === 'decline-consent') {
-          const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
-          // All tabs: a page that is just opening has no state here yet.
-          const open = (await chrome.tabs.query({}).catch(() => [])).map(tab => tab.id).filter(Number.isInteger);
-          const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4)), ...open].map(Number))];
-          await Promise.all(tabIds.map(async (tabId) => {
-            await disableTab(tabId, false);
-            updateActionIcon(tabId, {}).catch(() => {});
-            updateMatchBadge(tabId, {}).catch(() => {});
-          }));
-          if (stored.length) await chrome.storage.session.remove(stored);
-        }
+        if (message.operation === 'decline-consent') await stopOpenTabs();
       });
+      await (Object.hasOwn(items, PRIVACY_CONSENT_KEY) ? usageStats.change(applied) : applied());
       if (message.operation === 'disable-sync') {
         dismissForeignResumeHints('guest', captureLocalWrite(), sessionIdentityKey(sessionInfoCache));
       }
@@ -5688,14 +5822,15 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
     case 'popup-report-page':
-      return sendPageReport(Number(message.tabId), message.kind, writeBinding, message.pageUrl ?? null);
+      return sendPageReport(Number(message.tabId), message.kind, writeBinding,
+        { pageUrl: message.pageUrl ?? null, title: message.title ?? null });
     case 'popup-delete-local-data': {
-      await exclusiveLocalControl(async () => {
+      await usageStats.change(() => exclusiveLocalControl(async () => {
       latestDreamCastReceiptByTab.clear();
-      const tabIds = Object.keys(stateByTab).map(Number);
-      await Promise.all(tabIds.map((tabId) => disableTab(tabId, false)));
+      await stopOpenTabs();
       await chrome.storage.session.clear();
       await chrome.storage.local.clear();
+      titleCompletions = new WeakMap();
       historyCache = null;
       historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;
@@ -5706,7 +5841,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       sessionInfoCache = null;
       sessionInfoExpiresAt = 0;
       sessionInfoInFlight = null;
-      });
+      }));
       return { ok: true, status: 200, payload: null };
     }
     default:
@@ -5719,6 +5854,12 @@ function sameTopDocument(receipt, context, url) {
     && receipt.documentToken === context.documentToken && receipt.url === url;
 }
 
+// Leaving and coming back inside one document ends with the same address and
+// token. Only the later opening time tells the two visits apart.
+function pageReopened(tabId, state) {
+  const opened = latestTopDocumentByTab.get(String(tabId))?.message;
+  return opened?.type === 'page-observed' && opened.observedAt > state.pageNavigationAt;
+}
 function stateMatchesLatestReceipt(tabId, state) {
   const receipt = latestTopDocumentByTab.get(String(tabId));
   if (receipt && !sameTopDocument(receipt,
@@ -5826,6 +5967,7 @@ function dreamCastMessageReceiptCurrent(message, sender, context) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (isPopupSender(sender)) {
+    usageStats.activity().catch(() => {});
     const binding = captureLocalWrite();
     const reply = result => sendResponse(historyAuthDenialReply(historyAuthDenials.get(binding)) || result);
     handlePopupRequest(message, binding)
@@ -5835,6 +5977,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   const messageContext = AniRekoTrust.validateSensorMessage(message, sender, chrome.runtime.id);
   if (!messageContext.ok) return;
+  usageStats.activity().catch(() => {});
   if (message.type === 'player-progress') messageContext.historyCheckpointRevision = historyCheckpointRevision;
   if (!captureDreamCastReceipt(message, sender, messageContext)) return;
   let writeBinding;
