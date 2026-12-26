@@ -1000,7 +1000,9 @@
   // The page gave a name, but the catalog has no such anime.
   const animeMissing = reportedUrl !== null && match?.status === 'none'
     && AniRekoPageReport.matchesState('anime_missing', state);
-  reportSection.hidden = !animeMissing;
+  // First the person searches by hand; the report appears after that search.
+  reportSection.hidden = true;
+  if (animeMissing) reportSection.classList.add('quiet');
   for (const id of animeDetailIds) document.getElementById(id).hidden = false;
   document.getElementById('account-warning').hidden = true;
   renderStats(stored['watch-history']);
@@ -1156,6 +1158,7 @@
       const candidates = response.payload?.candidates || [];
       const shown = renderCandidates(candidates, query);
       feedback.textContent = shown ? '' : t('manualSearchEmpty', query);
+      if (animeMissing) reportSection.hidden = false;
     } catch {
       feedback.textContent = t('searchError');
     } finally {

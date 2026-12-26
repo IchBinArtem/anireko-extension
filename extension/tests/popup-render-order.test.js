@@ -22,7 +22,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
   consentState = { version: 1, acceptedAt: 1 }, startScreen = { version: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
   runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime',
-  statePatch = {}, sentReports = [], reportReply = null, timers = [] } = {}) {
+  statePatch = {}, sentReports = [], reportReply = null, searchReply = null, timers = [] } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -85,6 +85,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
             : { ok: false, status: 503 };
         }
         if (message.type === 'popup-report-page' && reportReply) return reportReply(message);
+        if (message.type === 'popup-search-anime' && searchReply) return searchReply(message);
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply(message) : syncReply;
@@ -252,13 +253,23 @@ test('the popup that sent a report keeps its thanks', async () => {
   assert.equal(ui.get('report-player-miss').textContent, 'reportSent');
 });
 
-test('a name the catalog does not know can be reported with one button', async () => {
+test('a name the catalog does not know can be reported after a manual search', async () => {
   const account = { ok: false, status: 401 };
-  for (const [status, hidden] of [['none', false], ['ambiguous', true], ['error', true]]) {
-    const ui = popup({ account, statePatch: { probe: { videos: 0 }, player: null, players: {}, match: { status } } });
+  const candidate = { animeId: 7, title: 'Another anime' };
+  for (const [status, reply, shown] of [
+    ['none', { ok: true, payload: { candidates: [] } }, true],
+    ['none', { ok: true, payload: { candidates: [candidate] } }, true],
+    ['none', { ok: false, status: 500 }, false],
+    ['ambiguous', { ok: true, payload: { candidates: [] } }, false],
+  ]) {
+    const ui = popup({ account, searchReply: async () => reply,
+      statePatch: { probe: { videos: 0 }, player: null, players: {}, match: { status } } });
     await ui.done;
-    assert.equal(ui.get('not-found-report').hidden, hidden, status);
-    assert.equal(ui.get('player-report').hidden, !hidden, status);
+    assert.equal(ui.get('not-found-report').hidden, true, 'the search comes first');
+    assert.equal(ui.get('player-report').hidden, status === 'none', status);
+    ui.get('match-search-query').value = 'Typed name';
+    await ui.get('match-search').events.submit({ preventDefault() {} });
+    assert.equal(ui.get('not-found-report').hidden, !shown, status);
   }
 });
 
