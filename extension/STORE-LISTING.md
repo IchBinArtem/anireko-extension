@@ -52,4 +52,4 @@ AniReko requests `<all_urls>` because its single core purpose is to recognize an
 - Stored locally: consent, minimal watch history, account binding, and caches. URL-bearing tab state uses browser-session storage and is cleared when Chrome closes.
 - User control: Chrome owns site grants; one popup action removes AniReko local history, caches, settings, and account binding.
 
-The extension does not sell data, run ads, or collect seek segments, playback-rate profiles, or browsing history.
+The extension does not sell data, run ads, or collect seek segments or playback-rate profiles. A page address leaves the browser only in a report the user sends.
