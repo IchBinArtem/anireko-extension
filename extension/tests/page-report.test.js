@@ -92,12 +92,19 @@ function loadWorker({ consent = { version: 1, acceptedAt: 1 }, status = 204, tab
   context.self = context;
   context.importScripts = (...files) => {
     files.forEach(file => vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context));
-    if (statsBase) context.AniRekoRuntimeConfig = { ...context.AniRekoRuntimeConfig, statsBase };
+    context.AniRekoRuntimeConfig = { ...context.AniRekoRuntimeConfig, statsBase };
   };
   vm.runInContext(`${fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8')}\n;globalThis.testTabs = stateByTab; globalThis.testRevision = () => localWriteRevision;`, context);
   context.testTabs['7'] = { pageUrl: page, probe, players: {} };
   return { context, calls, storage };
 }
+
+test('the package names the production site and the statistics collector', () => {
+  const context = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(root, 'lib/runtime-config.js'), 'utf8'), context);
+  assert.deepEqual({ ...context.AniRekoRuntimeConfig },
+    { apiBase: 'https://anireko.com', statsBase: 'https://metrics.ponomarevapps.com', testMode: false });
+});
 
 test('a click sends the exact page once and without cookies', async () => {
   const { context, calls } = loadWorker();
