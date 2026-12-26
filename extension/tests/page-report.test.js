@@ -31,6 +31,7 @@ test('page address loses the fragment, login and secret values only', () => {
     ['https://site.example/a?ep=5&x=1;token=;abc', 'https://site.example/a?ep=5&x=removed'],
     ['https://site.example/a?ep=5&next=%2Fb%3Btoken%3D%26x&r=a%3D%3Ftoken%3D1', 'https://site.example/a?ep=5&next=removed&r=removed'],
     ['https://site.example/a?ep=5&next=http%3A%2F%2Fme%3Apw%40localhost%2F&n=%2F%2Fme%3Apw%40%5B%3A%3A1%5D%2F', 'https://site.example/a?ep=5&next=removed&n=removed'],
+    ['https://site.example/a?ticket=ST-1&tickets=2', 'https://site.example/a?ticket=removed&tickets=2'],
     ['https://site.example/a?code=4%2F0Ab&state=x&next=%2Fb%3Fcode%3D1&encode=2', 'https://site.example/a?code=removed&state=x&next=removed&encode=2'],
     ['https://site.example/a?token=abc;def&ep=5', 'https://site.example/a?token=removed&ep=5'],
     ['https://site.example/a;jsessionid=1/b;v=2?ep=5', 'https://site.example/a;jsessionid=removed/b;v=2?ep=5'],
@@ -120,7 +121,18 @@ test('two quick clicks send one report', async () => {
   const { context, calls } = loadWorker();
   const results = await Promise.all([context.sendPageReport(7, 'anime_missing'), context.sendPageReport(7, 'anime_missing')]);
   assert.equal(calls.length, 1);
-  assert.equal(results.filter(result => result.payload.pending).length, 1);
+  assert.deepEqual(results.map(result => result.status), [204, 204]);
+});
+
+test('a press during a sending gets its outcome, and a failure can be repeated', async () => {
+  let release;
+  const { context, calls } = loadWorker({ status: 429, hold: new Promise(done => { release = done; }) });
+  const both = [context.sendPageReport(7, 'anime_missing'), context.sendPageReport(7, 'anime_missing')];
+  while (!calls.length) await new Promise(setImmediate);
+  release();
+  assert.deepEqual((await Promise.all(both)).map(result => [result.ok, result.status]), [[false, 429], [false, 429]]);
+  await context.sendPageReport(7, 'anime_missing');
+  assert.equal(calls.length, 2);
 });
 
 test('nothing is sent without consent, for a changed page or a wrong kind', async () => {
@@ -171,6 +183,22 @@ test('declining stops the detector on open pages and forgets them', async () => 
   assert.deepEqual(Object.keys(context.testTabs), []);
   assert.equal(storage.session.data['tab:9'], undefined);
   assert.ok(storage.local.data['privacy-consent'].declinedAt);
+});
+
+test('deleting all data stops the detector and clears the badge on every open page', async () => {
+  const { context, storage } = loadWorker();
+  const stopped = [];
+  const badges = new Set();
+  context.chrome.tabs.sendMessage = async (id, message) => { stopped.push(`${id} ${message.type}`); };
+  context.chrome.action.setBadgeText = async ({ tabId, text }) => { if (!text) badges.add(tabId); };
+  storage.session.data['tab:9'] = { pageUrl: 'https://site.example/9' };
+  context.chrome.tabs.query = async () => [{ id: 7 }, { id: 11 }];
+  assert.equal((await context.handlePopupRequest({ type: 'popup-delete-local-data' })).ok, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(stopped.sort(),
+    ['11 anireko-disable-detector', '7 anireko-disable-detector', '9 anireko-disable-detector']);
+  assert.deepEqual([...badges].sort((a, b) => a - b), [7, 9, 11]);
+  assert.deepEqual([Object.keys(storage.local.data), Object.keys(storage.session.data)], [[], []]);
 });
 
 test('a report stops when the tab moves on during the last read', async () => {

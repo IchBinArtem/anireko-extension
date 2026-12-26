@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const { webcrypto } = require('node:crypto');
 require('../lib/activity.js');
+require('../lib/page-report.js');
 const activity = globalThis.AniRekoActivity;
 
 const popupPath = process.env.ANIREKO_POPUP_SOURCE || path.join(__dirname, '..', 'popup.js');
@@ -20,7 +21,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
   cachedBulk = null, bulkReply = { ok: true, payload: { progress_all: {} } },
   consentState = { version: 1, acceptedAt: 1 }, startScreen = { version: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
-  runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime' } = {}) {
+  runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime',
+  statePatch = {}, sentReports = [], reportReply = null, timers = [] } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -42,7 +44,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
     taste: { status: tasteStatus, userKey: 'user:' + tasteUser, animeId: tasteAnime, percent: tastePercent, labelKey: 'likely' },
     resumeAtOpen,
     player: { player: 'html5', playbackStarted: true, playing, currentTime: 100,
-      duration: 1000, episode: 3, progress: .1 } };
+      duration: 1000, episode: 3, progress: .1 }, ...statePatch };
   const calls = [];
   let popupReloads = 0;
   let videoReloads = 0;
@@ -61,7 +63,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
       removeItem: key => sessionValues.delete(key),
     },
     window: { close() {} }, confirm,
-    setTimeout: (callback, delay) => { if (delay === 100) queueMicrotask(callback); },
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); if (delay === 100) queueMicrotask(callback); return timers.length; },
+    clearTimeout() {}, AniRekoPageReport: globalThis.AniRekoPageReport,
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
@@ -72,7 +75,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
         const snapshot = structuredClone(stored);
         return keys === 'privacy-consent' && privacyRead ? privacyRead(snapshot) : snapshot;
       } },
-        session: { get: async () => ({ 'tab:1': state }) },
+        session: { get: async () => ({ 'tab:1': state, 'page-reports-sent': sentReports }) },
         onChanged: { addListener(listener) { sessionListeners.push(listener); } } },
       runtime: { sendMessage: async message => {
         calls.push(message);
@@ -81,6 +84,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
           return revision ? { ok: true, payload: { siteBase: 'https://anireko.com', localWriteRevision: revision } }
             : { ok: false, status: 503 };
         }
+        if (message.type === 'popup-report-page' && reportReply) return reportReply(message);
         if (message.type === 'popup-session-info') return typeof account === 'function' ? account() : account;
         if (message.type === 'popup-watch-history') return typeof projection === 'function' ? projection() : projection;
         if (message.type === 'popup-sync-current') return typeof syncReply === 'function' ? syncReply(message) : syncReply;
@@ -167,6 +171,51 @@ test('player refresh restores settings once after the current account and route 
     await reopened.done;
     assert.equal(reopened.get('settings-toggle').attributes['aria-expanded'], 'false');
   }
+});
+
+test('changing detailed statistics keeps the settings open', async () => {
+  const popupSession = new Map();
+  const options = { account: authorized(18), projection: history(true), popupSession };
+  const ui = popup({ ...options, preferenceReply: async () => ({ ok: true, payload: { localWriteRevision: 'fresh' } }) });
+  await ui.done;
+  ui.get('settings-toggle').events.click();
+  await ui.get('diagnostics-setting').events.change();
+  assert.equal(ui.popupReloads(), 1);
+  const reloaded = popup(options);
+  await reloaded.done;
+  assert.equal(reloaded.get('settings-toggle').attributes['aria-expanded'], 'true');
+});
+
+test('the player report appears in an open popup 15 seconds after the press', async () => {
+  const pageUrl = 'https://example.test/anime';
+  const timers = [];
+  const statePatch = { player: { player: 'iframe-shell' }, players: {}, playerInteractionPageUrl: pageUrl, playerInteractionAt: Date.now() - 5000 };
+  const ui = popup({ account: { ok: false, status: 401 }, statePatch, timers });
+  await ui.done;
+  assert.equal(ui.get('player-report').hidden, true);
+  const wait = timers.find(timer => timer.delay > 1000);
+  assert.ok(wait.delay > 9000 && wait.delay <= 10000);
+  statePatch.playerInteractionAt = 0;
+  const later = popup({ account: { ok: false, status: 401 }, statePatch: { ...statePatch, playerInteractionAt: Date.now() - 15000 } });
+  await later.done;
+  assert.equal(later.get('player-report').hidden, false);
+});
+
+test('a report button tells the true outcome and remembers a sent page', async () => {
+  const statePatch = { player: null, players: {} };
+  const account = { ok: false, status: 401 };
+  for (const [status, text] of [[429, 'reportTooManyDetail'], [409, 'reportPageChangedDetail'], [500, 'reportFailedDetail']]) {
+    const ui = popup({ account, statePatch, reportReply: async () => ({ ok: false, status }) });
+    await ui.done;
+    await ui.get('report-player-miss').events.click();
+    assert.equal(ui.get('report-player-miss-detail').textContent, text);
+    assert.equal(ui.get('report-player-miss').disabled, false);
+  }
+  const again = popup({ account, statePatch, sentReports: ['player_missing:https://example.test/anime'] });
+  await again.done;
+  assert.equal(again.get('report-player-miss').disabled, true);
+  assert.equal(again.get('report-player-miss').textContent, 'reportAlreadySent');
+  assert.notEqual(again.get('report-anime-miss').textContent, 'reportAlreadySent');
 });
 
 test('diagnostics remains optional and available after onboarding even for a guest', async () => {

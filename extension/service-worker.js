@@ -1747,6 +1747,7 @@ async function maybeSendDiagnostic(current, writeBinding = captureLocalWrite()) 
 // in a browser session; the site keeps one a day.
 const PAGE_REPORTS_KEY = 'page-reports-sent';
 const pageReportsSent = new Set();
+const pageReportsInFlight = new Map();
 let pageReportsSaving = Promise.resolve();
 async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), shownUrl = undefined) {
   if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
@@ -1778,9 +1779,9 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), s
   if (pageReportsSent.has(pageKey) || stored.includes(pageKey)) {
     return { ok: true, status: 200, payload: { duplicate: true } };
   }
-  if (diagInFlight.has(pageKey)) return { ok: true, status: 202, payload: { pending: true } };
-  diagInFlight.add(pageKey);
-  try {
+  // A second press, also from a reopened popup, gets the outcome of the first one.
+  if (pageReportsInFlight.has(pageKey)) return pageReportsInFlight.get(pageKey);
+  const sending = (async () => {
     usageStats.report(usagePage(state), kind === 'anime_missing' ? 'page' : 'player').catch(() => {});
     const response = await apiClient.request('page-report', { payload: report });
     if (!response.ok) return response;
@@ -1795,9 +1796,27 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), s
       await pageReportsSaving;
     }
     return { ok: true, status: 204, payload: { duplicate: false } };
+  })();
+  pageReportsInFlight.set(pageKey, sending);
+  try {
+    return await sending;
   } finally {
-    diagInFlight.delete(pageKey);
+    if (pageReportsInFlight.get(pageKey) === sending) pageReportsInFlight.delete(pageKey);
   }
+}
+
+// Open pages stop at once: no hint, no detector, no icon of a found title.
+async function stopOpenTabs() {
+  const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
+  // All tabs: a page that is just opening has no state here yet.
+  const open = (await chrome.tabs.query({}).catch(() => [])).map(tab => tab.id).filter(Number.isInteger);
+  const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4)), ...open].map(Number))];
+  await Promise.all(tabIds.map(async (tabId) => {
+    await disableTab(tabId, false);
+    updateActionIcon(tabId, {}).catch(() => {});
+    updateMatchBadge(tabId, {}).catch(() => {});
+  }));
+  if (stored.length) await chrome.storage.session.remove(stored);
 }
 
 // Auto-mark «watching» on the site (KAN-2695/KAN-2743). Storage key
@@ -5790,19 +5809,7 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           sessionInfoCache = null;
           sessionInfoExpiresAt = 0;
         }
-        // Open pages stop at once: no hint, no detector, no icon of a found title.
-        if (message.operation === 'decline-consent') {
-          const stored = Object.keys(await chrome.storage.session.get(null)).filter(key => /^tab:\d+$/u.test(key));
-          // All tabs: a page that is just opening has no state here yet.
-          const open = (await chrome.tabs.query({}).catch(() => [])).map(tab => tab.id).filter(Number.isInteger);
-          const tabIds = [...new Set([...Object.keys(stateByTab), ...stored.map(key => key.slice(4)), ...open].map(Number))];
-          await Promise.all(tabIds.map(async (tabId) => {
-            await disableTab(tabId, false);
-            updateActionIcon(tabId, {}).catch(() => {});
-            updateMatchBadge(tabId, {}).catch(() => {});
-          }));
-          if (stored.length) await chrome.storage.session.remove(stored);
-        }
+        if (message.operation === 'decline-consent') await stopOpenTabs();
       });
       await (Object.hasOwn(items, PRIVACY_CONSENT_KEY) ? usageStats.change(applied) : applied());
       if (message.operation === 'disable-sync') {
@@ -5819,10 +5826,10 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
     case 'popup-delete-local-data': {
       await usageStats.change(() => exclusiveLocalControl(async () => {
       latestDreamCastReceiptByTab.clear();
-      const tabIds = Object.keys(stateByTab).map(Number);
-      await Promise.all(tabIds.map((tabId) => disableTab(tabId, false)));
+      await stopOpenTabs();
       await chrome.storage.session.clear();
       await chrome.storage.local.clear();
+      titleCompletions = new WeakMap();
       historyCache = null;
       historyNeedsCheckpoint = false;
       historyLastFlushAt = 0;

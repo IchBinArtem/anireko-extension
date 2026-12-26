@@ -3449,6 +3449,7 @@ function loadServiceWorker({ fetchImpl, historyFetchImpl, localStorage, sessionS
       onRemoved: { addListener() {} },
       onActivated: { addListener(listener) { this.listener = listener; } },
       get: async (tabId) => ({ id: tabId }),
+      query: async () => [],
       sendMessage: async () => {},
     },
     action: {
