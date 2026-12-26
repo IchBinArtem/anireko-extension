@@ -66,6 +66,7 @@
   "resumeHintWatched": { "message": "просмотрена" },
   "resumeHintClose": { "message": "Скрыть" },
   "resumeHintSetting": { "message": "Показывать «Где остановился» на странице аниме при открытии" },
+  "listMarksSetting": { "message": "Метки в списках аниме" },
   "resumeCycleUpdated": { "message": "Обновлено: $WHEN$", "placeholders": { "when": { "content": "$1" } } },
   "resumeLastLaunch": { "message": "Последний запуск: $DETAIL$", "placeholders": { "detail": { "content": "$1" } } },
   "localHistoryHint": { "message": "История просмотра хранится локально. Для распознавания AniReko получает очищенное название, но не полный адрес страницы." },

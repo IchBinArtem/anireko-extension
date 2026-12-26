@@ -220,7 +220,7 @@
   const START_SCREEN_KEY = 'start-screen';
   const stored = await chrome.storage.local.get([
     'watch-history', 'auto-mark', SYNC_ACCOUNT_KEY,
-    PRIVACY_CONSENT_KEY, 'resume-hint', START_SCREEN_KEY,
+    PRIVACY_CONSENT_KEY, 'resume-hint', AniRekoListMarks.PREF_KEY, START_SCREEN_KEY,
   ]);
   const set = (id, value) => { document.getElementById(id).textContent = value ?? '—'; };
   const consent = stored[PRIVACY_CONSENT_KEY];
@@ -418,6 +418,16 @@
     resumeHintSetting.disabled = true;
     try { await updatePreferences('set-resume-hint', { enabled }); } catch { resumeHintSetting.checked = !enabled; }
     finally { resumeHintSetting.disabled = false; }
+  });
+
+  const listMarksSetting = document.getElementById('list-marks-setting');
+  listMarksSetting.checked = stored[AniRekoListMarks.PREF_KEY] ?? AniRekoListMarks.DEFAULT_ENABLED;
+  listMarksSetting.disabled = !consentAccepted;
+  listMarksSetting.addEventListener('change', async () => {
+    const enabled = listMarksSetting.checked;
+    listMarksSetting.disabled = true;
+    try { await updatePreferences('set-list-marks', { enabled }); } catch { listMarksSetting.checked = !enabled; }
+    finally { listMarksSetting.disabled = false; }
   });
 
   const deleteLocalDataButton = document.getElementById('delete-local-data');

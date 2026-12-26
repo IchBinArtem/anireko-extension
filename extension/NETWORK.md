@@ -38,6 +38,7 @@ cross-extension-ID migration is introduced.
 | Taste match | AniReko anime ID | Signed-in user on a recognized title |
 | Account check | AniReko session cookie | Popup on a recognized anime page / account-bound sync and progress-read checks |
 | Finished-title check on the icon | Anime ID, expected bound user ID | Account sync on + confirmed title without a saved snapshot from the last 24 hours |
+| List marks | Expected bound user ID and AniReko session cookie | Accepted consent, account sync and list marks enabled, a matching AniReko session, and an open third-party page requesting marks |
 | Status sync | Anime ID, status, expected bound user ID | Explicit account sync + trusted top origin |
 | Progress sync | Anime ID, episode, position, duration, voice, expected bound user ID | Explicit account sync + trusted top origin |
 | Unsupported-player diagnostic | Hostname and compact structural probe, sent to the AniReko site | Detailed statistics on, including a choice made in an earlier version |
@@ -46,6 +47,7 @@ cross-extension-ID migration is introduced.
 | Problem report | Page address and title, recognized title, episode and catalog ID, player frame addresses, structural probe, extension and browser version | Explicit click on “Сообщить: аниме не найдено” or “Сообщить: плеер не найден” |
 
 Outside a problem report, third-party URLs, paths, queries and iframe URLs are not sent to AniReko. Full page text and video content are never sent.
+List titles are matched by exact normalized key inside the extension. The service worker caches one account's marks for 30 minutes and replies to each top frame with matches for its submitted keys only. Only the account ID is sent to the marks endpoint. An inserted mark is visible on the page. A 404 pauses attempts for up to 24 hours. There is no background refresh without a page asking.
 `lib/page-report.js` builds the report from trusted tab state. It removes the fragment, the login and the values of query keys that look like secrets; the site repeats this. A page is reported once per kind in a browser session. Catalog search sends only the bounded current-title strings above. Search and diagnostic requests omit credentials; account-scoped actions use the AniReko cookie.
 Alternative titles come only from the plain direct LI text of the list immediately
 adjacent to a unique current H1 in its title block. Linked/nested items, comments

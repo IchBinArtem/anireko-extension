@@ -527,7 +527,56 @@ pages['/compact-anime.html'] = [
   pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
 ];
 
+let listMarksDelay = 0;
+let listMarksRequests = [];
+
 const server = http.createServer((request, response) => {
+  const pathname = request.url.split('?')[0];
+  if (pathname === '/__test/list-marks') {
+    const query = new URL(request.url, 'http://localhost').searchParams;
+    if (query.has('delay')) listMarksDelay = Number(query.get('delay'));
+    if (query.has('reset')) listMarksRequests = [];
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(listMarksRequests));
+    return;
+  }
+  if (pathname === '/api/extension/list-marks.php') {
+    listMarksRequests.push(request.url);
+    const expected = Number(new URL(request.url, 'http://localhost').searchParams.get('expected_user_id'));
+    const user = sessionUser?.id;
+    const status = !user ? 401 : expected !== user ? 409 : 200;
+    const items = user === 18 ? [
+      { anime_id: 1, status: 'completed', episode: null, keys: ['completed title', 'alt completed'] },
+      { anime_id: 2, status: 'watching', episode: 12, keys: ['watching title', 'title tv 2'] },
+      { anime_id: 3, status: 'watching', episode: null, keys: ['unknown episode'] },
+      { anime_id: 4, status: 'completed', episode: null, keys: ['historic title 2011'] },
+      { anime_id: 6, status: 'watching', episode: 9999, keys: ['four digit title'] },
+    ] : [{ anime_id: 5, status: 'completed', episode: null, keys: ['other account title'] }];
+    setTimeout(() => {
+      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      response.end(JSON.stringify({ version: 1, user_id: user, truncated: false, items }));
+    }, listMarksDelay);
+    return;
+  }
+  if (pathname === '/list-marks.html') {
+    const titles = [
+      '<h2>Completed Title</h2>', '<h2>Watching Title [1-14 из 24]</h2>', '<h2>Unknown Episode</h2>',
+      '<h2>Homonym</h2>', '<h2>Completed Title / Watching Title</h2>',
+      '<h2 title="Completed Title">Completed Ti…</h2>', '<h2>Other Account Title</h2>',
+      '<h2>Historic Title (2011)</h2><time>2020</time>', '<h2>Title [ТВ-2]</h2><span>ТВ-1</span>',
+    ];
+    const large = new URL(request.url, 'http://localhost').searchParams.has('large');
+    if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(`<!doctype html><meta charset="utf-8"><title>Anime list</title>
+      <style>body {font:16px system-ui} #cards {display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+      .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0}
+      h2[title] {width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}</style>
+      <nav><a>Completed Title</a></nav><main><h1>Completed Title</h1>
+      <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>
+      <div id="noise"></div></main>`);
+    return;
+  }
   if (request.url.startsWith('/__test/cycle-history')) {
     cycleHistoryEnabled = true;
     const settings = new URL(request.url, 'http://localhost').searchParams;

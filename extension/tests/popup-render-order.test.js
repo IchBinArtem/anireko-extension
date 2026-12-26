@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const { webcrypto } = require('node:crypto');
 require('../lib/activity.js');
+require('../lib/list-marks.js');
 require('../lib/page-report.js');
 const activity = globalThis.AniRekoActivity;
 
@@ -66,6 +67,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
     setTimeout: (callback, delay) => { timers.push({ callback, delay }); if (delay === 100) queueMicrotask(callback); return timers.length; },
     clearTimeout() {}, AniRekoPageReport: globalThis.AniRekoPageReport,
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
+    AniRekoListMarks: globalThis.AniRekoListMarks,
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
       i18n: { getMessage: (key, value) => key + (value === undefined ? '' : ':' + value), getUILanguage: () => 'en' },

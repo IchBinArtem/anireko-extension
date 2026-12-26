@@ -15,8 +15,7 @@ function storage(seed = {}) {
     async setAccessLevel() {}, data,
   };
 }
-function worker(local = storage()) {
-  const session = storage();
+function worker(local = storage(), session = storage()) {
   Object.assign(local.data, { 'privacy-consent': { version: 1, acceptedAt: Date.now() },
     'auto-mark': true, 'sync-account': { id: 1 } });
   const chrome = { runtime: { id: 'id', onMessage: { addListener() {} } }, storage: { local, session },
@@ -35,6 +34,42 @@ function worker(local = storage()) {
   return context;
 }
 const message = { type: 'popup-progress-all', expectedUserId: 1, purpose: 'activity' };
+
+test('list mark requests coalesce and serve only the requested, drawable result', async () => {
+  const context = worker();
+  let calls = 0;
+  context.fixtureRequest = async (action, input) => {
+    calls++;
+    assert.equal(action, 'list-marks');
+    assert.deepEqual({ ...input }, { expectedUserId: 1 });
+    return { ok: true, status: 200, payload: { version: 1, user_id: 1, truncated: false, items: [
+      { anime_id: 1, status: 'completed', episode: null, keys: ['completed title'] },
+      { anime_id: 2, status: 'watching', episode: null, keys: ['unknown episode'] },
+    ] } };
+  };
+  const replies = await Promise.all([
+    context.listMarksReply([]),
+    context.listMarksReply([['completed title'], ['completed title', 'unknown episode'], ['unlisted']]),
+  ]);
+  assert.equal(calls, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(replies.map(reply => reply.matches))),
+    [[], [{ status: 'completed', episode: null }, null, null]]);
+});
+
+test('missing list marks endpoint stays quiet across worker restart and switch changes', async () => {
+  const session = storage();
+  const context = worker(storage(), session);
+  let calls = 0;
+  context.fixtureRequest = async () => { calls++; return { ok: false, status: 404 }; };
+  assert.equal((await context.listMarksReply([])).available, false);
+  assert.ok(session.data['list-marks-missing-v1'] > Date.now() + 23 * 3600_000);
+  const restarted = worker(storage(), session);
+  restarted.fixtureRequest = context.fixtureRequest;
+  assert.equal((await restarted.listMarksReply([])).available, false);
+  restarted.clearListMarks();
+  assert.equal((await restarted.listMarksReply([])).available, false);
+  assert.equal(calls, 1);
+});
 test('coalesces concurrent callers and records admission before dispatch', async () => {
   const local = storage(), context = worker(local);
   let calls = 0, release;

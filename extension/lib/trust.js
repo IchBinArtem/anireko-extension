@@ -205,6 +205,21 @@
     return Number.isFinite(number) && number >= now - 5 * 60_000 && number < now + 60_000;
   }
 
+  function validListMarksMessage(message, sender, runtimeId) {
+    if (message?.type !== 'list-marks' || sender?.id !== runtimeId || sender.frameId !== 0
+      || !Number.isInteger(sender.tab?.id) || !sender.documentId
+      || (sender.documentLifecycle && sender.documentLifecycle !== 'active')) return false;
+    const origin = httpOrigin(sender.url);
+    if (!origin || httpOrigin(sender.tab.url) !== origin) return false;
+    const host = new URL(origin).hostname;
+    if (host === 'anireko.com' || host.endsWith('.anireko.com')) return false;
+    const { MAX_KEYS, validKey } = global.AniRekoListMarks;
+    if (!Array.isArray(message.keys) || message.keys.length > MAX_KEYS) return false;
+    let count = 0;
+    return message.keys.every(group => Array.isArray(group) && group.length > 0
+      && (count += group.length) <= MAX_KEYS && group.every(validKey));
+  }
+
   function validateSensorMessage(message, sender, runtimeId) {
     if (!message || typeof message !== 'object' || !ALLOWED_TYPES.has(message.type)) {
       return { ok: false, reason: 'payload_invalid' };
@@ -338,6 +353,7 @@
   }
 
   global.AniRekoTrust = {
+    validListMarksMessage,
     httpOrigin,
     looseFrameUrl,
     permissionPattern,

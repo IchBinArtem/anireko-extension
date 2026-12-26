@@ -1,6 +1,7 @@
 importScripts(
   'lib/runtime-config.js',
   'lib/api-client.js',
+  'lib/list-marks.js',
   'lib/trust.js',
   'lib/recognition.js',
   'lib/auto-mark.js',
@@ -40,7 +41,8 @@ const apiClient = Object.freeze({
       throw error;
     }
     // Signed out and "changed meanwhile" are ordinary answers.
-    if (!response.ok && ![401, 409].includes(response.status)) failed(response.status);
+    if (!response.ok && ![401, 409].includes(response.status)
+      && !(action === 'list-marks' && response.status === 404)) failed(response.status);
     return response;
   },
 });
@@ -290,6 +292,7 @@ function noteSessionIdentity(result) {
     // An observed cookie-account transition is a new write epoch. Pending
     // responses keep their original binding and cannot publish into it.
     invalidateWatchController();
+    clearListMarks();
     localWriteRevision = crypto.randomUUID();
     localWriteBarrier.invalidate();
     tasteCache.clear();
@@ -2192,6 +2195,9 @@ function createWatchJournal(binding, event = null, mediaEvent = false) {
       requireLocalWrite(binding);
       const response = action === 'history-read' ? await requestAuthenticatedWatchHistory(binding, request)
         : await apiClient.request(action, request);
+      if (response.ok && localWriteCurrent(binding) && (action === 'history-select'
+        || action === 'history-settle' || (action === 'history-command'
+          && ['start', 'complete', 'cancel'].includes(request.command)))) clearListMarks();
       if (action !== 'history-read' && [401, 409].includes(response.status)) {
         sessionInfoExpiresAt = 0;
         await removeSession(binding, POPUP_SESSION_KEY).catch(() => {});
@@ -3739,6 +3745,112 @@ async function runBulkProgress(flight) {
   if (result.authorizationFailure) return { ok: false, status: response.status, payload: { error: 'sync_account_mismatch' } };
   if (result.map) return bulkReply(result.map, result.fetchedAt, result.cached);
   return { ok: false, status: response.status === 429 ? 429 : 503, payload: { error: 'bulk_unavailable' } };
+}
+
+const LIST_MARKS_CACHE_KEY = 'list-marks-cache-v1';
+const LIST_MARKS_MISSING_KEY = 'list-marks-missing-v1';
+const LIST_MARKS_TTL_MS = 30 * 60_000;
+let listMarksGeneration = 0;
+let listMarksSnapshot;
+let listMarksFlight;
+let listMarksMissingUntil;
+
+function clearListMarks(refresh = true) {
+  const generation = ++listMarksGeneration;
+  listMarksSnapshot = null;
+  chrome.storage.session.remove(LIST_MARKS_CACHE_KEY).catch(() => {});
+  chrome.tabs.query({}).then(tabs => {
+    if (generation !== listMarksGeneration) return;
+    for (const tab of tabs) chrome.tabs.sendMessage(tab.id, { type: 'anireko-list-marks-reset', refresh },
+      { frameId: 0 }).catch(() => {});
+  }).catch(() => {});
+}
+
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local') return;
+  const preference = changes[AniRekoListMarks.PREF_KEY];
+  const account = changes[SYNC_ACCOUNT_KEY];
+  const sync = changes['auto-mark'];
+  const consent = changes[PRIVACY_CONSENT_KEY];
+  const accepted = value => value?.version === PRIVACY_CONSENT_VERSION && Number.isFinite(value.acceptedAt)
+    && !Object.hasOwn(value, 'declinedAt');
+  if (preference || sync || account?.oldValue?.id !== account?.newValue?.id
+    || (consent && accepted(consent.oldValue) !== accepted(consent.newValue))) {
+    const enabled = (!preference || (preference.newValue ?? AniRekoListMarks.DEFAULT_ENABLED))
+      && (!sync || sync.newValue === true) && (!consent || accepted(consent.newValue));
+    clearListMarks(Boolean(enabled));
+  }
+});
+
+async function listMarksPreference(binding) {
+  const stored = await chrome.storage.local.get(AniRekoListMarks.PREF_KEY);
+  requireLocalWrite(binding);
+  return (stored[AniRekoListMarks.PREF_KEY] ?? AniRekoListMarks.DEFAULT_ENABLED) === true;
+}
+
+async function loadListMarks(binding, generation) {
+  const current = () => localWriteCurrent(binding) && generation === listMarksGeneration;
+  if (!await listMarksPreference(binding)) return null;
+  const account = await activeSyncAccount(binding);
+  if (!account || !current()) return null;
+  const userId = account.userId;
+  const now = Date.now();
+  if (listMarksSnapshot === undefined || listMarksMissingUntil === undefined) {
+    const stored = await chrome.storage.session.get([LIST_MARKS_CACHE_KEY, LIST_MARKS_MISSING_KEY]);
+    if (!current()) return null;
+    listMarksMissingUntil ??= stored[LIST_MARKS_MISSING_KEY] || 0;
+    if (listMarksSnapshot === undefined) {
+      const saved = stored[LIST_MARKS_CACHE_KEY];
+      listMarksSnapshot = saved?.userId === userId ? {
+        ...saved, index: AniRekoListMarks.buildIndex(saved.payload, userId),
+      } : null;
+    }
+  }
+  if (now < listMarksMissingUntil) return null;
+  const old = listMarksSnapshot?.userId === userId ? listMarksSnapshot : null;
+  if (old?.index && now >= old.fetchedAt && now - old.fetchedAt < LIST_MARKS_TTL_MS) return old.index;
+  if (now < (old?.retryAt || 0)) return null;
+
+  const response = await apiClient.request('list-marks', { expectedUserId: userId })
+    .catch(() => ({ ok: false, status: 503 }));
+  if (!current() || !await listMarksPreference(binding) || !await bulkAccountCurrent(userId, binding)
+    || !current()) return null;
+  if ([401, 409].includes(response.status)) {
+    sessionInfoExpiresAt = 0;
+    clearListMarks(false);
+    await removeSession(binding, POPUP_SESSION_KEY).catch(() => {});
+    return null;
+  }
+  if (response.status === 404) {
+    listMarksMissingUntil = Date.now() + 24 * 3600_000;
+    await setSession(binding, { [LIST_MARKS_MISSING_KEY]: listMarksMissingUntil }).catch(() => {});
+    return null;
+  }
+  const index = response.ok ? AniRekoListMarks.buildIndex(response.payload, userId) : null;
+  const fetchedAt = Date.now();
+  const saved = index ? { userId, payload: response.payload, fetchedAt } : {
+    userId, retryAt: fetchedAt + Math.max(BULK_FAILURE_BACKOFF_MS,
+      Math.min(BULK_MAX_RETRY_MS, response.retryAfterMs || 0)),
+  };
+  listMarksSnapshot = { ...saved, index };
+  await setSession(binding, { [LIST_MARKS_CACHE_KEY]: saved }).catch(() => {});
+  return current() ? index : null;
+}
+
+async function listMarksReply(groups) {
+  const binding = captureLocalWrite();
+  const generation = listMarksGeneration;
+  if (listMarksFlight && listMarksFlight.generation !== generation) await listMarksFlight.promise.catch(() => {});
+  if (!localWriteCurrent(binding) || generation !== listMarksGeneration) return { available: false };
+  if (!listMarksFlight) {
+    const reservation = { generation };
+    listMarksFlight = reservation;
+    reservation.promise = loadListMarks(binding, generation).finally(() => { listMarksFlight = null; });
+  }
+  const index = await listMarksFlight.promise;
+  if (!index || !localWriteCurrent(binding) || generation !== listMarksGeneration) return { available: false };
+  const matches = groups.map(keys => AniRekoListMarks.resolveMark(keys, index));
+  return { available: true, snapshot: listMarksSnapshot.fetchedAt, matches };
 }
 
 function captureProgressEvent(state, liveState = state) {
@@ -5777,6 +5889,10 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
             }
           }
           return { ok: true, status: 200, payload: { localWriteRevision } };
+        case 'set-list-marks':
+          if (typeof message.enabled !== 'boolean') return { ok: false, status: 400, payload: null };
+          await setLocal(writeBinding, { [AniRekoListMarks.PREF_KEY]: message.enabled });
+          return { ok: true, status: 200, payload: { localWriteRevision } };
         case 'mark-resume-sync':
           if ((await activeSyncAccount(writeBinding))?.userId !== message.expectedUserId) {
             return { ok: false, status: 409, payload: { error: 'sync_account_mismatch' } };
@@ -5973,6 +6089,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handlePopupRequest(message, binding)
       .then(reply)
       .catch(() => reply({ ok: false, status: 503, payload: null }));
+    return true;
+  }
+  if (message?.type === 'list-marks') {
+    if (!AniRekoTrust.validListMarksMessage(message, sender, chrome.runtime.id)) return;
+    listMarksReply(message.keys).then(sendResponse).catch(() => sendResponse({ available: false }));
     return true;
   }
   const messageContext = AniRekoTrust.validateSensorMessage(message, sender, chrome.runtime.id);

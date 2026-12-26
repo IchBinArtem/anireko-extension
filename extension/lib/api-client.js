@@ -223,6 +223,12 @@
           path = `/api/extension/progress.php?all=1&expected_user_id=${expectedUserId}`;
           break;
         }
+        case 'list-marks': {
+          const expectedUserId = positiveInt(input.expectedUserId);
+          if (expectedUserId === null) throw new Error('payload_invalid');
+          path = `/api/extension/list-marks.php?expected_user_id=${expectedUserId}`;
+          break;
+        }
         case 'diagnostic': {
           const payload = input.payload;
           if (!payload || typeof payload !== 'object' || Array.isArray(payload)
@@ -256,10 +262,10 @@
         ...init,
         signal: AbortSignal.timeout(action === 'session-info' ? 5000 : 10000),
       });
-      const payload = response.status === 204 ? null : action === 'progress-all'
+      const payload = response.status === 204 ? null : ['progress-all', 'list-marks'].includes(action)
         ? await readBulkJson(response).catch(() => null)
         : await response.json().catch(() => null);
-      const retryAfterMs = ['progress-all', 'history-initialize', 'history-command', 'history-select', 'history-read', 'history-settle'].includes(action)
+      const retryAfterMs = ['progress-all', 'list-marks', 'history-initialize', 'history-command', 'history-select', 'history-read', 'history-settle'].includes(action)
         ? responseRetryAfter(response) : undefined;
       return { ok: response.ok, status: response.status, payload,
         ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
