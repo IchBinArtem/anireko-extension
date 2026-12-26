@@ -1749,7 +1749,7 @@ const PAGE_REPORTS_KEY = 'page-reports-sent';
 const pageReportsSent = new Set();
 const pageReportsInFlight = new Map();
 let pageReportsSaving = Promise.resolve();
-async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), shownUrl = undefined) {
+async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), shown = undefined) {
   if (!Number.isInteger(tabId) || tabId <= 0 || !AniRekoPageReport.KINDS.includes(kind)) {
     return { ok: false, status: 400, payload: { error: 'invalid_report' } };
   }
@@ -1771,8 +1771,8 @@ async function sendPageReport(tabId, kind, writeBinding = captureLocalWrite(), s
       extVersion: chrome.runtime.getManifest().version,
       browser: AniRekoPageReport.browserLabel(globalThis.navigator?.userAgentData?.brands, globalThis.navigator?.userAgent),
     }) : null;
-  // The popup only names the page it showed: the click was about that one.
-  if (!report || (shownUrl !== undefined && shownUrl !== state.pageUrl)) {
+  // The popup only names the page and title it showed: the click was about those.
+  if (!report || (shown && (shown.pageUrl !== state.pageUrl || shown.title !== (state.recognition?.title || null)))) {
     return { ok: false, status: 409, payload: { error: 'recognition_state_changed' } };
   }
   const pageKey = `${kind}:${report.page_url}`;
@@ -5822,7 +5822,8 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
       return { ok: true, status: 200, payload: { localWriteRevision } };
     }
     case 'popup-report-page':
-      return sendPageReport(Number(message.tabId), message.kind, writeBinding, message.pageUrl ?? null);
+      return sendPageReport(Number(message.tabId), message.kind, writeBinding,
+        { pageUrl: message.pageUrl ?? null, title: message.title ?? null });
     case 'popup-delete-local-data': {
       await usageStats.change(() => exclusiveLocalControl(async () => {
       latestDreamCastReceiptByTab.clear();

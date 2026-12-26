@@ -239,9 +239,10 @@ test('a report uses what is true at the last read', async () => {
 
 test('a click is only about the page the popup showed', async () => {
   const { context, calls } = loadWorker();
-  const click = pageUrl => context.handlePopupRequest({ type: 'popup-report-page', tabId: 7, kind: 'anime_missing', pageUrl });
+  const click = (pageUrl, title) => context.handlePopupRequest({ type: 'popup-report-page', tabId: 7, kind: 'anime_missing', pageUrl, title });
   assert.equal((await click('https://site.example/before')).status, 409);
   assert.equal((await click(undefined)).status, 409);
+  assert.equal((await click(page, 'The title before')).status, 409);
   assert.equal(calls.length, 0);
   assert.equal((await click(page)).status, 204);
 });

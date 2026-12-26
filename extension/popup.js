@@ -948,7 +948,8 @@
       detail.className = '';
       let failure = 'reportFailedDetail';
       try {
-        const response = await requestBackground('popup-report-page', { tabId: tab.id, kind, pageUrl: state?.pageUrl });
+        const response = await requestBackground('popup-report-page',
+          { tabId: tab.id, kind, pageUrl: state?.pageUrl, title: state?.recognition?.title || null });
         if (response?.status === 429) failure = 'reportTooManyDetail';
         else if (response?.status === 409) failure = 'reportPageChangedDetail';
         if (!response?.ok) throw new Error('report_failed');
