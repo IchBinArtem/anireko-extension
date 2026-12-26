@@ -1871,7 +1871,8 @@ test('keeps open settings during a player refresh and saves diagnostics once', a
     await expect.poll(persistedDiagnostics).toBe(true);
     await expect(diagnostics).toBeChecked();
     expect(await popup.evaluate(() => sessionStorage.getItem('diagnostics-write-count'))).toBe('1');
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    // The panel stays open, so the changed switch remains in view.
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   } finally {
     try {
       // Consent survives the worker's per-test reset. Undo this test's write through the UI.
@@ -4946,8 +4947,11 @@ test('viewing matrix deduplicates entries and keeps their order', async ({}, tes
           voice: 'AniLibria', position: launch === 'same' ? 4 : 19, lastWatchedAt: now },
       };
       const sessionGet = chrome.storage.session.get.bind(chrome.storage.session);
-      chrome.storage.session.get = (async (key: string) => key === `tab:${tabId}`
-        ? { [key]: state } : sessionGet(key)) as typeof chrome.storage.session.get;
+      chrome.storage.session.get = (async (keys: string | string[]) => {
+        const values = await sessionGet(keys);
+        if ([keys].flat().includes(`tab:${tabId}`)) values[`tab:${tabId}`] = state;
+        return values;
+      }) as typeof chrome.storage.session.get;
       const listen = chrome.storage.onChanged.addListener.bind(chrome.storage.onChanged);
       chrome.storage.onChanged.addListener = listener => listen((changes, area) => {
         if (area === 'session') delete changes[`tab:${tabId}`];
