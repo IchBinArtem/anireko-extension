@@ -527,54 +527,83 @@ pages['/compact-anime.html'] = [
   pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
 ];
 
-let listMarksDelay = 0;
-let listMarksRequests = [];
+function listMarksResponse(user, expected, missing = false) {
+  const status = !user ? 401 : expected !== user ? 409 : missing ? 404 : 200;
+  const items = user === 18 ? [
+    { anime_id: 1, status: 'completed', episode: null, keys: ['completed title', 'alt completed'] },
+    { anime_id: 2, status: 'watching', episode: 12, keys: ['watching title', 'title tv 2'] },
+    { anime_id: 3, status: 'watching', episode: null, keys: ['unknown episode'] },
+    { anime_id: 4, status: 'completed', episode: null, keys: ['historic title 2011'] },
+    { anime_id: 6, status: 'watching', episode: 9999, keys: ['four digit title'] },
+  ] : [{ anime_id: 5, status: 'completed', episode: null, keys: ['other account title'] }];
+  return { status, payload: missing ? {} : { version: 1, user_id: user, truncated: false, items } };
+}
+
+function createListMarksFixture() {
+  const fixture = { user: 18, missing: false, hold: false, pending: [],
+    requests: [], statistics: [] };
+  fixture.server = http.createServer((request, response) => {
+    const pathname = request.url.split('?')[0];
+    const json = (status, payload) => {
+      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      response.end(payload === null ? '' : JSON.stringify(payload));
+    };
+    if (pathname === '/api/auth/session-info.php') {
+      json(fixture.user ? 200 : 401, fixture.user ? { success: true, user: { id: fixture.user, name: 'TestUser' } } : {});
+      return;
+    }
+    if (pathname.startsWith('/ext/1/')) {
+      let body = '';
+      request.setEncoding('utf8').on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        fixture.statistics.push({ pathname, payload: JSON.parse(body) });
+        if (pathname === '/ext/1/history') json(202, null);
+        else json(200, { history: true, sample_bps: 0 });
+      });
+      return;
+    }
+    if (pathname === '/api/extension/list-marks.php') {
+      fixture.requests.push(request.url);
+      const expected = Number(new URL(request.url, 'http://localhost').searchParams.get('expected_user_id'));
+      const { status, payload } = listMarksResponse(fixture.user, expected, fixture.missing);
+      const send = () => json(status, payload);
+      if (fixture.hold) fixture.pending.push(send);
+      else send();
+      return;
+    }
+    if (pathname === '/list-marks.html') {
+      const titles = [
+        '<h2>Completed Title</h2>', '<h2>Watching Title [1-14 из 24]</h2>', '<h2>Unknown Episode</h2>',
+        '<h2>Homonym</h2>', '<h2>Completed Title / Watching Title</h2>',
+        '<h2 title="Completed Title">Completed Ti…</h2>', '<h2>Other Account Title</h2>',
+        '<h2>Historic Title (2011)</h2><time>2020</time>', '<h2>Title [ТВ-2]</h2><span>ТВ-1</span>',
+      ];
+      const large = new URL(request.url, 'http://localhost').searchParams.has('large');
+      if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Anime list</title>
+        <style>body {font:16px system-ui} #cards {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+        .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0}
+        h2[title] {width:115px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        @media(max-width:600px) {#cards {grid-template-columns:minmax(0,1fr)}}</style>
+        <nav><a>Completed Title</a></nav><main><h1>Completed Title</h1>
+        <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>
+        <div id="noise"></div></main>`);
+      return;
+    }
+    json(404, {});
+  });
+  return fixture;
+}
 
 const server = http.createServer((request, response) => {
-  const pathname = request.url.split('?')[0];
-  if (pathname === '/__test/list-marks') {
-    const query = new URL(request.url, 'http://localhost').searchParams;
-    if (query.has('delay')) listMarksDelay = Number(query.get('delay'));
-    if (query.has('reset')) listMarksRequests = [];
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify(listMarksRequests));
-    return;
-  }
-  if (pathname === '/api/extension/list-marks.php') {
-    listMarksRequests.push(request.url);
+  if (request.url.split('?')[0] === '/api/extension/list-marks.php') {
     const expected = Number(new URL(request.url, 'http://localhost').searchParams.get('expected_user_id'));
-    const user = sessionUser?.id;
-    const status = !user ? 401 : expected !== user ? 409 : 200;
-    const items = user === 18 ? [
-      { anime_id: 1, status: 'completed', episode: null, keys: ['completed title', 'alt completed'] },
-      { anime_id: 2, status: 'watching', episode: 12, keys: ['watching title', 'title tv 2'] },
-      { anime_id: 3, status: 'watching', episode: null, keys: ['unknown episode'] },
-      { anime_id: 4, status: 'completed', episode: null, keys: ['historic title 2011'] },
-      { anime_id: 6, status: 'watching', episode: 9999, keys: ['four digit title'] },
-    ] : [{ anime_id: 5, status: 'completed', episode: null, keys: ['other account title'] }];
+    const { status, payload } = listMarksResponse(sessionUser?.id, expected);
     setTimeout(() => {
       response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      response.end(JSON.stringify({ version: 1, user_id: user, truncated: false, items }));
-    }, listMarksDelay);
-    return;
-  }
-  if (pathname === '/list-marks.html') {
-    const titles = [
-      '<h2>Completed Title</h2>', '<h2>Watching Title [1-14 из 24]</h2>', '<h2>Unknown Episode</h2>',
-      '<h2>Homonym</h2>', '<h2>Completed Title / Watching Title</h2>',
-      '<h2 title="Completed Title">Completed Ti…</h2>', '<h2>Other Account Title</h2>',
-      '<h2>Historic Title (2011)</h2><time>2020</time>', '<h2>Title [ТВ-2]</h2><span>ТВ-1</span>',
-    ];
-    const large = new URL(request.url, 'http://localhost').searchParams.has('large');
-    if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
-    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    response.end(`<!doctype html><meta charset="utf-8"><title>Anime list</title>
-      <style>body {font:16px system-ui} #cards {display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-      .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0}
-      h2[title] {width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}</style>
-      <nav><a>Completed Title</a></nav><main><h1>Completed Title</h1>
-      <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>
-      <div id="noise"></div></main>`);
+      response.end(JSON.stringify(payload));
+    }, 0);
     return;
   }
   if (request.url.startsWith('/__test/cycle-history')) {
@@ -1213,4 +1242,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { startFixtureServer, stopFixtureServer };
+module.exports = { startFixtureServer, stopFixtureServer, createListMarksFixture };
