@@ -30,18 +30,29 @@
     const host = document.createElement('span');
     host.setAttribute('data-anireko-list-mark', '');
     const ru = chrome.i18n.getUILanguage().startsWith('ru');
+    // The page can measure the host, so its box is the same for every state.
     host.style.cssText = 'all:initial!important;display:inline-block!important;width:28px!important;'
-      + 'height:16px!important;margin-inline-start:4px!important;vertical-align:middle!important;pointer-events:none!important';
+      + 'height:16px!important;margin-inline-end:6px!important;vertical-align:middle!important;pointer-events:none!important';
     const label = document.createElement('span');
     label.setAttribute('role', 'img');
     label.setAttribute('aria-label', completed ? (ru ? 'Просмотрено' : 'Completed')
       : (ru ? `Серия ${mark.episode}` : `Episode ${mark.episode}`));
-    label.style.cssText = 'display:block;overflow:hidden;text-align:center;border-radius:3px;font:600 11px/16px monospace;'
-      + (completed ? 'background:#dbf6e6;color:#13713c' : 'background:#e9eef8;color:#20385d');
-    label.textContent = completed ? '✓' : String(mark.episode);
+    // Solid colors stay readable on both light and dark sites.
+    label.style.cssText = 'display:flex;align-items:center;justify-content:center;width:28px;height:16px;'
+      + 'border-radius:8px;color:#fff;font:700 11px/1 system-ui,sans-serif;font-variant-numeric:tabular-nums;'
+      + `background:${completed ? '#15803d' : '#4f46e5'}`;
+    if (completed) {
+      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      icon.setAttribute('viewBox', '0 0 12 12');
+      icon.style.cssText = 'width:12px;height:12px;fill:none;stroke:#fff;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round';
+      const check = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      check.setAttribute('d', 'M2 6.4 4.8 9 10 3.2');
+      icon.append(check);
+      label.append(icon);
+    } else label.textContent = String(mark.episode);
     host.attachShadow({ mode: 'closed' }).append(label);
-    if (getComputedStyle(title).textOverflow === 'ellipsis') title.after(host);
-    else title.append(host);
+    // In front of the text: a clipped long title must not hide or wrap the mark.
+    title.prepend(host);
     return host;
   }
 
