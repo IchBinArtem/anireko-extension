@@ -3685,7 +3685,7 @@ test('clear during later diagnostics read cannot resurrect the old accepted choi
   const pending = context.handlePopupRequest({ type: 'popup-update-preferences', operation: 'set-diagnostics',
     diagnostics: true, expectedRevision: runtime.payload.localWriteRevision });
   await entered;
-  // The deletion cancels the choice in progress and waits for it to end.
+  // The held read belongs to the choice, so the deletion can finish only after the release.
   const deletion = context.handlePopupRequest({ type: 'popup-delete-local-data' });
   release();
   await assert.rejects(pending, /write_binding_changed/);
