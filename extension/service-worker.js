@@ -905,8 +905,24 @@ function normalizeRussianNumberWords(tokens) {
   return normalized;
 }
 
-function titleSearchKey(value, separators = /[^\p{L}\p{M}0-9]+/gu) {
-  const tokens = String(value || '')
+function foldTitleDigits(value) {
+  return value.replace(/(?![0-9])\p{Nd}/gu, (digit) => {
+    const codePoint = digit.codePointAt(0);
+    let first = codePoint;
+    // Decimal digits are assigned in ordered sets of ten. Some sets are adjacent.
+    while (/\p{Nd}/u.test(String.fromCodePoint(first - 1))) first--;
+    return String((codePoint - first) % 10);
+  });
+}
+
+function normalizeTitleCharacters(value) {
+  // Fold width forms without equating unrelated compatibility characters.
+  const title = String(value || '').replace(/[\uFF01-\uFF5E\uFF61-\uFF9F]+/gu, (text) => text.normalize('NFKC'));
+  return foldTitleDigits(title).normalize('NFC');
+}
+
+function titleKeyFromCharacters(title, separators = /[^\p{L}\p{M}0-9]+/gu) {
+  const tokens = title
     .toLocaleLowerCase('ru')
     .replace(/ё/gu, 'е')
     .replace(separators, ' ')
@@ -916,15 +932,19 @@ function titleSearchKey(value, separators = /[^\p{L}\p{M}0-9]+/gu) {
   return normalizeRussianNumberWords(tokens).join(' ');
 }
 
+function titleSearchKey(value) {
+  return titleKeyFromCharacters(normalizeTitleCharacters(value));
+}
+
 function titleExactKeys(value) {
-  const source = String(value || '');
+  const source = normalizeTitleCharacters(value);
   const compactIntrawordHyphens = source.replace(
     /([a-zа-я])[-‐‑‒–—―]+([a-zа-я])/giu,
     '$1$2',
   );
   return new Set([
-    titleSearchKey(source),
-    titleSearchKey(compactIntrawordHyphens),
+    titleKeyFromCharacters(source),
+    titleKeyFromCharacters(compactIntrawordHyphens),
   ].filter(Boolean));
 }
 
@@ -935,7 +955,8 @@ function lexicallyExactTitle(left, right) {
 
 function titleNumberTokens(value) {
   // Keep the existing numeric evidence rules, including digits next to CJK letters.
-  return titleSearchKey(value, /[^a-zа-я0-9]+/gu).split(' ').filter((token) => /^\d+$/u.test(token));
+  const key = titleKeyFromCharacters(normalizeTitleCharacters(value), /[^a-zа-я0-9]+/gu);
+  return key.split(' ').filter((token) => /^\d+$/u.test(token));
 }
 
 function numericallyCompatibleCandidate(query, candidate) {
@@ -954,14 +975,15 @@ function numericallyCompatibleCandidate(query, candidate) {
 function explicitSeasonRequest(value) {
   const title = String(value || '').trim();
   const patterns = [
-    /^(.*?)(?:\s+|[-:])([0-9]{1,2})(?:-?(?:й|ый|ий))?\s*сезон(?:а)?$/iu,
-    /^(.*?)(?:\s+|[-:])сезон\s*([0-9]{1,2})$/iu,
-    /^(.*?)(?:\s+|[-:])([0-9]{1,2})(?:st|nd|rd|th)?\s*season$/iu,
-    /^(.*?)(?:\s+|[-:])season\s*([0-9]{1,2})$/iu,
+    /^(.*?)(?:\s+|[-:])(\p{Nd}{1,2})(?:-?(?:й|ый|ий))?\s*сезон(?:а)?$/iu,
+    /^(.*?)(?:\s+|[-:])сезон\s*(\p{Nd}{1,2})$/iu,
+    /^(.*?)(?:\s+|[-:])(\p{Nd}{1,2})(?:st|nd|rd|th)?\s*season$/iu,
+    /^(.*?)(?:\s+|[-:])season\s*(\p{Nd}{1,2})$/iu,
   ];
   for (const pattern of patterns) {
     const match = title.match(pattern);
-    const seasonNumber = Number(match?.[2]);
+    if (!match) continue;
+    const seasonNumber = Number(foldTitleDigits(match[2]));
     const baseTitle = String(match?.[1] || '').trim();
     if (baseTitle.length >= 2 && Number.isInteger(seasonNumber)
       && seasonNumber >= 2 && seasonNumber <= 99) {

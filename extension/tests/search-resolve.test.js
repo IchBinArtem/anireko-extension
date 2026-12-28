@@ -4960,9 +4960,7 @@ test('current-title alternatives resolve a missing primary once, without cross-t
   assert.deepEqual(queries, ['Водное поло на грани фола', 'Водное поло на грани фола', 'Hantsu x Trash']);
 });
 
-test('ordinary GET keeps CJK titles with the same digit out of each other’s cache and watch uploads', async () => {
-  const wanted = '青空2';
-  const other = '星空2';
+async function checkTitleUpload(wanted, other, rejectedStatus) {
   const queries = [];
   const posts = [];
   const snapshot = completeControllerSnapshot(true);
@@ -4997,9 +4995,8 @@ test('ordinary GET keeps CJK titles with the same digit out of each other’s ca
   }
   await context.maybeSyncProgress(state, true, binding);
   assert.deepEqual(posts, []);
-  assert.equal(state.match.status, 'ambiguous');
-  assert.equal(state.match.candidates[0].animeId, 101);
-  assert.equal((await context.resolveAnimeMatch(wanted)).status, 'ambiguous');
+  assert.equal(state.match.status, rejectedStatus);
+  assert.equal((await context.resolveAnimeMatch(wanted)).status, rejectedStatus);
   assert.deepEqual(queries, [other, wanted]);
 
   state.recognition.title = other;
@@ -5007,6 +5004,61 @@ test('ordinary GET keeps CJK titles with the same digit out of each other’s ca
   await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
   await context.maybeSyncProgress(state, true, binding);
   assert.deepEqual(posts.map(({ command, anime_id }) => [command, anime_id]), [['progress', 101]]);
+}
+
+test('ordinary GET keeps CJK titles with the same digit out of each other’s cache and watch uploads', () =>
+  checkTitleUpload('青空2', '星空2', 'ambiguous'));
+
+test('ordinary GET never uploads progress for the wrong fullwidth digit', () =>
+  checkTitleUpload('青空２', '青空３', 'none'));
+
+test('ordinary GET keeps fullwidth 2 and 3 separate in both cache orders', async () => {
+  const titles = ['青空２', '青空３'];
+  for (const order of [titles, titles.toReversed()]) {
+    const queries = [];
+    const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+      const query = new URL(url).searchParams.get('q');
+      queries.push(query);
+      return { ok: true, status: 200, json: async () => ({ data: [
+        { id: 2, title: '青空2' }, { id: 3, title: '青空3' },
+      ] }) };
+    } });
+    for (const title of order) {
+      const id = titles.indexOf(title) + 2;
+      assert.equal((await context.resolveAnimeMatch(title)).animeId, id, title);
+      assert.equal((await context.resolveAnimeMatch(`青空${id}`)).animeId, id, 'ASCII shares the cache key');
+    }
+    assert.deepEqual(queries, order, 'GET still sends the original title');
+  }
+});
+
+test('ordinary GET shares canonical title keys and still checks localized decimal contradictions', async () => {
+  const queries = [];
+  const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+    const query = new URL(url).searchParams.get('q');
+    queries.push(query);
+    const data = {
+      'Ｐroject Café ｶﾞ青空٢': [{ id: 2, title: 'Project Cafe\u0301 ガ青空۲' }],
+      '新作٢': [],
+      'New Title': [{ id: 3, title: '新作३', exact_alias_match: true }],
+      'Title ٢ тысячи': [{ id: 4, title: 'Title 2000' }],
+      '青空 Season ２': [{ id: 5, title: '青空 Season 2' }],
+      '青空 Season ٣': [{ id: 6, title: '青空', type: 'TV' }],
+    }[query] || [];
+    return { ok: true, status: 200, json: async () => ({ data }) };
+  } });
+  for (const title of ['Ｐroject Café ｶﾞ青空٢', 'Project Cafe\u0301 ガ青空𝟚']) {
+    assert.equal((await context.resolveAnimeMatch(title)).animeId, 2, title);
+  }
+  assert.deepEqual(queries, ['Ｐroject Café ｶﾞ青空٢']);
+  assert.equal((await context.resolveAnimeMatch('新作٢', { alternativeTitles: ['New Title'] })).status, 'none');
+  assert.deepEqual(queries.slice(1), ['新作٢', 'New Title']);
+  assert.equal((await context.resolveAnimeMatch('Title ٢ тысячи')).animeId, 4);
+  assert.equal((await context.resolveAnimeMatch('青空 Season ２')).animeId, 5);
+  assert.equal((await context.resolveAnimeMatch('青空 Season ٣', {
+    alternativeTitles: ['Generic Alias'],
+  })).status, 'ambiguous');
+  assert.deepEqual(queries.slice(-2), ['青空 Season ٣', '青空 3rd Season']);
 });
 
 test('ordinary GET ignores legacy digit-only cache entries from CJK comparisons', async () => {
