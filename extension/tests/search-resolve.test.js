@@ -6862,6 +6862,65 @@ test('revoked privacy consent blocks popup search and every account write gate',
   assert.equal(calls.length, 0);
 });
 
+test('manual duplicate selection starts the confirmed live position only for the current account and document', async () => {
+  const animeId = 19119;
+  const ownerId = 18;
+  const title = 'Одинаковое имя';
+  for (const scenario of ['current', 'wrong-account', 'stale-document']) {
+    const posts = [];
+    const empty = completeControllerSnapshot(false);
+    empty.requested_anime_id = empty.effective_anime_id = empty.start_anime_id = animeId;
+    empty.start_state.anime_id = empty.foreground.anime_id = empty.catalog.anime_id = animeId;
+    const started = completeControllerSnapshot(true);
+    started.requested_anime_id = started.effective_anime_id = started.start_anime_id = animeId;
+    started.start_state.anime_id = started.foreground.anime_id = started.catalog.anime_id = started.origins[0].anime_id = animeId;
+    started.start_state.current.position_sec = 300;
+    const response = (payload) => ({ ok: true, status: 200, json: async () => payload });
+    const { context, chrome, storage } = loadServiceWorker({
+      fetchImpl: async (url) => url.includes('/api/auth/session-info.php')
+        ? response({ success: true, user: { id: ownerId } })
+        : response({ success: true, data: { has_profile: false } }),
+      historyFetchImpl: async (_url, options) => {
+        if (options.method !== 'POST') return response(posts.length ? started : empty);
+        posts.push(JSON.parse(options.body));
+        return response({ history_id: controllerHistoryId, anime_id: animeId,
+          foreground: started.foreground, state: started.start_state });
+      },
+    });
+    const state = { ...adoptionState(), tabId: 71, localSourceKey: 'ambiguous-release',
+      recognition: { title }, match: { status: 'ambiguous', query: title, candidates: [
+        { animeId, title, type: 'ONA', totalEpisodes: 16, releaseStatus: 'FINISHED', completionMetadataReady: true },
+        { animeId: 19120, title },
+      ] },
+      player: naturalPlayer(300, Date.now(), { episode: 2, reason: 'seeked', watched: true, playing: false, paused: true }),
+    };
+    context.statusIcon = () => ({});
+    context.testHistoryState = state;
+    vm.runInContext('stateByTab[71] = testHistoryState;', context);
+    chrome.tabs.sendMessage = async (_id, message) => {
+      if (message.type !== 'anireko-detector-status') return;
+      return { ok: true, documentUrl: state.pageUrl,
+        documentToken: scenario === 'stale-document' ? 'different-document' : state.navigationToken };
+    };
+    await storage.local.set({ 'auto-mark': true,
+      'sync-account': { id: scenario === 'wrong-account' ? 19 : ownerId } });
+    context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: ownerId } } });
+    await context.queueHistoryUpdate(state, state.player, null);
+    await context.maybeSyncProgress(state, true);
+    assert.deepEqual(posts, [], `${scenario}: unconfirmed playback must stay local`);
+    const saved = (await storage.local.get('watch-history'))['watch-history'];
+    assert.equal(Boolean(saved?.unbound?.['user:18']?.records['ambiguous-release::2']?.resumePoint), false);
+
+    const bound = await context.bindPopupAnime({ tabId: 71, animeId, query: title });
+    assert.equal(bound.ok, true, scenario);
+    assert.equal(bound.payload.match.animeId, animeId);
+    assert.equal(bound.payload.match.manual, true);
+    assert.deepEqual(posts.map(({ command, anime_id, expected_user_id, position_sec }) =>
+      [command, anime_id, expected_user_id, position_sec]),
+    scenario === 'current' ? [['start', animeId, ownerId, 300]] : [], scenario);
+  }
+});
+
 test('manual selection immediately completes the selected active cycle with the live position', async () => {
   const calls = [];
   const posts = [];

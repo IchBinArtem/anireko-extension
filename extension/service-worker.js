@@ -4851,15 +4851,18 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
         firstWatchedAt: player.observedAt,
       };
     const watchedTransition = Boolean(player.watched && !existing.completed);
-    const sameMedia = previousPlayer && (!previousPlayer.resumeSession || previousPlayer.resumeSession.episode === player.episode)
+    // The local resume threshold must not gate a confirmed live sync after a manual match.
+    const resumeSessionKey = confirmed ? 'resumeSession' : 'localResumeSession';
+    const priorSession = previousPlayer?.[resumeSessionKey];
+    const sameMedia = previousPlayer && (!priorSession || priorSession.episode === player.episode)
       && ['episode', 'documentId', 'playerInstanceId', 'mediaGeneration']
       .every(key => previousPlayer[key] === player[key]);
-    const previousSession = sameMedia ? previousPlayer.resumeSession : null;
+    const previousSession = sameMedia ? priorSession : null;
     const start = previousSession?.start ?? (sameMedia ? previousPlayer.currentTime : player.currentTime);
     const seconds = (previousSession?.seconds || 0) + (sameMedia && previousPlayer.playing ? watchedDelta : 0);
     const eligible = Boolean(player.playbackStarted && (previousSession?.eligible
       || seconds >= 60 || player.currentTime - start >= 60));
-    event.playerReference.resumeSession = { episode: player.episode, start, seconds, eligible };
+    event.playerReference[resumeSessionKey] = { episode: player.episode, start, seconds, eligible };
     // A previous viewing of this episode cannot identify the current audio.
     const resumeVoice = player.voice || event.topVoice || recognition.voice || null;
     const observation = { animeId: matchedAnimeId, episode: player.episode, position: player.currentTime, duration: player.duration,
