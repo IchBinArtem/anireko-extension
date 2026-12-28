@@ -455,6 +455,102 @@ test('only repeated catalogue ranking rows place marks, inside the title cell', 
   await markCount(page).toBe(4);
 });
 
+test('ranking marks use a clear line below the title and yield to row controls', async ({ app }) => {
+  const { page, worker, list, expectLabel, fixture } = app;
+  await page.goto(`${list}?ranking&under-title`);
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'disabled');
+  const selectors = ['h3 a', 'a[href="#watch"]', 'a[href="#store"]', '.score button', '.status button'];
+  const slots = await page.evaluate(() => {
+    document.body.classList.add('dark');
+    return [0, 1, 2].map(id => {
+      const row = document.getElementById(`card-${id}`)!;
+      const title = row.querySelector('h3 a')!;
+      const detail = row.querySelector('.detail')!;
+      const origin = detail.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(title.firstChild!);
+      const lines = [...range.getClientRects()];
+      const first = lines[0];
+      const titleBox = title.getBoundingClientRect();
+      const left = document.createElement('button');
+      left.className = 'lane-block';
+      left.style.left = `${first.left - 34 - origin.left}px`;
+      left.style.top = `${(first.top + first.bottom - 16) / 2 - origin.top}px`;
+      detail.append(left);
+      const film = detail.querySelector<HTMLElement>('.icon-watch')!;
+      film.style.left = `${first.right + 6 - origin.left}px`;
+      film.style.top = left.style.top;
+      const x = id === 1 ? titleBox.right - 28 : titleBox.left;
+      const y = Math.max(...lines.map(line => line.bottom)) + 4;
+      return { id, x, y, lines: lines.length };
+    });
+  });
+  expect(slots[1].lines).toBeGreaterThan(1);
+  const row = page.locator('#card-0');
+  const hitAndGeometry = () => row.evaluate((node, { x, y, selectors }) => ({
+    hit: document.elementFromPoint(x + 14, y + 8)?.outerHTML,
+    boxes: selectors.map(selector => node.querySelector(selector)!.getBoundingClientRect().toJSON()),
+    scrollWidth: document.documentElement.scrollWidth,
+  }), { ...slots[0], selectors });
+  const baseline = await hitAndGeometry();
+
+  await enableMarks(worker);
+  const labels = ['Completed', 'Episode 12', 'Episode 1099'];
+  for (const { id, x, y } of slots) {
+    await expectLabel(id, labels[id]);
+    const mark = (await marksState(page)).marks.find(item => item.card === `card-${id}`)!;
+    expect(mark).toMatchObject({ width: 28, height: 16, onControl: false });
+    expect(Math.abs(mark.x - x)).toBeLessThan(1);
+    expect(Math.abs(mark.y - y)).toBeLessThan(1);
+  }
+  expect(await hitAndGeometry()).toEqual(baseline);
+  const requestCount = fixture.requests.length;
+  const groups = (await marksState(page)).groups;
+  const rgb = [[21, 128, 61], [79, 70, 229], [79, 70, 229]];
+  const pixels = slots.map((slot, index) => ({ ...slot, rgb: rgb[index] }));
+  expect((await matchingPixels(page, await page.screenshot(), pixels)).every(count => count > 100)).toBe(true);
+
+  // This changes only :hover CSS and leaves the card and title boxes the same.
+  await row.locator('h3 a').hover();
+  await expect(row.locator('.hoverinfo')).toBeVisible();
+  await expectLabel(0, null);
+  await page.mouse.move(0, 0);
+  await expectLabel(0, 'Completed');
+
+  await row.evaluate(node => node.classList.add('no-gap'));
+  await expectLabel(0, null);
+  await row.evaluate(node => node.classList.remove('no-gap'));
+  await expectLabel(0, 'Completed');
+  await row.evaluate((node, { x, y }) => {
+    const score = node.querySelector('.score')!.getBoundingClientRect();
+    node.style.setProperty('--badge-x', `${x - score.x}px`);
+    node.style.setProperty('--badge-y', `${y - score.y}px`);
+    node.classList.add('with-score-decoration');
+  }, slots[0]);
+  await expectLabel(0, null);
+  await row.evaluate(node => node.classList.remove('with-score-decoration'));
+  await expectLabel(0, 'Completed');
+
+  await row.evaluate((node, parts) => parts.forEach((selector, index) => {
+    node.querySelector(selector)!.addEventListener('click', event => {
+      event.preventDefault();
+      document.body.dataset.lastRankingClick = String(index);
+    });
+  }), selectors);
+  for (const [index, selector] of selectors.entries()) {
+    await row.locator(selector).click();
+    await expect(page.locator('body')).toHaveAttribute('data-last-ranking-click', String(index));
+  }
+  await page.mouse.move(0, 0);
+  await expectLabel(0, 'Completed');
+  expect(await hitAndGeometry()).toEqual(baseline);
+  expect((await marksState(page)).groups).toBe(groups);
+  expect(fixture.requests).toHaveLength(requestCount);
+  await enableMarks(worker, { enabled: false });
+  await markCount(page).toBe(0);
+  expect(await matchingPixels(page, await page.screenshot(), pixels)).toEqual([0, 0, 0]);
+});
+
 test('poster-only and title-only viewport edges recheck placement, motion and expiry', async ({ app }) => {
   const { page, worker, list, expectLabel } = app;
   await page.setViewportSize({ width: 390, height: 760 });

@@ -538,6 +538,7 @@ function listMarksResponse(user, expected, missing = false) {
     { anime_id: 3, status: 'watching', episode: null, keys: ['unknown episode'] },
     { anime_id: 4, status: 'completed', episode: null, keys: ['historic title 2011'] },
     { anime_id: 6, status: 'watching', episode: 9999, keys: ['four digit title'] },
+    { anime_id: 7, status: 'watching', episode: 1099, keys: ['long episode title'] },
   ] : [{ anime_id: 5, status: 'completed', episode: null, keys: ['other account title'] }];
   return { status, payload: missing ? {} : { version: 1, user_id: user, truncated: false, items } };
 }
@@ -591,14 +592,15 @@ function createListMarksFixture() {
       const representative = params.has('representative');
       const posters = params.has('posters');
       if (params.has('ranking')) {
+        const underTitle = params.has('under-title');
         const rows = (ranking, titleCell, ids) => ids.map((id, index) =>
           `<tr class="card ${ranking ? 'ranking-list' : ''}" id="card-${id}">
             <td class="rank">${index + 1}</td><td class="${titleCell ? 'title' : 'description'}">
               <a href="#thumbnail"><img width="50" height="70" alt=""></a>
-              <div class="detail"><div class="tooltip"></div><div class="di-ib"><h3>
-                <a href="#title">${['Completed Title', 'Watching Title', 'Four Digit Title'][index]}</a>
+              <div class="detail"><div class="${underTitle ? 'hoverinfo' : 'tooltip'}"></div><div class="di-ib"><h3>
+                <a href="#title">${['Completed Title', 'Watching Title', underTitle ? 'Long Episode Title' : 'Four Digit Title'][index]}</a>
               </h3><div class="icon-watch"><a href="#watch" aria-label="Watch">▷</a></div></div>
-              <div class="information">2020</div></div>
+              <div class="information">2020${underTitle ? ' <a href="#store">Store</a>' : ''}</div></div>
             </td><td class="score"><button>Rate</button></td><td class="status"><button>Add to list</button></td>
           </tr>`).join('');
         response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -610,7 +612,16 @@ function createListMarksFixture() {
           .score{position:relative}
           .with-score-decoration .score::before{content:"";position:absolute;left:var(--badge-x);top:var(--badge-y);
             width:28px;height:16px;background:#d65137;pointer-events:none}
-          h3{font:16px system-ui;margin:0}.icon-watch{margin-top:8px}</style>
+          h3{font:16px system-ui;margin:0}.icon-watch{margin-top:8px}
+          ${underTitle ? `
+          body.dark{background:#18202b;color:white}body.dark a{color:#c2dcff}
+          .detail{position:relative}.di-ib{padding-inline:34px}
+          h3{line-height:20px}.information{margin-top:26px}
+          .icon-watch{position:absolute;top:0;margin:0}.lane-block{position:absolute;width:28px;height:16px}
+          .hoverinfo{display:none;position:absolute;top:18px;inset-inline:30px;height:55px;background:#884e4e;pointer-events:none}
+          .detail:has(h3 a:hover) .hoverinfo{display:block}
+          .no-gap .information{margin-top:0}
+          #card-1 h3{width:82px;direction:rtl}` : ''}</style>
           <table><tbody>${rows(true, true, [0, 1, 2])}</tbody></table>
           <table><tbody>${rows(false, true, [3, 4, 5])}</tbody></table>
           <table><tbody>${rows(true, false, [6, 7, 8])}</tbody></table>`);
