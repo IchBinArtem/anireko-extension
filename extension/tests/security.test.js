@@ -61,6 +61,12 @@ test('store manifest retains native host controls and limits the Dream Cast MAIN
     all_frames: true,
     match_origin_as_fallback: true,
     run_at: 'document_start',
+  }, {
+    matches: ['http://*/*', 'https://*/*'],
+    exclude_matches: ['*://*.anireko.com/*'],
+    js: ['lib/list-marks.js', 'content/list-marks.js'],
+    all_frames: false,
+    run_at: 'document_idle',
   }]);
 });
 
@@ -453,7 +459,7 @@ test('public API contract and client action allowlist stay aligned', () => {
   assert.ok(popup.includes("DEEP_LINK_TASTE_DETAILS = '#match-why'"));
   assert.deepEqual(Object.keys(contract.actions).sort(), [
     'diagnostic', 'history-command', 'history-initialize', 'history-read', 'history-select', 'history-settle',
-    'page-report', 'progress-all', 'progress-import', 'search', 'session-info',
+    'list-marks', 'page-report', 'progress-all', 'progress-import', 'search', 'session-info',
     'taste-match',
   ]);
 });
@@ -487,6 +493,11 @@ test('public export contains every source and fixture used by release verificati
     '.github/workflows/extension-release.yml',
     'extension/api-contract.json',
     'extension/content/dreamcast-main.js',
+    'extension/content/list-marks.js',
+    'extension/lib/list-marks.js',
+    'extension/tests/list-marks.test.js',
+    'extension/tests/list-marks-key-vectors.json',
+    'tests/e2e/extension-specs/list-marks.spec.ts',
     'extension/tests/dreamcast-navigation.test.js',
     'extension/tests/late-episode.test.js',
     'extension/scripts/cws_publish.py',
@@ -530,7 +541,7 @@ test('public export contains every source and fixture used by release verificati
     }
   }
 
-  assert.equal(listed.size, 80,'public export allowlist changed without an explicit review');
+  assert.equal(listed.size, 85,'public export allowlist changed without an explicit review');
   const exactSupportFiles = new Set([
     '.github/dependabot.yml',
     '.github/workflows/extension-release.yml',

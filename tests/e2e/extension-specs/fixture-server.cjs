@@ -527,7 +527,178 @@ pages['/compact-anime.html'] = [
   pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
 ];
 
+const longWatching = 'Watching Title With A Very Long Subtitle About The Adventurers And Their Journey Across The World';
+const longCompleted = 'Completed Title With A Very Long Subtitle About The Adventures And Their Journey Across The World';
+
+function listMarksResponse(user, expected, missing = false) {
+  const status = !user ? 401 : expected !== user ? 409 : missing ? 404 : 200;
+  const items = user === 18 ? [
+    { anime_id: 1, status: 'completed', episode: null, keys: ['completed title', 'alt completed', longCompleted.toLowerCase()] },
+    { anime_id: 2, status: 'watching', episode: 12, keys: ['watching title', 'title tv 2', longWatching.toLowerCase()] },
+    { anime_id: 3, status: 'watching', episode: null, keys: ['unknown episode'] },
+    { anime_id: 4, status: 'completed', episode: null, keys: ['historic title 2011'] },
+    { anime_id: 6, status: 'watching', episode: 9999, keys: ['four digit title'] },
+    { anime_id: 7, status: 'watching', episode: 1099, keys: ['long episode title'] },
+  ] : [{ anime_id: 5, status: 'completed', episode: null, keys: ['other account title'] }];
+  return { status, payload: missing ? {} : { version: 1, user_id: user, truncated: false, items } };
+}
+
+function createListMarksFixture() {
+  const fixture = { user: 18, missing: false, hold: false, pending: [], sessionRequests: 0,
+    requests: [], statistics: [] };
+  fixture.server = http.createServer((request, response) => {
+    const pathname = request.url.split('?')[0];
+    const json = (status, payload) => {
+      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      response.end(payload === null ? '' : JSON.stringify(payload));
+    };
+    if (pathname === '/api/auth/session-info.php') {
+      fixture.sessionRequests++;
+      json(fixture.user ? 200 : 401, fixture.user ? { success: true, user: { id: fixture.user, name: 'TestUser' } } : {});
+      return;
+    }
+    if (pathname.startsWith('/ext/1/')) {
+      let body = '';
+      request.setEncoding('utf8').on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        fixture.statistics.push({ pathname, payload: JSON.parse(body) });
+        if (pathname === '/ext/1/history') json(202, null);
+        else json(200, { history: true, sample_bps: 0 });
+      });
+      return;
+    }
+    if (pathname === '/api/extension/list-marks.php') {
+      fixture.requests.push(request.url);
+      const expected = Number(new URL(request.url, 'http://localhost').searchParams.get('expected_user_id'));
+      const { status, payload } = listMarksResponse(fixture.user, expected, fixture.missing);
+      const send = () => json(status, payload);
+      if (fixture.hold) fixture.pending.push(send);
+      else send();
+      return;
+    }
+    if (pathname === '/irrelevant.html') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end('<!doctype html><title>Single title</title><main><h1>Completed Title</h1><h2>Only one heading</h2></main>');
+      return;
+    }
+    if (pathname === '/list-marks.html') {
+      const titles = [
+        '<h2>Completed Title</h2>', '<h2>Watching Title [1-14 из 24]</h2>', '<h2>Unknown Episode</h2>',
+        '<h2>Completed Title / Unlisted Alias</h2>', '<h2>Completed Title / Watching Title</h2>',
+        '<h2 title="Completed Title">Completed Ti…</h2>', '<h2>Other Account Title</h2>',
+        '<h2>Historic Title (2011)</h2><time>2020</time>', '<h2>Title [ТВ-2]</h2><span>ТВ-1</span>',
+      ];
+      const params = new URL(request.url, 'http://localhost').searchParams;
+      const representative = params.has('representative');
+      const posters = params.has('posters');
+      if (params.has('ranking')) {
+        const underTitle = params.has('under-title');
+        const rows = (ranking, titleCell, ids) => ids.map((id, index) =>
+          `<tr class="card ${ranking ? 'ranking-list' : ''}" id="card-${id}">
+            <td class="rank">${index + 1}</td><td class="${titleCell ? 'title' : 'description'}">
+              <a href="#thumbnail"><img width="50" height="70" alt=""></a>
+              <div class="detail"><div class="${underTitle ? 'hoverinfo' : 'tooltip'}"></div><div class="di-ib"><h3>
+                <a href="#title">${['Completed Title', 'Watching Title', underTitle ? 'Long Episode Title' : 'Four Digit Title'][index]}</a>
+              </h3><div class="icon-watch"><a href="#watch" aria-label="Watch">▷</a></div></div>
+              <div class="information">2020${underTitle ? ' <a href="#store">Store</a>' : ''}</div></div>
+            </td><td class="score"><button>Rate</button>${underTitle ? '<i class="icon-score-star fa-solid fa-star" aria-hidden="true"></i>' : ''}</td><td class="status"><button>Add to list</button></td>
+          </tr>`).join('');
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        response.end(`<!doctype html><meta charset="utf-8"><title>Ranking rows</title>
+          <style>table{border-collapse:collapse;margin-bottom:16px}
+          td{border:1px solid #aaa;vertical-align:top;padding:8px}
+          td.title,td.description{width:330px}
+          td > a{float:left;margin-right:8px}.detail{margin-left:58px}
+          .score{position:relative}
+          .with-score-decoration .score::before{content:"";position:absolute;left:var(--badge-x);top:var(--badge-y);
+            width:28px;height:16px;background:#d65137;pointer-events:none}
+          h3{font:16px system-ui;margin:0}.icon-watch{margin-top:8px}
+          ${underTitle ? `
+          body.dark{background:#18202b;color:white}body.dark a{color:#c2dcff}
+          .detail{position:relative}.di-ib{padding-inline:34px}
+          h3{line-height:20px}.information{margin-top:26px}
+          .icon-watch{position:absolute;top:0;margin:0}.lane-block{position:absolute;width:28px;height:16px}
+          .hoverinfo{display:none;position:absolute;top:18px;inset-inline:30px;height:55px;background:#884e4e;pointer-events:none}
+          .detail:has(h3 a:hover) .hoverinfo{display:block}
+          .no-gap .information{margin-top:0}
+          .icon-score-star{display:inline-block;color:#fc0;text-shadow:0 0 2px #c40}
+          .icon-score-star::before{content:"\\f005"}
+          .crossing-shadow .icon-score-star{position:absolute;left:var(--star-x);top:var(--star-y);pointer-events:none}
+          .unsupported-shadow .icon-score-star{text-shadow:0 0 2px #c40,0 0 1px #000}
+          #card-1 h3{width:82px;direction:rtl}` : ''}</style>
+          <table><tbody>${rows(true, true, [0, 1, 2])}</tbody></table>
+          <table><tbody>${rows(false, true, [3, 4, 5])}</tbody></table>
+          <table><tbody>${rows(true, false, [6, 7, 8])}</tbody></table>`);
+        return;
+      }
+      if (representative) {
+        titles[0] = '<button class="thumb" aria-label="Thumbnail"></button><h2>Completed Title</h2><button class="action">More</button>';
+        titles[1] = `<h2 class="clip" title="${longWatching}">${longWatching}</h2>`;
+        titles[5] = `<h2 dir="rtl" class="clip" title="${longCompleted}">${longCompleted}</h2>`;
+      }
+      if (posters) {
+        const art = color => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="128" height="180"><path fill="${color}" d="M0 0h128v180H0z"/></svg>`);
+        const image = (color, state) => `<span class="poster ${state}"><img src="${art(color)}" alt=""></span>`;
+        titles[0] = `<a href="#poster">${image('coral', 'completed')}</a><h2>Completed Title</h2><span class="sibling-badge"></span>`;
+        titles[1] = `<a href="#poster">${image('teal', 'watching')}<h2>Watching Title</h2></a>`;
+      }
+      const large = params.has('large');
+      if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Anime list</title>
+        <style>body {font:16px system-ui} #cards {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+        .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0;padding-inline-start:34px}
+        h2[title] {width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .representative h2 {padding:0}
+        .representative #card-0 {display:flex;align-items:flex-start;gap:6px}
+        .representative .thumb {flex:0 0 60px;height:32px;background:#ddd}
+        .representative .clip {max-width:100%}
+        .representative [dir=rtl] {margin-left:auto}
+        .representative #card-0 .action {display:none}
+        .representative #card-0.blocked .action {display:block;flex:1}
+        .representative #card-0.blocked {max-width:224px}
+        .posters {padding:20px 0 810px}
+        .posters .card {position:relative;width:128px;min-width:0;padding:0;background:linear-gradient(white,#ddd)}
+        .posters .card > a {display:block}
+        .posters h2 {padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .posters .poster {display:block;position:relative;width:128px;height:180px}
+        .posters .poster img {width:128px;height:180px;display:block}
+        .posters .poster::before {content:"";position:absolute;top:4px;right:4px;width:28px;height:24px;border:2px solid #777}
+        .posters .poster::after {content:"✓";position:absolute;top:4px;right:4px;width:32px;text-align:center;font-size:17px}
+        .posters .watching::after {content:"▶"}
+        .posters .uncertain .poster::after {right:auto;left:6px;transform:rotate(2deg)}
+        .posters .covered .poster::before {right:auto;left:6px}
+        .posters .sibling .sibling-badge::before {content:"";position:absolute;top:6px;left:6px;width:28px;height:16px;background:red;pointer-events:none}
+        .posters .clipped .poster {height:18px;overflow:hidden}
+        .posters .side > a {float:left}
+        .posters .side h2 {width:85px}
+        .posters .side {width:215px}
+        .posters .title-space {width:calc(128px + 36px)}
+        .posters .title-space h2 {padding-inline-start:36px}
+        @media(max-width:600px) {
+          #cards {grid-template-columns:minmax(0,1fr)}
+          .representative .clip {width:100%}
+        }</style>
+        <nav><a>Completed Title</a></nav><main class="${representative ? 'representative' : posters ? 'posters' : ''}"><h1>Completed Title</h1>
+        <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>
+        <div id="noise"></div></main>`);
+      return;
+    }
+    json(404, {});
+  });
+  return fixture;
+}
+
 const server = http.createServer((request, response) => {
+  if (request.url.split('?')[0] === '/api/extension/list-marks.php') {
+    const expected = Number(new URL(request.url, 'http://localhost').searchParams.get('expected_user_id'));
+    const { status, payload } = listMarksResponse(sessionUser?.id, expected);
+    setTimeout(() => {
+      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      response.end(JSON.stringify(payload));
+    }, 0);
+    return;
+  }
   if (request.url.startsWith('/__test/cycle-history')) {
     cycleHistoryEnabled = true;
     const settings = new URL(request.url, 'http://localhost').searchParams;
@@ -1164,4 +1335,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { startFixtureServer, stopFixtureServer };
+module.exports = { startFixtureServer, stopFixtureServer, createListMarksFixture };

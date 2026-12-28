@@ -51,7 +51,8 @@ function fixture({ history = () => ({ previously_completed: true }), autoMark = 
     chrome: {
       runtime: { id: 'x', getManifest: () => ({ version: '0' }), onMessage: listener },
       storage: { local, session: storageArea(), setAccessLevel: async () => {} },
-      tabs: { onRemoved: listener, onActivated: listener, get: async id => ({ id }), sendMessage: async () => {} },
+      tabs: { onRemoved: listener, onActivated: listener, get: async id => ({ id }),
+        query: async () => [], sendMessage: async () => {} },
       action: { setIcon: async value => { await f.setIcon(); icons.push(value.imageData[16]); } },
       i18n: { getMessage: () => '' },
     },
