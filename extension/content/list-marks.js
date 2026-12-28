@@ -31,6 +31,7 @@
   let markCount = 0;
   let scanTimer;
   let probeTimer;
+  let probeDue = Infinity;
   let expiryTimer;
   let pending = false;
   let active = false;
@@ -40,12 +41,25 @@
   let expiresAt = 0;
   let retryAt = 0;
   let revalidate = false;
+  let resumeCheck = false;
+  let visibilityVersion = 0;
+  let expiredLookupUsed = false;
 
   const WIDTH = 28;
   const HEIGHT = 16;
   const GAP = 6;
   const OCCUPIED = 'img,picture,video,canvas,svg,iframe,object,embed,input,button,select,textarea,a,[role="button"],[role="img"]';
   const IMAGE = /(?:url|image(?:-set)?|element|paint|cross-fade)\(/iu;
+  const MOVING = /^(?:transform|translate|rotate|scale|offset-?(?:path|distance|position|rotate|anchor))$/iu;
+  const animated = new WeakSet();
+
+  function moving(element) {
+    const movingNow = element.getAnimations().some(animation =>
+      (animation.pending || animation.playState === 'running')
+      && animation.effect?.getKeyframes().some(frame => Object.keys(frame).some(key => MOVING.test(key))));
+    if (movingNow) animated.add(element);
+    return movingNow;
+  }
 
   function unsafeRoot() {
     const root = getComputedStyle(document.documentElement);
@@ -61,7 +75,9 @@
         return allowed;
       }
       parents.push(node);
-      if (['fixed', 'sticky'].includes(getComputedStyle(node).position)) {
+      const style = getComputedStyle(node);
+      if (['fixed', 'sticky'].includes(style.position)
+        || ((style.animationName !== 'none' || style.transitionDuration !== '0s') && moving(node))) {
         for (const parent of parents) view.flow.set(parent, false);
         return false;
       }
@@ -145,6 +161,7 @@
       layer.style.cssText = 'all:initial!important;position:absolute!important;top:0!important;left:0!important;'
         + 'width:0!important;height:0!important;pointer-events:none!important;z-index:2147483647!important;'
         + 'contain:layout style!important';
+      if (resumeCheck) layer.style.setProperty('visibility', 'hidden', 'important');
       overlay = layer.attachShadow({ mode: 'closed' });
       document.documentElement.append(layer);
     }
@@ -449,7 +466,7 @@
     }
     // Do not interleave placement with candidate parsing or discovery.
     if (layout.size && !changedTargets.size && !reread.size && !ancestorPass) placeBatch(deadline);
-    if (layer && !document.hidden && !layout.size && !scrollPass && !refreshAll && !ancestorPass
+    if (layer && !document.hidden && !resumeCheck && !layout.size && !scrollPass && !refreshAll && !ancestorPass
       && !layoutRoots.size && !changedTargets.size && !reread.size) layer.style.removeProperty('visibility');
     if (!document.hidden && !pending && (dirty.size || revalidate) && Date.now() >= retryAt
       && !changedTargets.size && !reread.size) void matchVisible();
@@ -483,19 +500,37 @@
     revalidate = false;
     if (!candidates.length) return;
     const captured = epoch;
+    const visibleVersion = visibilityVersion;
     pending = true;
     const reply = await query(candidates.map(({ candidate }) => candidate.keys));
     if (captured !== epoch || changeRoute()) return;
     pending = false;
     const now = Date.now();
-    if (!reply?.available || !Number.isSafeInteger(reply.snapshot) || !Number.isSafeInteger(reply.expiresAt)
-      || now < reply.snapshot || now >= reply.expiresAt) {
+    const retry = Number.isSafeInteger(reply?.retryAt) && reply.retryAt > now ? reply.retryAt : 0;
+    if (visibleVersion !== visibilityVersion) {
+      // A worker backoff stays binding across visibility changes.
+      retryAt = Math.max(retryAt, retry);
+      for (const { record } of candidates) {
+        if (near.has(record) && record.candidate && record.mark === undefined) dirty.add(record);
+      }
+      revalidate = true;
+      refreshVisible(0);
+      schedule(0);
+      return;
+    }
+    const hasWindow = reply?.available && Number.isSafeInteger(reply.snapshot) && Number.isSafeInteger(reply.expiresAt);
+    if (!hasWindow || now < reply.snapshot || now >= reply.expiresAt) {
       for (const record of near) { record.mark = undefined; layout.add(record); }
       clearTimeout(expiryTimer);
       expiryTimer = null;
       expiresAt = 0;
-      retryAt = reply?.retryAt || Date.now() + 60_000;
-      refreshVisible(retryAt - Date.now());
+      // A result can age out in transit. Try once promptly and retain the
+      // ordinary cooldown if the fresh lookup also returns an expired result.
+      const expiredInTransit = hasWindow && now >= reply.expiresAt;
+      const quick = expiredInTransit && !retry && !expiredLookupUsed;
+      if (expiredInTransit) expiredLookupUsed = true;
+      retryAt = retry || now + (quick ? 75 : 60_000);
+      refreshVisible(retryAt - now);
       schedule(0);
       return;
     }
@@ -507,6 +542,7 @@
       }
     }
     retryAt = 0;
+    resumeCheck = expiredLookupUsed = false;
     snapshot = reply.snapshot;
     expireAt(reply.expiresAt);
     for (const [i, { record, candidate, revision }] of candidates.entries()) {
@@ -613,6 +649,7 @@
     epoch++;
     active = pending = false;
     revalidate = false;
+    resumeCheck = expiredLookupUsed = false;
     refreshAll = false;
     ancestorPass = scrollPass = null;
     snapshot = undefined;
@@ -623,6 +660,7 @@
     expiresAt = 0;
     expiryTimer = null;
     probeTimer = null;
+    probeDue = Infinity;
     scanTimer = null;
     walk = null;
     observer?.disconnect();
@@ -660,6 +698,7 @@
   async function probe() {
     clearTimeout(probeTimer);
     probeTimer = null;
+    probeDue = Infinity;
     if (document.visibilityState === 'hidden' && !active) return;
     const captured = epoch;
     const reply = await query([]);
@@ -669,14 +708,20 @@
   }
 
   function refreshVisible(delay) {
-    if (probeTimer) return;
+    const now = Date.now();
+    const wait = Math.max(0, delay, retryAt - now);
+    const due = now + wait;
+    if (probeTimer && probeDue <= due) return;
+    clearTimeout(probeTimer);
+    probeDue = due;
     probeTimer = setTimeout(() => {
       probeTimer = null;
+      probeDue = Infinity;
       if (document.hidden) return;
       if (Date.now() < retryAt) { refreshVisible(retryAt - Date.now()); return; }
       revalidate = near.size > 0;
       if (revalidate) schedule(0);
-    }, Math.max(0, delay));
+    }, wait);
   }
 
   chrome.runtime.onMessage.addListener(message => {
@@ -695,6 +740,18 @@
     refreshAll = true;
     schedule(0);
   }
+  function refreshAnimated(event) {
+    if (!active || !(event.target instanceof Element) || event.pseudoElement) return;
+    const element = event.target;
+    if (!moving(element) && !animated.delete(element)) return;
+    const record = records.get(element) || records.get(candidateCards.get(element));
+    if (near.has(record)) layout.add(record);
+    else layoutRoots.add(element);
+    schedule(0);
+  }
+  for (const event of ['animationstart', 'animationend', 'animationcancel', 'transitionrun', 'transitionend', 'transitioncancel']) {
+    document.addEventListener(event, refreshAnimated, true);
+  }
   window.addEventListener('resize', refreshGeometry);
   window.addEventListener('scroll', event => {
     // The document-anchored layer moves with ordinary scrolling. Only
@@ -710,6 +767,9 @@
     clearExpired();
     if (!active) void probe();
     else {
+      visibilityVersion++;
+      resumeCheck = near.size > 0;
+      if (resumeCheck) layer?.style.setProperty('visibility', 'hidden', 'important');
       refreshGeometry();
       refreshVisible(0);
     }

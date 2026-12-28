@@ -42,6 +42,7 @@ const instrumentation = `
       offset = Math.max(0, expiresAt - now() + 1);
     });
     document.addEventListener('test-list-marks-release', () => release?.());
+    document.addEventListener('test-list-marks-minute', () => { offset += 60001; });
     document.createTreeWalker = (root, ...args) => {
       const walker = original(root, ...args);
       if (args[0] === (NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)) {
@@ -86,7 +87,16 @@ const instrumentation = `
         messages++;
         groups += args[0].keys.length;
       }
-      const reply = await send(...args);
+      let reply = await send(...args);
+      if (args[0]?.keys?.length) {
+        const state = document.body.dataset;
+        if (Number(state.testStaleReplies) > 0) {
+          const clock = Date.now();
+          state.testStaleReplies = String(Number(state.testStaleReplies) - 1);
+          reply = { ...reply, snapshot: clock - 1800001, expiresAt: clock - 1 };
+        }
+        if (state.testBackoff) reply = { available: false, retryAt: Number(state.testBackoff) };
+      }
       if (reply?.expiresAt) expiresAt = reply.expiresAt;
       if (args[0]?.keys?.length && document.body.hasAttribute('data-test-hold-reply')) {
         document.body.dataset.testReplyHeld = 'yes';
@@ -403,6 +413,81 @@ test('visible marks expire while revalidation is stalled and ignore the late cac
   });
   await markCount(page).toBe(0);
   expect(fixture.requests).toEqual([endpoint]);
+});
+
+test('a fully visible card loses its badge during translation and regains it on finish', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await enableMarks(worker);
+  await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
+    const style = document.createElement('style');
+    style.textContent = '@keyframes slide-title { to { transform: translateX(66px); } }'
+      + '.slide-from-start { animation: slide-title 1800ms linear; }'
+      + '.slide-later { animation: slide-title 1800ms linear alternate infinite; }';
+    document.head.append(style);
+    document.querySelector('#card-1')?.classList.add('slide-from-start');
+  }, { once: true }));
+  await page.goto(list);
+  await expectLabel(0, 'Completed');
+  expect((await marksState(page)).marks.some(mark => mark.label === 'Episode 12')).toBe(false);
+  await expectLabel(1, 'Episode 12');
+  const card = page.locator('#card-0');
+  const before = (await card.boundingBox())!;
+  const badge = (await marksState(page)).marks.find(mark => mark.card === 'card-0')!;
+  await card.evaluate(node => node.classList.add('slide-later'));
+  await expect.poll(async () => (await card.boundingBox())!.x - before.x).toBeGreaterThan(36);
+  expect((await card.boundingBox())!.width).toBeCloseTo(before.width, 1);
+  expect((await marksState(page)).marks.some(mark => mark.y === badge.y && mark.x === badge.x)).toBe(false);
+  await card.evaluate(node => node.classList.remove('slide-later'));
+  await expectLabel(0, 'Completed');
+});
+
+test('resume replaces an idle probe and discards a reply already in flight', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await enableMarks(worker);
+  await page.goto(list);
+  await expectLabel(0, 'Completed');
+  let before = (await marksState(page)).messages;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect.poll(async () => (await marksState(page)).messages).toBe(before + 1);
+  await expect.poll(async () => (await marksState(page)).hidden).toBe(false);
+  before = (await marksState(page)).messages;
+  await page.evaluate(() => {
+    document.body.setAttribute('data-test-hold-reply', 'yes');
+    document.dispatchEvent(new Event('test-list-marks-idle'));
+  });
+  await expect(page.locator('body')).toHaveAttribute('data-test-reply-held', 'yes');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  expect((await marksState(page)).hidden).toBe(true);
+  await page.evaluate(() => {
+    document.body.removeAttribute('data-test-hold-reply');
+    document.dispatchEvent(new Event('test-list-marks-release'));
+  });
+  await expect.poll(async () => (await marksState(page)).messages).toBe(before + 2);
+  await expect.poll(async () => (await marksState(page)).hidden).toBe(false);
+});
+
+test('an expired successful reply gets one quick retry while worker backoff remains binding', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await enableMarks(worker);
+  await page.goto(list);
+  await expectLabel(0, 'Completed');
+  const before = (await marksState(page)).messages;
+  await page.evaluate(() => {
+    document.body.dataset.testStaleReplies = '2';
+    document.dispatchEvent(new Event('test-list-marks-idle'));
+  });
+  await expect.poll(async () => Number(await page.locator('body').getAttribute('data-test-stale-replies'))).toBe(0);
+  await markCount(page).toBe(0);
+  expect((await marksState(page)).messages).toBe(before + 2);
+  await page.evaluate(() => {
+    document.body.dataset.testBackoff = String(Date.now() + 70000);
+    document.dispatchEvent(new Event('test-list-marks-minute'));
+    document.dispatchEvent(new Event('test-list-marks-idle'));
+  });
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-reply', 'unavailable');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForTimeout(200);
+  expect((await marksState(page)).messages).toBe(before + 3);
 });
 
 test('1000 cards bound mutations, idle revalidation and scroll', async ({ app }, info) => {
