@@ -543,10 +543,10 @@ test('ranking marks use a clear line below the title and yield to row controls',
     node.classList.add('crossing-shadow');
   }, slots[0]);
   await expectLabel(0, null);
-  await row.evaluate(node => {
-    node.classList.remove('crossing-shadow');
-    node.classList.add('unsupported-shadow');
-  });
+  await row.evaluate(node => node.classList.remove('crossing-shadow'));
+  await expectLabel(0, 'Completed');
+
+  await row.evaluate(node => node.classList.add('unsupported-shadow'));
   await expectLabel(0, null);
   await row.evaluate(node => node.classList.remove('unsupported-shadow'));
   await expectLabel(0, 'Completed');
