@@ -1868,9 +1868,13 @@ const AUTO_MARK_MIN_EPISODES = 2;
 
 function localReleaseKey(pageUrl, origin) {
   let url;
-  try { url = new URL(pageUrl); } catch { return ''; }
-  if (url.origin !== origin) return '';
+  try { url = new URL(pageUrl); } catch { return null; }
+  if (!/^https?:$/u.test(url.protocol) || url.origin !== origin || url.username || url.password) return null;
   if (isDreamCastReleaseUrl(pageUrl)) return url.pathname.split('/')[3].split('-')[0];
+  if (url.hostname === 'animesss.com') {
+    const id = /^\/aniserials\/video\/[a-z0-9_-]+\/(\d+)-[^/]+\.html\/?$/iu.exec(url.pathname)?.[1];
+    if (id) return 'aniserials:' + id;
+  }
   // Stable release segments only. Episode paths, query strings and fragments vary between visits.
   const release = /^\/(?:catalog\/item|anime|titles?|release)\/[\p{L}\p{N}._-]+(?=\/|$)/iu.exec(url.pathname);
   if (release) return release[0];
@@ -1880,7 +1884,7 @@ function localReleaseKey(pageUrl, origin) {
   const path = url.pathname.replace(/\/(?:episodes?|series|seriya|ep)[-_/]?\d+(?:\.html?)?\/?$/iu, '')
     .replace(/\/$/u, '');
   return /^\/(?:[a-z0-9_-]{1,80}\/)*[a-z0-9_-]{1,80}(?:\.html?)?$/iu.test(path)
-    && !/^\/(?:watch|player|index|anime|video)$/iu.test(path) ? path : '';
+    && !/^\/(?:watch|player|index|anime|video)(?:\.html?)?$/iu.test(path) ? path : null;
 }
 
 function historyTitleKey(title) {
@@ -4682,8 +4686,10 @@ async function flushHistory(reason, watchedTransition, writeBinding) {
     console.warn('[AniReko] Local history storage quota exceeded, checkpoint pending');
     await setLocal(writeBinding, { 'watch-history': confirmed });
     return;
+  } finally {
+    // Throttle failed attempts too. Only a complete write clears the dirty flag.
+    if (localWriteCurrent(writeBinding)) historyLastFlushAt = Date.now();
   }
-  historyLastFlushAt = now;
   historyNeedsCheckpoint = false;
 }
 
@@ -5369,8 +5375,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     const release = localReleaseKey(current.pageUrl, current.sourceOrigin);
     if (release === null) current.localSourceKey = 'visit:' + crypto.randomUUID();
     else {
-      const bytes = new TextEncoder().encode(JSON.stringify([current.sourceOrigin,
-        release || null, release ? null : historyTitleKey(current.recognition.title)]));
+      const bytes = new TextEncoder().encode(JSON.stringify([current.sourceOrigin, release, null]));
       const recognition = current.recognition;
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       requireLocalWrite(writeBinding);

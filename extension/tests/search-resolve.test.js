@@ -4084,7 +4084,7 @@ test('unmatched manual binding merges prior episodes and daily detail without an
 
 test('unmatched SPA recognition sends a new hint for the next ambiguous title', async () => {
   const {context, chrome, storage} = loadServiceWorker({});
-  const url = 'https://anime.example/watch';
+  const url = 'https://anime.example/anime/stable-release';
   const top = {topFrame:true, topOrigin:'https://anime.example', documentId:'top',
     documentUrl:url, documentToken:'shared-document-token'};
   const sender = { tab:{id:8}, frameId:0, documentId:'top' };
@@ -4110,6 +4110,56 @@ test('unmatched SPA recognition sends a new hint for the next ambiguous title', 
   await recognize('First');
   await recognize('Second');
   assert.deepEqual(hints,['First','Second']);
+});
+
+test('unmatched provider pages resume on revisit with new tracking parameters and separate same-title releases', async () => {
+  const { context, chrome, storage } = loadServiceWorker({});
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  context.resolveAnimeMatch = async query => ({ status: 'none', query });
+  context.statusIcon = () => ({});
+  const hints = [];
+  let tab = 30;
+  chrome.tabs.sendMessage = async (id, msg) => {
+    const state = vm.runInContext('stateByTab', context)[id];
+    if (msg.type === 'anireko-detector-status') return { ok: true, documentToken: state.navigationToken,
+      documentUrl: state.pageUrl, resumeRoute: 0 };
+    if (msg.type === 'anireko-resume-hint') hints.push(msg.position);
+  };
+  async function visit(url) {
+    const id = ++tab;
+    const top = { topFrame: true, topOrigin: new URL(url).origin, documentUrl: url,
+      documentId: 'doc-' + id, documentToken: 'navigation-token-' + id };
+    await context.updateTabState({ type: 'recognition', title: 'Магическая революция', url, observedAt: Date.now() },
+      { tab: { id }, frameId: 0, documentId: top.documentId }, top);
+    await new Promise(resolve => setImmediate(resolve));
+    return vm.runInContext('stateByTab', context)[id].localSourceKey;
+  }
+  const records = {};
+  for (const [release, other] of [
+    ['https://animesss.com/aniserials/video/action/3586-gerb-demonov.html', '3587'],
+    ['https://dreamerscast.com/home/release/621-test', '622'],
+    ['https://old.yummyani.me/catalog/item/magicheskaya-revolyuciya', 'other'],
+  ]) {
+    const key = await visit(release + '?utm_source=fixture-one');
+    assert.match(key, /^[a-f0-9]{64}$/);
+    const position = tab * 10;
+    records[key + '::4'] = { localOwner: 'guest', episode: 4, position, voice: 'Dub', lastWatchedAt: 1 };
+    await storage.local.set({ 'watch-history': { records: {}, days: {}, unbound: { guest: { records, days: {} } } } });
+    assert.equal(await visit(release + '?utm_source=fixture-two#episode'), key);
+    assert.deepEqual(hints.splice(0), [position]);
+    assert.notEqual(await visit(release.replace(/3586|621|magicheskaya-revolyuciya/u, other)), key);
+    assert.equal(hints.length, 0);
+  }
+  assert.equal(JSON.stringify(records).includes('fixture-'), false);
+  for (const path of ['/', '/watch', '/player/', '/watch?id=42', '/player#episode', '/%zz']) {
+    const url = 'https://anime.example' + path;
+    const key = await visit(url);
+    assert.match(key, /^visit:/);
+    assert.notEqual(await visit(url), key);
+  }
+  for (const url of ['bad input', null, 'https://other.example/anime/test', 'https://user@anime.example/anime/test']) {
+    assert.equal(context.localReleaseKey(url, 'https://anime.example'), null);
+  }
 });
 
 test('unmatched query-only routes count activity without reusing positions across visits', async () => {
@@ -4170,6 +4220,35 @@ test('unmatched quota rejection preserves confirmed updates and retries pending 
   await context.checkpointLocalHistory(context.captureLocalWrite());
   assert.equal((await read()).unbound.guest.records['scope::1'].position,45);
   assert.equal((await read()).records.existing.position,81);
+});
+
+test('unmatched sustained quota failures throttle both write attempts and retain dirty progress', async () => {
+  const { context, storage } = loadServiceWorker({});
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  const local = storage.local;
+  const set = local.set;
+  let attempts = 0;
+  local.set = async values => {
+    if (values['watch-history'] && ++attempts <= 4) throw Error('QUOTA_BYTES exceeded');
+    return set(values);
+  };
+  const state = { recognition: { title: 'Local' }, match: { status: 'none' }, localSourceKey: 'scope' };
+  const tick = position => {
+    state.player = { episode: 1, playbackStarted: true, currentTime: position, duration: 900,
+      observedAt: position * 1000, reason: 'timeupdate' };
+    return context.queueHistoryUpdate(state, state.player, null);
+  };
+  for (const start of [1, 20]) {
+    vm.runInContext('historyLastFlushAt -= HISTORY_FLUSH_INTERVAL_MS', context);
+    await assert.rejects(tick(start), /QUOTA_BYTES/);
+    for (let i = 1; i <= 10; i++) await tick(start + i);
+    assert.equal(attempts, start === 1 ? 2 : 4);
+    assert.equal(vm.runInContext('historyNeedsCheckpoint', context), true);
+  }
+  await context.checkpointLocalHistory(context.captureLocalWrite());
+  assert.equal(attempts, 5);
+  assert.equal((await local.get('watch-history'))['watch-history'].unbound.guest.records['scope::1'].position, 30);
+  assert.equal(vm.runInContext('historyNeedsCheckpoint', context), false);
 });
 
 test('unmatched serialized quota preserves recent days and positions', () => {
