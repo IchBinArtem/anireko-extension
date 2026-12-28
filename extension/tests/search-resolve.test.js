@@ -4018,7 +4018,14 @@ test('unmatched recognition isolates releases and expired sessions before writin
   assert.equal(buckets.guest.records[other + '::4'].position, 201);
   const offline = context.localHistoryOwner();
   assert.match(offline, /^offline:/);
-  assert.equal(buckets[offline].records[other + '::4'].position, 300);
+  assert.equal(buckets[offline], undefined);
+  assert.equal(vm.runInContext('Object.values(offlineHistory.records)[0].position', context), 300);
+  const durable = JSON.stringify(buckets);
+  for (let n = 1; n <= 6; n++) {
+    expire();
+    await tick(300 + n);
+    assert.equal(JSON.stringify((await history()).unbound), durable);
+  }
   assert.equal(buckets['user:18'].records[other + '::4'].position, 150);
   let release;
   late = new Promise(resolve => { release = resolve; });
@@ -4028,7 +4035,8 @@ test('unmatched recognition isolates releases and expired sessions before writin
   context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 22 } } });
   release();
   await assert.rejects(pending, /write_binding_changed/);
-  assert.equal((await history()).unbound[offline].records[other + '::4'].position, 300);
+  assert.equal(vm.runInContext('offlineHistory', context), null);
+  assert.equal(JSON.stringify((await history()).unbound), durable);
   context.noteSessionIdentity({ ok: false, status: 503 });
   assert.notEqual(context.localHistoryOwner(), offline);
   const secondFailure = context.localHistoryOwner();
@@ -4062,12 +4070,16 @@ test('unmatched manual binding merges prior episodes and daily detail without an
   assert.equal(day.details[0].position, 100);
   assert.equal(day.details[1].animeId, 7);
   assert.equal(saved.days.today.details[0].watchedSeconds, 40);
+  saved.unbound.guest.records = {};
+  saved.days.today.details[0].title = 'Alias';
+  saved.days.today.episodeKeys = ['alias::1'];
+  assert.equal(context.AniRekoActivity.browserDays(saved, 'guest').days.today.episodeKeys.length, 2);
   context.bindLocalDays(saved.unbound.guest, 'scope', 8);
   const rebound = context.AniRekoActivity.browserDays(saved, 'guest').days.today;
   assert.equal(rebound.episodeKeys.length, 3);
   assert.equal(rebound.details.length, 3);
   assert.equal(rebound.watchedSeconds, 140);
-  assert.equal(saved.unbound.guest.records['scope::1'].boundId, 8);
+  assert.equal(saved.unbound.guest.days.today.bindings.scope, 8);
 });
 
 test('unmatched SPA recognition sends a new hint for the next ambiguous title', async () => {
@@ -4100,6 +4112,66 @@ test('unmatched SPA recognition sends a new hint for the next ambiguous title', 
   assert.deepEqual(hints,['First','Second']);
 });
 
+test('unmatched query-only routes count activity without reusing positions across visits', async () => {
+  const {context,storage} = loadServiceWorker({});
+  context.noteSessionIdentity({ok:true,payload:{success:false}});
+  context.statusIcon = () => ({});
+  context.resolveAnimeMatch = async query => ({status:'none',query});
+  const sender = {tab:{id:12},frameId:0,documentId:'doc'};
+  const top = {topFrame:true,documentId:'doc',documentToken:'shared-document-token',topOrigin:'https://anime.example'};
+  async function visit(id) {
+    const url = top.topOrigin + '/watch?token=' + id;
+    await context.updateTabState({type:'recognition',title:'Same',url,observedAt:Date.now()},sender,{...top,documentUrl:url});
+    const state = vm.runInContext('stateByTab[12]',context);
+    assert.match(state.localSourceKey,/^visit:/);
+    return state;
+  }
+  const first = await visit('fixture-one');
+  const key = first.localSourceKey;
+  first.player = {episode:1,playbackStarted:true,playing:true,currentTime:1,duration:1200,observedAt:1000,reason:'pause'};
+  await context.queueHistoryUpdate(first,first.player,null);
+  for (let i = 1; i <= 6; i++) {
+    const previous = first.player;
+    first.player = {...previous,currentTime:1 + 10*i,observedAt:1000 + 10000*i};
+    await context.queueHistoryUpdate(first,first.player,previous);
+  }
+  const h = (await storage.local.get('watch-history'))['watch-history'];
+  assert.equal(h.unbound.guest.records[key + '::1'].resumePoint.position,61);
+  assert.equal(Object.values(h.unbound.guest.days)[0].watchedSeconds,60);
+  assert.equal(Object.values(h.unbound.guest.days)[0].episodeKeys.length,1);
+  assert.equal(JSON.stringify(h).includes('fixture-one'),false);
+  const second = await visit('fixture-two');
+  assert.notEqual(second.localSourceKey,key);
+  assert.equal(context.AniRekoActivity.resumeRecords(h,null,'Same',second.localSourceKey,'guest').length,0);
+});
+
+test('unmatched quota rejection preserves confirmed updates and retries pending observations', async () => {
+  const {context,storage} = loadServiceWorker({});
+  const local = storage.local;
+  const get = local.get, set = local.set;
+  local.get = async keys => structuredClone(await get(keys));
+  let reject = true;
+  local.set = async data => {
+    if (reject && data['watch-history']?.unbound) throw Error('QUOTA_BYTES exceeded');
+    await set(structuredClone(data));
+  };
+  await set({'watch-history':{records:{existing:{animeId:77,position:81}},days:{}}});
+  context.noteSessionIdentity({ok:true,payload:{success:false}});
+  const state = {recognition:{title:'New'},match:{status:'none'},localSourceKey:'scope',
+    player:{episode:1,playbackStarted:true,currentTime:45,duration:900,observedAt:1000,reason:'pause'}};
+  await context.queueHistoryUpdate(state,state.player,null);
+  state.match = {status:'ok',exact:true,animeId:2};
+  await context.queueHistoryUpdate(state,state.player,null);
+  const read = async () => (await get('watch-history'))['watch-history'];
+  assert.equal((await read()).records.existing.position,81);
+  assert.equal((await read()).records['new::1'].position,45);
+  assert.equal((await read()).unbound,undefined);
+  reject = false;
+  await context.checkpointLocalHistory(context.captureLocalWrite());
+  assert.equal((await read()).unbound.guest.records['scope::1'].position,45);
+  assert.equal((await read()).records.existing.position,81);
+});
+
 test('unmatched serialized quota preserves recent days and positions', () => {
   const { context } = loadServiceWorker({});
   const bucket = { records: { latest: { position: 120 } }, days: {} };
@@ -4117,7 +4189,7 @@ test('unmatched serialized quota preserves recent days and positions', () => {
 test('unmatched malformed storage does not break guest statistics or confirmed history', async () => {
   const { context, storage } = loadServiceWorker({});
   const activity = context.AniRekoActivity;
-  const h = { records: { 'legacy::1': { position: 100 } }, days: { today: { watchedSeconds: 20 } },
+  const h = { records: { 'legacy::1': { position: 100 }, 'legacy::2': null, 'legacy::3': 4, 'legacy::4': [] }, days: { today: { watchedSeconds: 20 } },
     unbound: { guest: { records: null, days: { today: { watchedSeconds: 40, episodeKeys: 7, details: {} }, bad: null } },
       'user:3': { days: null }, 'user:4': null } };
   assert.equal(activity.browserDays(h, 'guest').days.today.watchedSeconds, 60);

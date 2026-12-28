@@ -119,7 +119,7 @@
   }
 
   function resumePoint(record) {
-    if (!record) return null;
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
     if (Object.hasOwn(record, 'resumePoint')) return record.resumePoint;
     // Older builds stored one endpoint per episode.
     return record.completed || record.watchedSeconds == null || record.watchedSeconds >= 60
@@ -270,12 +270,14 @@
   function resumeRecords(history, animeId, title, sourceKey, owner) {
     const titleKey = String(title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
     const scoped = sourceKey && owner ? Object.entries(history?.unbound?.[owner]?.records || {})
-      .filter(([key, record]) => record && key.startsWith(sourceKey + '::') && (!record.boundId || record.boundId === animeId))
+      .filter(([key, record]) => record && typeof record === 'object' && !Array.isArray(record)
+        && key.startsWith(sourceKey + '::') && (!record.boundId || record.boundId === animeId))
       .map(([, record]) => record) : [];
     // Legacy title-only positions have no source proof. Keep the guest popup fallback,
     // never send them as page hints or substitute them for scoped observations.
-    if (animeId === null && sourceKey && (scoped.length || owner !== 'guest' || !title)) return scoped;
-    return scoped.concat(Object.entries(history?.records || {}).filter(([key, record]) => animeId !== null
+    if (animeId === null && sourceKey && (sourceKey.startsWith('visit:') || scoped.length || owner !== 'guest' || !title)) return scoped;
+    return scoped.concat(Object.entries(history?.records || {}).filter(([, record]) =>
+      record && typeof record === 'object' && !Array.isArray(record)).filter(([key, record]) => animeId !== null
       ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string') && Number(record.animeId) === animeId
       : key.startsWith(`${titleKey}::`) && record?.animeId == null).map(([, record]) => record));
   }
