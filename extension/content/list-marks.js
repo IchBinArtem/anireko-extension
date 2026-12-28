@@ -144,7 +144,7 @@
       style.backdropFilter].some(value => value !== 'none') || style.zoom !== '1';
   }
 
-  function pseudoClear(element, style, styles, x, y) {
+  function pseudoClear(element, style, styles, x, y, insideRankingRow = false) {
     if (!style.content || style.content === 'none' || style.content === 'normal'
       || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return true;
     if (transformed(style) || style.animationName !== 'none' || style.transitionDuration !== '0s'
@@ -155,7 +155,19 @@
       && style.backgroundColor === 'rgba(0, 0, 0, 0)'
       && [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
         .every(value => value === '0px')) return true;
-    if (glyphs > 1 || style.position !== 'absolute') return false;
+    if (glyphs > 1) return false;
+    const ink = glyphs ? 2 * pixels(style.fontSize) : 0;
+    if (insideRankingRow && style.position === 'static' && style.display === 'inline' && glyphs === 1
+      && !transformed(styles.get(element))
+      && [style.marginLeft, style.marginRight, style.marginTop, style.marginBottom].every(value => value === '0px')) {
+      // Native inline score icons use their owner's flow box. Only rule
+      // them out when the complete box and ink allowance miss the slot.
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && !intersects(x, y, {
+        left: rect.left - ink, right: rect.right + ink, top: rect.top - ink, bottom: rect.bottom + ink,
+      });
+    }
+    if (style.position !== 'absolute') return false;
 
     let anchor = element;
     for (; styles.has(anchor); anchor = anchor.parentElement) {
@@ -171,10 +183,9 @@
       if (transformed(styles.get(parent) ?? getComputedStyle(parent))) return false;
     }
     const rect = anchor.getBoundingClientRect();
-    const ink = glyphs ? 2 * pixels(style.fontSize) : 0;
     // Use both resolved insets when exposed. An unresolved opposite inset
     // contributes no estimate, and two conflicting finite estimates must both be safe.
-    const separated = (start, end, size, low, high, minimum) => {
+    const separated = (start, end, size, low, high, slotStart, slotSize) => {
       const endSize = pixels(style[size]) + (style.boxSizing === 'border-box' ? 0 :
         pixels(style['padding' + start]) + pixels(style['padding' + end])
         + pixels(style['border' + start + 'Width']) + pixels(style['border' + end + 'Width']));
@@ -183,10 +194,24 @@
       const fromEnd = high - pixels(owner['border' + end + 'Width'])
         - pixels(style[end.toLowerCase()]) - pixels(style['margin' + end]) - endSize;
       const estimates = [fromStart, fromEnd].filter(Number.isFinite);
-      return estimates.length > 0 && estimates.every(origin => origin - ink >= minimum);
+      return estimates.length > 0 && (estimates.every(origin => origin - ink >= slotStart + slotSize)
+        || Number.isFinite(endSize) && estimates.every(origin => origin + endSize + ink <= slotStart));
     };
-    return separated('Left', 'Right', 'width', rect.left, rect.right, x + WIDTH)
-      || separated('Top', 'Bottom', 'height', rect.top, rect.bottom, y + HEIGHT);
+    return separated('Left', 'Right', 'width', rect.left, rect.right, x, WIDTH)
+      || separated('Top', 'Bottom', 'height', rect.top, rect.bottom, y, HEIGHT);
+  }
+
+  function rankingSlotClear(styles, area, x, y) {
+    for (const [element, style] of styles) {
+      if (area.contains(element) || style.display === 'none') continue;
+      if (!element.contains(area) && style.visibility === 'visible' && style.opacity !== '0'
+        && (style.position !== 'static' || style.backgroundImage !== 'none' || style.backgroundColor !== 'rgba(0, 0, 0, 0)')
+        && intersects(x, y, element.getBoundingClientRect())) return false;
+      for (const pseudo of ['::before', '::after']) {
+        if (!pseudoClear(element, getComputedStyle(element, pseudo), styles, x, y, true)) return false;
+      }
+    }
+    return true;
   }
 
   function positionFor(record, view) {
@@ -198,10 +223,10 @@
     const rtl = style.direction === 'rtl';
     const bounds = title.getBoundingClientRect();
     const container = area.getBoundingClientRect();
-    const tree = document.createTreeWalker(area, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const tree = document.createTreeWalker(card, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     const occupied = [];
-    const elements = [area];
+    const elements = [card];
     let poster;
     let multipleImages = false;
     let line;
@@ -250,14 +275,20 @@
     const y = (line.top + line.bottom - HEIGHT) / 2;
     const leading = line.left - GAP - WIDTH;
     const trailing = line.right + GAP;
+    let styles;
     if (record.titlePaintable) {
       for (const x of rtl ? [trailing, leading] : [leading, trailing]) {
         if (!fits(x, y, container) || !fits(x, y, viewportBounds)
           || occupied.some(({ rect }) => intersects(x, y, rect))) continue;
-        if (clearHitPoints(x, y, title, area)) return { x, y };
+        if (!clearHitPoints(x, y, title, area)) continue;
+        if (card !== area) {
+          styles ??= new Map(elements.map(element => [element, getComputedStyle(element)]));
+          if (!rankingSlotClear(styles, area, x, y)) continue;
+        }
+        return { x, y };
       }
     }
-    if (!poster || multipleImages) return null;
+    if (!poster || multipleImages || !area.contains(poster.node)) return null;
     const { node, rect } = poster;
     record.poster = node;
     if (!node.complete || !node.naturalWidth || rect.width < 96 || rect.height < 128 || rect.height <= rect.width
@@ -273,7 +304,7 @@
     const inView = fits(x, top, viewportBounds);
     posterSlots.set(record, { x: x + window.scrollX, y: top + window.scrollY, inView });
     if (!inView || !clearHitPoints(x, top, title, area, node)) return null;
-    const styles = new Map(elements.map(element => [element, getComputedStyle(element)]));
+    styles ??= new Map(elements.map(element => [element, getComputedStyle(element)]));
     if (!posterClipsClear(node, area, x, top, styles)) return null;
     // Generated content can extend outside its host and be pointer-transparent.
     for (const [element, owner] of styles) {
@@ -430,7 +461,7 @@
     const row = title.closest('tr');
     if (row?.matches(RANKING_ROW)) {
       if (!title.matches(RANKING_TITLE) || title.closest('td.title')?.parentElement !== row
-        || !row.parentElement.matches('tbody') || !repeated(row, RANKING_ROW)) return null;
+        || !row.parentElement?.matches('tbody') || !repeated(row, RANKING_ROW)) return null;
       if (remember) candidateByContainer.set(row, title);
       return row;
     }
@@ -549,6 +580,7 @@
       if (change) {
         const [target, descendantsChanged] = change;
         changedTargets.delete(target);
+        if (!target.isConnected) continue;
         if (!invalidateAround(target)) {
           if (descendantsChanged) layoutRoots.add(target);
           const title = target.closest(TITLE);

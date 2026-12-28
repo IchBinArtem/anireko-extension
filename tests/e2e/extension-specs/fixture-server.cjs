@@ -607,6 +607,9 @@ function createListMarksFixture() {
           td{border:1px solid #aaa;vertical-align:top;padding:8px}
           td.title,td.description{width:330px}
           td > a{float:left;margin-right:8px}.detail{margin-left:58px}
+          .score{position:relative}
+          .with-score-decoration .score::before{content:"";position:absolute;left:var(--badge-x);top:var(--badge-y);
+            width:28px;height:16px;background:#d65137;pointer-events:none}
           h3{font:16px system-ui;margin:0}.icon-watch{margin-top:8px}</style>
           <table><tbody>${rows(true, true, [0, 1, 2])}</tbody></table>
           <table><tbody>${rows(false, true, [3, 4, 5])}</tbody></table>

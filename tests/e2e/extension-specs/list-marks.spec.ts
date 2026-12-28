@@ -425,6 +425,34 @@ test('only repeated catalogue ranking rows place marks, inside the title cell', 
     expect(mark.y + mark.height).toBeLessThanOrEqual(cell.y + cell.height);
   }
   expect((await marksState(page)).groups).toBe(3);
+  const first = state.marks.find(mark => mark.card === 'card-0')!;
+  const row = page.locator('#card-0');
+  await row.evaluate((node, mark) => {
+    const score = node.querySelector('.score')!.getBoundingClientRect();
+    node.style.setProperty('--badge-x', `${mark.x - score.x}px`);
+    node.style.setProperty('--badge-y', `${mark.y - score.y}px`);
+    node.classList.add('with-score-decoration');
+  }, first);
+  await expectLabel(0, null);
+  await expectLabel(1, 'Episode 12');
+  await row.evaluate(node => node.classList.remove('with-score-decoration'));
+  await expectLabel(0, 'Completed');
+
+  await row.evaluate(node => {
+    const temporary = node.cloneNode(true) as HTMLElement;
+    temporary.id = 'card-detached';
+    node.parentElement!.append(temporary);
+    temporary.querySelector('h3 a')!.classList.add('changed-before-detach');
+    temporary.remove();
+  });
+  await row.evaluate(node => {
+    const next = node.cloneNode(true) as HTMLElement;
+    next.id = 'card-9';
+    next.querySelector('h3 a')!.textContent = 'Watching Title';
+    node.after(next);
+  });
+  await expectLabel(9, 'Episode 12');
+  await markCount(page).toBe(4);
 });
 
 test('poster-only and title-only viewport edges recheck placement, motion and expiry', async ({ app }) => {
