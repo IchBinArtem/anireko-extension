@@ -4162,6 +4162,22 @@ test('unmatched provider pages resume on revisit with new tracking parameters an
   }
 });
 
+test('unmatched nested generic routes do not produce stable release keys', () => {
+  const { context } = loadServiceWorker({});
+  const origin = 'https://anime.example';
+  for (const path of ['/anime/watch?id=1', '/anime/watch?id=2', '/shows/player?episode=1',
+    '/shows/player#episode-2', '/shows/player.html', '/catalog/item/index.html?id=3']) {
+    assert.equal(context.localReleaseKey(origin + path, origin), null, path);
+  }
+  for (const [path, key] of [
+    ['/anime/watch-this/episode-2?id=1', '/anime/watch-this'],
+    ['/shows/player-one/episode-2#scene', '/shows/player-one'],
+    ['/catalog/item/watchmen?tracking=once', '/catalog/item/watchmen'],
+  ]) {
+    assert.equal(context.localReleaseKey(origin + path, origin), key, path);
+  }
+});
+
 test('unmatched query-only routes count activity without reusing positions across visits', async () => {
   const {context,storage} = loadServiceWorker({});
   context.noteSessionIdentity({ok:true,payload:{success:false}});
@@ -4170,7 +4186,7 @@ test('unmatched query-only routes count activity without reusing positions acros
   const sender = {tab:{id:12},frameId:0,documentId:'doc'};
   const top = {topFrame:true,documentId:'doc',documentToken:'shared-document-token',topOrigin:'https://anime.example'};
   async function visit(id) {
-    const url = top.topOrigin + '/watch?token=' + id;
+    const url = top.topOrigin + '/anime/watch?id=' + id;
     await context.updateTabState({type:'recognition',title:'Same',url,observedAt:Date.now()},sender,{...top,documentUrl:url});
     const state = vm.runInContext('stateByTab[12]',context);
     assert.match(state.localSourceKey,/^visit:/);

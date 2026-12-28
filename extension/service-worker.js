@@ -1897,16 +1897,20 @@ function localReleaseKey(pageUrl, origin) {
     const id = /^\/aniserials\/video\/[a-z0-9_-]+\/(\d+)-[^/]+\.html\/?$/iu.exec(url.pathname)?.[1];
     if (id) return 'aniserials:' + id;
   }
+  const genericEndpoint = /^(?:watch|player|index|anime|video)(?:\.html?)?$/iu;
   // Stable release segments only. Episode paths, query strings and fragments vary between visits.
-  const release = /^\/(?:catalog\/item|anime|titles?|release)\/[\p{L}\p{N}._-]+(?=\/|$)/iu.exec(url.pathname);
-  if (release) return release[0];
+  const release = /^\/(catalog\/item|anime|titles?|release|shows)\/([\p{L}\p{N}._-]+)(?=\/|$)/iu.exec(url.pathname);
+  if (release) {
+    if (genericEndpoint.test(release[2])) return null;
+    if (release[1].toLowerCase() !== 'shows') return release[0];
+  }
   // A generic endpoint may select a different release by query or hash. Do not
   // retain those values (even hashed) or carry its position into another visit.
   if ((url.search || url.hash) && !/^\/shows\/[a-z0-9_-]+(?:\/|$)/iu.test(url.pathname)) return null;
   const path = url.pathname.replace(/\/(?:episodes?|series|seriya|ep)[-_/]?\d+(?:\.html?)?\/?$/iu, '')
     .replace(/\/$/u, '');
   return /^\/(?:[a-z0-9_-]{1,80}\/)*[a-z0-9_-]{1,80}(?:\.html?)?$/iu.test(path)
-    && !/^\/(?:watch|player|index|anime|video)(?:\.html?)?$/iu.test(path) ? path : null;
+    && !genericEndpoint.test(path.slice(1)) ? path : null;
 }
 
 function historyTitleKey(title) {
