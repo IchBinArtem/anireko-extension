@@ -13,6 +13,7 @@ const { createListMarksFixture } = require('./fixture-server.cjs') as {
     hold: boolean;
     pending: (() => void)[];
     requests: string[];
+    sessionRequests: number;
     statistics: { pathname: string; payload: { event?: string; events?: unknown[] } }[];
   };
 };
@@ -24,8 +25,9 @@ const instrumentation = `
     const original = document.createTreeWalker.bind(document);
     let full = 0, nodes = 0;
     document.createTreeWalker = (root, ...args) => {
-      if (root === document.body) document.body.dataset.testFullWalks = String(++full);
       const walker = original(root, ...args);
+      if (root !== document.body) return walker;
+      document.body.dataset.testFullWalks = String(++full);
       const next = walker.nextNode.bind(walker);
       walker.nextNode = () => {
         const node = next();
@@ -38,7 +40,9 @@ const instrumentation = `
     chrome.runtime.sendMessage = async (...args) => {
       const reply = await send(...args);
       if (args[0]?.type === 'list-marks' && !args[0].keys.length) {
-        document.body.dataset.testMarksProbe = reply?.available ? 'available' : 'unavailable';
+        document.body.dataset.testMarksProbe = reply?.enabled ? 'enabled' : 'disabled';
+      } else if (args[0]?.type === 'list-marks') {
+        document.body.dataset.testMarksReply = reply?.available ? 'available' : 'unavailable';
       }
       return reply;
     };
@@ -115,12 +119,16 @@ test('render and layout preserve titles at 1280 and 390 pixels', async ({ app },
   const { page, worker, fixture, list, expectLabel } = app;
   const ellipsis = page.locator('#card-5 h2');
   await page.goto(list);
-  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'unavailable');
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'disabled');
   await expect(page.locator('body')).not.toHaveAttribute('data-test-full-walks', '1');
   expect(fixture.requests).toEqual([]);
-  const originalTitle = await ellipsis.evaluate(node => ({
-    height: node.getBoundingClientRect().height, text: node.textContent,
-  }));
+  const measureTitle = () => ellipsis.evaluate(node => {
+    const range = document.createRange();
+    range.selectNode(node.lastChild!);
+    const { x, y, height } = range.getBoundingClientRect();
+    return { x, y, height, titleHeight: node.getBoundingClientRect().height, text: node.textContent };
+  });
+  const originalTitle = await measureTitle();
 
   await enableMarks(worker);
   await expectLabel(0, 'Completed');
@@ -129,9 +137,7 @@ test('render and layout preserve titles at 1280 and 390 pixels', async ({ app },
   await expect(page.locator(mark)).toHaveCount(3);
   expect(await page.locator(mark).evaluateAll(nodes => nodes.map(node =>
     node.parentElement?.matches('h2') && node.parentNode?.firstChild === node))).toEqual([true, true, true]);
-  expect(await ellipsis.evaluate(node => ({
-    height: node.getBoundingClientRect().height, text: node.textContent,
-  }))).toEqual(originalTitle);
+  expect(await measureTitle()).toEqual(originalTitle);
   expect(await ellipsis.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
   expect(await publicMark(page, 1)).toEqual(await publicMark(page, 0));
   expect(await publicMark(page, 0)).toMatchObject({ text: '', width: 28, height: 16, closed: true });
@@ -145,8 +151,11 @@ test('render and layout preserve titles at 1280 and 390 pixels', async ({ app },
   expect(narrow.viewport).toBe(390);
   expect(narrow.document).toBe(390);
   expect(narrow.body).toBeLessThanOrEqual(390);
-  expect(await ellipsis.evaluate(node => node.getBoundingClientRect().height)).toBe(originalTitle.height);
+  expect(await ellipsis.evaluate(node => node.getBoundingClientRect().height)).toBe(originalTitle.titleHeight);
   await page.screenshot({ path: info.outputPath('list-marks-390.png') });
+  await page.goto(`${list}?tight=1`);
+  await expectLabel(1, 'Episode 12');
+  await expect(cardMark(page, 0)).toHaveCount(0);
 });
 
 test('list additions, removal and SPA reuse update only current cards', async ({ app }) => {
@@ -154,6 +163,12 @@ test('list additions, removal and SPA reuse update only current cards', async ({
   await enableMarks(worker);
   await page.goto(list);
   await expectLabel(0, 'Completed');
+  await page.locator('#card-0 h2').evaluate(title => {
+    for (let i = 0; i < 4; i++) title.append(document.createElement('span'));
+    const text = [...title.childNodes].find(node => node.nodeType === Node.TEXT_NODE)!;
+    text.nodeValue = 'Watching Title';
+  });
+  await expectLabel(0, 'Episode 12');
   await page.locator('#cards').evaluate(list => {
     const card = document.createElement('article');
     card.className = 'card';
@@ -167,7 +182,7 @@ test('list additions, removal and SPA reuse update only current cards', async ({
   await expect(page.locator(`#card-extra ${mark}`)).toHaveCount(1);
   await page.locator('#card-extra').evaluate(node => node.remove());
   await expect(page.locator(`#card-extra ${mark}`)).toHaveCount(0);
-  await page.locator('#card-0 h2').evaluate(title => { title.textContent = 'Watching Title'; });
+  await page.locator('#card-0 h2').scrollIntoViewIfNeeded();
   await expectLabel(0, 'Episode 12');
   await page.locator('#card-0 h2').evaluate(title => { title.textContent = 'Four Digit Title'; });
   await expectLabel(0, 'Episode 9999');
@@ -234,20 +249,18 @@ test('an unreleased marks endpoint leaves the page alone and produces no failure
   fixture.missing = true;
   await enableMarks(worker, { diagnostics: true, enabled: false });
   await page.goto(list);
-  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'unavailable');
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'disabled');
   await expect.poll(() => worker.evaluate(async () =>
     (await chrome.storage.local.get('usage-stats'))['usage-stats']?.policy?.history)).toBe(true);
   expect(fixture.statistics.some(({ payload }) => payload.event === 'launch')).toBe(true);
   const original = await page.locator('main').innerHTML();
-  await page.locator('body').evaluate(node => node.removeAttribute('data-test-marks-probe'));
   await worker.evaluate(() => chrome.storage.local.set({ 'list-marks': true }));
-  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'unavailable');
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-reply', 'unavailable');
   expect(fixture.requests).toEqual([endpoint]);
   expect(await page.locator('main').innerHTML()).toBe(original);
   await page.goto(`${list}?second=1`);
-  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'unavailable');
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-reply', 'unavailable');
   await expect(page.locator(mark)).toHaveCount(0);
-  expect(await page.locator('body').getAttribute('data-test-full-walks')).toBeNull();
   expect(await page.locator('main').innerHTML()).toBe(original);
   expect(fixture.requests).toEqual([endpoint]);
   expect(fixture.statistics.flatMap(({ payload }) => payload.events || [])).not.toContainEqual(
@@ -255,4 +268,19 @@ test('an unreleased marks endpoint leaves the page alone and produces no failure
   const queued = await worker.evaluate(async () =>
     (await chrome.storage.session.get('usage-history'))['usage-history']?.history?.events || []);
   expect(queued).not.toContainEqual(expect.objectContaining({ n: 'api_error', status: 404 }));
+});
+
+test('an irrelevant page or a disabled switch never starts account or marks traffic', async ({ app }) => {
+  const { page, worker, list, fixture } = app;
+  await enableMarks(worker);
+  await page.goto(new URL('/irrelevant.html', list).href);
+  await expect(page.locator('body')).toHaveAttribute('data-test-full-walks', '1');
+  expect(fixture.requests).toEqual([]);
+  expect(fixture.sessionRequests).toBe(0);
+  await worker.evaluate(() => chrome.storage.local.set({ 'list-marks': false }));
+  await page.goto(list);
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'disabled');
+  expect(await page.locator('body').getAttribute('data-test-full-walks')).toBeNull();
+  expect(fixture.requests).toEqual([]);
+  expect(fixture.sessionRequests).toBe(0);
 });

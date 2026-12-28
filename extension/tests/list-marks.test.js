@@ -14,7 +14,7 @@ const payload = { version: 1, user_id: 18, truncated: false, items: [completed, 
 test('shared key contract preserves years and seasons and strips only bracketed progress from page titles', () => {
   for (const { title, key } of vectors) assert.equal(marks.keyFor(title), key);
   assert.deepEqual(marks.titleKeys('Имя [ТВ-2] [1-14 из 24] / Some Title (2011)'), [
-    'имя тв 2 some title 2011', 'имя тв 2', 'some title 2011',
+    'имя тв 2', 'some title 2011',
   ]);
   assert.equal(marks.keyFor('x!'), '');
 });
@@ -26,6 +26,8 @@ test('unambiguous exact aliases converge, unknown episodes and collisions do not
   assert.equal(find('Other Title').episode, 12);
   assert.equal(find('Some Title II'), null);
   assert.equal(find('Some Title / Other Title'), null);
+  assert.equal(find('Some Title / Unlisted Alias'), null);
+  assert.equal(find('Some Title / x'), null);
   assert.equal(find('Unknown Episode'), null);
   assert.equal(find('Some Title / Unknown Episode'), null);
   assert.equal(marks.buildIndex(payload, 19), null);

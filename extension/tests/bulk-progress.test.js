@@ -18,19 +18,24 @@ function storage(seed = {}) {
 function worker(local = storage(), session = storage()) {
   Object.assign(local.data, { 'privacy-consent': { version: 1, acceptedAt: Date.now() },
     'auto-mark': true, 'sync-account': { id: 1 } });
-  const chrome = { runtime: { id: 'id', onMessage: { addListener() {} } }, storage: { local, session },
+  const chrome = { runtime: { id: 'id', onMessage: { addListener() {} } },
+    storage: { local, session, onChanged: { addListener(fn) { local.changed = fn; } } },
     tabs: { onRemoved: { addListener() {} }, query: async () => [] }, action: {} };
   const context = vm.createContext({ chrome, console, crypto: require('node:crypto').webcrypto, URL, URLSearchParams,
     TextEncoder, AbortSignal, setTimeout, fetch: async () => { throw Error('unexpected fetch'); } });
   context.importScripts = (...files) => files.forEach(file => {
     if (file === 'lib/api-client.js') context.AniRekoApiClient = { create: () => ({ request: (...args) => {
-      if (args[0] === 'session-info') { context.sessionRequests++; return Promise.resolve({ ok: true, payload: { success: true, user: { id: 1 } } }); }
+      if (args[0] === 'session-info') {
+        context.sessionRequests++;
+        return Promise.resolve({ ok: true, payload: { success: true, user: { id: context.userId } } });
+      }
       return context.fixtureRequest(...args);
     } }) };
     else vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context);
   });
   vm.runInContext(fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8'), context);
   context.sessionRequests = 0;
+  context.userId = 1;
   return context;
 }
 const message = { type: 'popup-progress-all', expectedUserId: 1, purpose: 'activity' };
@@ -47,13 +52,15 @@ test('list mark requests coalesce and serve only the requested, drawable result'
       { anime_id: 2, status: 'watching', episode: null, keys: ['unknown episode'] },
     ] } };
   };
+  assert.equal((await context.listMarksReply([])).enabled, true);
+  assert.equal(context.sessionRequests + calls, 0);
   const replies = await Promise.all([
-    context.listMarksReply([]),
+    context.listMarksReply([['unlisted']]),
     context.listMarksReply([['completed title'], ['completed title', 'unknown episode'], ['unlisted']]),
   ]);
   assert.equal(calls, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(replies.map(reply => reply.matches))),
-    [[], [{ status: 'completed', episode: null }, null, null]]);
+    [[null], [{ status: 'completed', episode: null }, null, null]]);
 });
 
 test('missing list marks endpoint stays quiet across worker restart and switch changes', async () => {
@@ -61,14 +68,83 @@ test('missing list marks endpoint stays quiet across worker restart and switch c
   const context = worker(storage(), session);
   let calls = 0;
   context.fixtureRequest = async () => { calls++; return { ok: false, status: 404 }; };
-  assert.equal((await context.listMarksReply([])).available, false);
+  const candidate = [['some title']];
+  assert.equal((await context.listMarksReply(candidate)).available, false);
   assert.ok(session.data['list-marks-missing-v1'] > Date.now() + 23 * 3600_000);
   const restarted = worker(storage(), session);
   restarted.fixtureRequest = context.fixtureRequest;
-  assert.equal((await restarted.listMarksReply([])).available, false);
+  assert.equal((await restarted.listMarksReply(candidate)).available, false);
   restarted.clearListMarks();
-  assert.equal((await restarted.listMarksReply([])).available, false);
+  assert.equal((await restarted.listMarksReply(candidate)).available, false);
   assert.equal(calls, 1);
+  assert.equal(restarted.sessionRequests, 0);
+  restarted.nowAfter404 = session.data['list-marks-missing-v1'] + 1;
+  vm.runInContext('Date.now = () => nowAfter404', restarted);
+  restarted.fixtureRequest = async () => {
+    calls++;
+    return { ok: true, status: 200, payload: { version: 1, user_id: 1, truncated: false, items: [] } };
+  };
+  assert.equal((await restarted.listMarksReply(candidate)).available, true);
+  assert.equal(calls, 2);
+});
+
+test('marks denial only clears marks, preserving the restored account for an authoritative history 401', async () => {
+  const snapshot = { fetchedAt: Date.now(), user: { id: 1, name: 'User' } };
+  const session = storage({ 'popup-session-info-v1': snapshot });
+  const context = worker(storage(), session);
+  context.fixtureRequest = async action => {
+    assert.equal(action, 'list-marks');
+    return { ok: false, status: 401 };
+  };
+  assert.equal((await context.listMarksReply([['some title']])).available, false);
+  assert.deepEqual(session.data['popup-session-info-v1'], snapshot);
+  assert.equal(context.sessionRequests, 0);
+});
+
+test('only the latest generation can publish after delayed A/B/C/B requests', async () => {
+  const local = storage();
+  const session = storage();
+  const context = worker(local, session);
+  let entered, release;
+  const dispatched = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  const owners = [];
+  context.fixtureRequest = async (action, { expectedUserId }) => {
+    assert.equal(action, 'list-marks');
+    owners.push(expectedUserId);
+    if (expectedUserId === 1) { entered(); await held; }
+    return { ok: true, status: 200, payload: { version: 1, user_id: expectedUserId, truncated: false, items: [
+      { anime_id: expectedUserId, status: 'watching', episode: expectedUserId, keys: ['some title'] },
+    ] } };
+  };
+  const request = () => context.listMarksReply([['some title']]);
+  const a = request();
+  await dispatched;
+  function switchTo(id) {
+    const oldValue = local.data['sync-account'];
+    local.data['sync-account'] = { id };
+    context.userId = id;
+    context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id } } });
+    local.changed({ 'sync-account': { oldValue, newValue: { id } } }, 'local');
+    return request();
+  }
+  const b = switchTo(2), c = switchTo(3), latest = switchTo(2);
+  release();
+  for (const result of await Promise.all([a, b, c])) assert.equal(result.available, false);
+  assert.equal((await latest).matches[0].episode, 2);
+  assert.deepEqual(owners, [1, 2]);
+  assert.equal(session.data['list-marks-cache-v1'].userId, 2);
+});
+
+test('persisted opt-out blocks marks and session traffic even with candidate keys', async () => {
+  const session = storage();
+  const local = storage({ 'list-marks': false });
+  for (const context of [worker(local, session), worker(local, session)]) {
+    context.fixtureRequest = async () => assert.fail('Unexpected marks request');
+    assert.equal((await context.listMarksReply([])).enabled, false);
+    assert.equal((await context.listMarksReply([['some title']])).available, false);
+    assert.equal(context.sessionRequests, 0);
+  }
 });
 test('coalesces concurrent callers and records admission before dispatch', async () => {
   const local = storage(), context = worker(local);

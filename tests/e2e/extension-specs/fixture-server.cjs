@@ -540,7 +540,7 @@ function listMarksResponse(user, expected, missing = false) {
 }
 
 function createListMarksFixture() {
-  const fixture = { user: 18, missing: false, hold: false, pending: [],
+  const fixture = { user: 18, missing: false, hold: false, pending: [], sessionRequests: 0,
     requests: [], statistics: [] };
   fixture.server = http.createServer((request, response) => {
     const pathname = request.url.split('?')[0];
@@ -549,6 +549,7 @@ function createListMarksFixture() {
       response.end(payload === null ? '' : JSON.stringify(payload));
     };
     if (pathname === '/api/auth/session-info.php') {
+      fixture.sessionRequests++;
       json(fixture.user ? 200 : 401, fixture.user ? { success: true, user: { id: fixture.user, name: 'TestUser' } } : {});
       return;
     }
@@ -571,20 +572,28 @@ function createListMarksFixture() {
       else send();
       return;
     }
+    if (pathname === '/irrelevant.html') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end('<!doctype html><title>Single title</title><main><h1>Completed Title</h1><h2>Only one heading</h2></main>');
+      return;
+    }
     if (pathname === '/list-marks.html') {
       const titles = [
         '<h2>Completed Title</h2>', '<h2>Watching Title [1-14 из 24]</h2>', '<h2>Unknown Episode</h2>',
-        '<h2>Homonym</h2>', '<h2>Completed Title / Watching Title</h2>',
+        '<h2>Completed Title / Unlisted Alias</h2>', '<h2>Completed Title / Watching Title</h2>',
         '<h2 title="Completed Title">Completed Ti…</h2>', '<h2>Other Account Title</h2>',
         '<h2>Historic Title (2011)</h2><time>2020</time>', '<h2>Title [ТВ-2]</h2><span>ТВ-1</span>',
       ];
+      if (new URL(request.url, 'http://localhost').searchParams.has('tight')) {
+        titles[0] = '<h2 style="padding-inline-start:0">Completed Title</h2>';
+      }
       const large = new URL(request.url, 'http://localhost').searchParams.has('large');
       if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       response.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Anime list</title>
         <style>body {font:16px system-ui} #cards {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-        .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0}
-        h2[title] {width:115px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0;padding-inline-start:34px}
+        h2[title] {width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
         @media(max-width:600px) {#cards {grid-template-columns:minmax(0,1fr)}}</style>
         <nav><a>Completed Title</a></nav><main><h1>Completed Title</h1>
         <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>

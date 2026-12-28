@@ -6,12 +6,14 @@
   const EXCLUDED = 'nav,header,footer,form,h1,textarea,input,[contenteditable]:not([contenteditable="false"]),'
     + '[role="navigation"],[role="banner"],[role="contentinfo"],[role="form"],[role="textbox"],'
     + '.comments,.comment,#comments,[class*="comment-"],[class*="-comment"]';
-  const MARK = '[data-anireko-list-mark]';
   const records = new Map();
   const dirty = new Set();
   const near = new Set();
   const removed = new Set();
   const roots = new Set();
+  const changedTargets = new Set();
+  const ownMarks = new WeakSet();
+  const ready = new Map();
   const candidateByContainer = new WeakMap();
   let walk;
   let observer;
@@ -24,15 +26,28 @@
   let epoch = 0;
   let route = location.href;
   let snapshot;
+  let retryAt = 0;
 
-  function drawMark(title, mark) {
+  function drawMark(title, card, mark) {
+    const style = getComputedStyle(title);
+    const rtl = style.direction === 'rtl';
+    const bounds = title.getBoundingClientRect();
+    const container = card.getBoundingClientRect();
+    // Use only existing space in the card. A mark must not displace the
+    // title, obscure a neighboring card, or get clipped by an ellipsis box.
+    const inset = parseFloat(rtl ? style.paddingRight : style.paddingLeft) || 0;
+    const gap = style.overflowX === 'visible'
+      ? (rtl ? container.right - bounds.right : bounds.left - container.left) + inset : inset;
+    if (gap < 34 || bounds.height < 16) return null;
     const completed = mark.status === 'completed';
     const host = document.createElement('span');
+    ownMarks.add(host);
     host.setAttribute('data-anireko-list-mark', '');
     const ru = chrome.i18n.getUILanguage().startsWith('ru');
     // The page can measure the host, so its box is the same for every state.
-    host.style.cssText = 'all:initial!important;display:inline-block!important;width:28px!important;'
-      + 'height:16px!important;margin-inline-end:6px!important;vertical-align:middle!important;pointer-events:none!important';
+    host.style.cssText = 'all:initial!important;position:absolute!important;display:block!important;width:28px!important;'
+      + 'height:16px!important;pointer-events:none!important;'
+      + `transform:translateX(${rtl ? 34 : -34}px)!important`;
     const label = document.createElement('span');
     label.setAttribute('role', 'img');
     label.setAttribute('aria-label', completed ? (ru ? 'Просмотрено' : 'Completed')
@@ -74,7 +89,11 @@
 
   function cardFor(title, remember = false) {
     if (!title.matches(TITLE) || title.closest(EXCLUDED)
-      || title.querySelector(TITLE) || title.children.length > 4) return null;
+      || title.children.length - Number(ownMarks.has(title.firstElementChild)) > 4) return null;
+    const descendants = document.createTreeWalker(title, NodeFilter.SHOW_ELEMENT);
+    for (let child = descendants.nextNode(), count = 0; child; child = descendants.nextNode()) {
+      if (++count > 32 || child.matches(TITLE)) return null;
+    }
     for (let card = title, depth = 0; card && depth < 6; card = card.parentElement, depth++) {
       if (card.matches('main,body,html,h1')) return null;
       // A card is a repeated container or a link, rather than repeated fields
@@ -87,16 +106,28 @@
   }
 
   function titleText(title) {
-    const text = title.textContent.replace(/\s+/gu, ' ').trim();
+    const text = boundedText(title, null, 360).replace(/\s+/gu, ' ').trim();
     if (!/(?:…|\.{3})$/u.test(text)) return text;
-    const full = title.getAttribute('title')?.replace(/\s+/gu, ' ').trim();
+    const full = title.getAttribute('title')?.slice(0, 361).replace(/\s+/gu, ' ').trim();
     const prefix = text.replace(/(?:…|\.{3})$/u, '').trimEnd();
     return prefix.length >= 3 && full?.startsWith(prefix) && full.length > text.length ? full : '';
   }
 
+  function boundedText(root, excluded, limit) {
+    const nodes = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: node => node === excluded ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    let value = '';
+    for (let node = nodes.nextNode(), count = 0; node && value.length <= limit; node = nodes.nextNode()) {
+      if (count++ >= 64) return value + '…';
+      if (node.nodeType === Node.TEXT_NODE) value += node.data.slice(0, limit + 1 - value.length);
+    }
+    return value;
+  }
+
   function contradictsTitle(title, card, raw) {
     // Ignore the title itself. Read the card only when it is near the viewport.
-    const rest = card === title ? '' : card.textContent.replace(title.textContent, ' ').slice(0, 1000);
+    const rest = card === title ? '' : boundedText(card, title, 1000);
     const years = text => [...text.matchAll(/\b(?:19|20)\d{2}\b/gu)].map(match => match[0]);
     const seasons = text => [...text.matchAll(/(?:сезон|season|тв|tv)\s*[-:#]?\s*(\d+)|(\d+)(?:st|nd|rd|th)?\s*(?:сезон|season)/giu)]
       .map(match => Number(match[1] || match[2]));
@@ -126,6 +157,7 @@
     records.delete(record.card);
     dirty.delete(record);
     near.delete(record);
+    ready.delete(record);
     viewport.unobserve(record.card);
   }
 
@@ -144,11 +176,7 @@
     for (let node = element, depth = 0; node && depth < 8; node = node.parentElement, depth++) {
       const record = records.get(node);
       if (!record) continue;
-      const candidate = readCandidate(record);
-      if (record.raw === (candidate?.raw ?? null)) return;
-      record.raw = candidate?.raw ?? null;
       record.revision++;
-      erase(record);
       if (near.has(record)) dirty.add(record);
       return;
     }
@@ -164,6 +192,27 @@
     if (changeRoute() || !active) return;
     const deadline = performance.now() + 5;
     for (let count = 0; count < 200 && performance.now() < deadline; count++) {
+      const target = changedTargets.values().next().value;
+      if (target) {
+        changedTargets.delete(target);
+        invalidateAround(target);
+        const title = target.closest(TITLE);
+        if (title) register(title);
+        continue;
+      }
+      const result = ready.values().next().value;
+      if (result) {
+        const { record, mark, raw, revision } = result;
+        ready.delete(record);
+        if (records.get(record.card) !== record || record.revision !== revision || !near.has(record)
+          || readCandidate(record)?.raw !== raw) continue;
+        if (!mark) erase(record);
+        else if (!record.host && markCount < 500) {
+          record.host = drawMark(record.title, record.card, mark);
+          if (record.host) markCount++;
+        }
+        continue;
+      }
       if (!walk) {
         const queue = removed.size ? removed : roots;
         const root = queue.values().next().value;
@@ -177,12 +226,22 @@
       if (walk.removing) {
         const record = records.get(node);
         if (record && !node.isConnected) forget(record);
-      } else if (node.isConnected) register(node);
+      } else if (node.isConnected) {
+        register(node);
+        if (node === walk.root) {
+          for (const sibling of [node.previousElementSibling, node.previousElementSibling?.previousElementSibling,
+            node.nextElementSibling, node.nextElementSibling?.nextElementSibling]) {
+            const title = candidateByContainer.get(sibling);
+            if (title?.isConnected) register(title);
+          }
+        }
+      }
       walk.current = walk.nodes.nextNode();
       if (!walk.current) walk = null;
     }
-    if (!pending && dirty.size) void matchVisible();
-    if (walk || roots.size || removed.size || (!pending && dirty.size)) schedule();
+    if (!pending && dirty.size && Date.now() >= retryAt) void matchVisible();
+    if (walk || roots.size || removed.size || changedTargets.size || ready.size
+      || (!pending && dirty.size && Date.now() >= retryAt)) schedule();
   }
 
   async function matchVisible() {
@@ -190,66 +249,61 @@
     let keyCount = 0;
     const deadline = performance.now() + 5;
     for (const record of dirty) {
-      if (performance.now() >= deadline || candidates.length >= 24 || markCount >= 500) break;
+      if (performance.now() >= deadline || candidates.length >= 24) break;
       const candidate = readCandidate(record);
       if (candidate && keyCount + candidate.keys.length > MAX_KEYS) break;
       dirty.delete(record);
+      if (record.raw !== (candidate?.raw ?? null) || (record.host && record.host.parentNode !== record.title)) {
+        erase(record);
+      }
       record.raw = candidate?.raw ?? null;
       if (!candidate) continue;
       keyCount += candidate.keys.length;
       candidates.push({ record, candidate, revision: record.revision });
     }
-    if (markCount >= 500) dirty.clear();
     if (!candidates.length) return;
     const captured = epoch;
     pending = true;
     const reply = await query(candidates.map(({ candidate }) => candidate.keys));
     if (captured !== epoch || changeRoute()) return;
     pending = false;
-    if (!reply?.available) { stop(); return; }
-    if (snapshot !== reply.snapshot) {
-      stop();
-      snapshot = reply.snapshot;
-      start();
-      probeTimer = setTimeout(probe, 60_000);
+    if (!reply?.available) {
+      ready.clear();
+      for (const record of near) { erase(record); dirty.add(record); }
+      retryAt = reply?.retryAt || Date.now() + 60_000;
+      refreshVisible(retryAt - Date.now());
       return;
     }
-    for (const [i, { record, candidate, revision }] of candidates.entries()) {
-      if (markCount >= 500) break;
-      const mark = reply.matches[i];
-      if (mark && records.get(record.card) === record && !record.host && record.revision === revision
-        && near.has(record) && readCandidate(record)?.raw === candidate.raw) {
-        record.host = drawMark(record.title, mark);
-        markCount++;
-      }
+    if (snapshot !== undefined && snapshot !== reply.snapshot) {
+      ready.clear();
+      for (const record of near) { erase(record); dirty.add(record); }
     }
-    if (dirty.size) schedule();
+    snapshot = reply.snapshot;
+    for (const [i, { record, candidate, revision }] of candidates.entries()) {
+      ready.set(record, { record, raw: candidate.raw, revision, mark: reply.matches[i] });
+    }
+    refreshVisible(60_000);
+    schedule();
   }
 
   function changed(mutations) {
     if (changeRoute()) return;
     for (const mutation of mutations) {
       const target = mutation.target.nodeType === Node.ELEMENT_NODE ? mutation.target : mutation.target.parentElement;
-      const added = [...mutation.addedNodes].filter(node => !node.matches?.(MARK));
-      const gone = [...mutation.removedNodes].filter(node => !node.matches?.(MARK));
-      if (mutation.type === 'childList' && !added.length && !gone.length) continue;
-      invalidateAround(target);
-      const title = target?.closest(TITLE);
-      if (title && !title.closest(EXCLUDED)) register(title);
-      for (const node of added) if (node.nodeType === Node.ELEMENT_NODE) roots.add(node);
-      for (const node of gone) if (node.nodeType === Node.ELEMENT_NODE && records.size) removed.add(node);
-      for (const node of added) {
-        if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        // A third sibling can qualify an already visited title without walking
-        // the neighboring subtree again.
-        for (const sibling of [node.previousElementSibling, node.previousElementSibling?.previousElementSibling,
-          node.nextElementSibling, node.nextElementSibling?.nextElementSibling]) {
-          const candidate = candidateByContainer.get(sibling);
-          if (candidate?.isConnected) register(candidate);
-        }
+      let changed = mutation.type !== 'childList';
+      for (const node of mutation.addedNodes) {
+        if (ownMarks.has(node)) continue;
+        changed = true;
+        if (node.nodeType === Node.ELEMENT_NODE) roots.add(node);
       }
+      for (const node of mutation.removedNodes) {
+        if (ownMarks.has(node)) continue;
+        changed = true;
+        if (node.nodeType === Node.ELEMENT_NODE && records.size) removed.add(node);
+      }
+      if (changed && target) changedTargets.add(target);
     }
-    if (roots.size || removed.size || dirty.size) schedule();
+    if (roots.size || removed.size || changedTargets.size) schedule();
   }
 
   function start() {
@@ -265,6 +319,7 @@
         } else {
           near.delete(record);
           dirty.delete(record);
+          erase(record);
         }
       }
       if (dirty.size) schedule();
@@ -279,9 +334,11 @@
   function stop() {
     epoch++;
     active = pending = false;
-    snapshot = null;
+    snapshot = undefined;
+    retryAt = 0;
     clearTimeout(scanTimer);
     clearTimeout(probeTimer);
+    probeTimer = null;
     scanTimer = null;
     walk = null;
     observer?.disconnect();
@@ -292,6 +349,8 @@
     near.clear();
     removed.clear();
     roots.clear();
+    changedTargets.clear();
+    ready.clear();
   }
 
   function changeRoute() {
@@ -309,27 +368,42 @@
 
   async function probe() {
     clearTimeout(probeTimer);
+    probeTimer = null;
     if (document.visibilityState === 'hidden' && !active) return;
     const captured = epoch;
     const reply = await query([]);
     if (captured !== epoch || changeRoute()) return;
-    if (!reply?.available) { stop(); return; }
-    if (snapshot !== null && snapshot !== undefined && snapshot !== reply.snapshot) stop();
-    snapshot = reply.snapshot;
-    start();
-    probeTimer = setTimeout(probe, 60_000);
+    if (reply?.enabled) start();
+    else stop();
+  }
+
+  function refreshVisible(delay) {
+    if (probeTimer) return;
+    probeTimer = setTimeout(() => {
+      probeTimer = null;
+      if (document.hidden) return;
+      if (Date.now() < retryAt) { refreshVisible(retryAt - Date.now()); return; }
+      for (const record of near) dirty.add(record);
+      if (dirty.size) schedule();
+    }, Math.max(0, delay));
   }
 
   chrome.runtime.onMessage.addListener(message => {
     if (message?.type !== 'anireko-list-marks-reset') return;
     stop();
-    if (message.refresh) probeTimer = setTimeout(probe, 75);
+    if (message.refresh || message.retryAt) {
+      probeTimer = setTimeout(probe, message.retryAt ? Math.max(75, message.retryAt - Date.now()) : 75);
+    }
   });
   window.navigation?.addEventListener('currententrychange', changeRoute);
   window.addEventListener('popstate', changeRoute);
   window.addEventListener('hashchange', changeRoute);
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', event => { if (event.persisted) void probe(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) void probe(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (!active) void probe();
+    else refreshVisible(0);
+  });
   void probe();
 })();

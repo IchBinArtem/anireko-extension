@@ -3755,13 +3755,13 @@ let listMarksSnapshot;
 let listMarksFlight;
 let listMarksMissingUntil;
 
-function clearListMarks(refresh = true) {
+function clearListMarks(refresh = true, retryAt) {
   const generation = ++listMarksGeneration;
   listMarksSnapshot = null;
   chrome.storage.session.remove(LIST_MARKS_CACHE_KEY).catch(() => {});
   chrome.tabs.query({}).then(tabs => {
     if (generation !== listMarksGeneration) return;
-    for (const tab of tabs) chrome.tabs.sendMessage(tab.id, { type: 'anireko-list-marks-reset', refresh },
+    for (const tab of tabs) chrome.tabs.sendMessage(tab.id, { type: 'anireko-list-marks-reset', refresh, retryAt },
       { frameId: 0 }).catch(() => {});
   }).catch(() => {});
 }
@@ -3782,49 +3782,56 @@ chrome.storage.onChanged?.addListener((changes, area) => {
   }
 });
 
-async function listMarksPreference(binding) {
-  const stored = await chrome.storage.local.get(AniRekoListMarks.PREF_KEY);
+async function listMarksEnabled(binding) {
+  const { PREF_KEY, DEFAULT_ENABLED } = AniRekoListMarks;
+  const stored = await chrome.storage.local.get([PREF_KEY, PRIVACY_CONSENT_KEY, 'auto-mark', SYNC_ACCOUNT_KEY]);
   requireLocalWrite(binding);
-  return (stored[AniRekoListMarks.PREF_KEY] ?? AniRekoListMarks.DEFAULT_ENABLED) === true;
+  const consent = stored[PRIVACY_CONSENT_KEY];
+  return (stored[PREF_KEY] ?? DEFAULT_ENABLED) === true && stored['auto-mark'] === true
+    && consent?.version === PRIVACY_CONSENT_VERSION && Number.isFinite(consent.acceptedAt)
+    && !Object.hasOwn(consent, 'declinedAt') && Number.isSafeInteger(stored[SYNC_ACCOUNT_KEY]?.id)
+    && stored[SYNC_ACCOUNT_KEY].id > 0;
 }
 
 async function loadListMarks(binding, generation) {
   const current = () => localWriteCurrent(binding) && generation === listMarksGeneration;
-  if (!await listMarksPreference(binding)) return null;
+  if (!await listMarksEnabled(binding) || !current()) return null;
+  if (listMarksMissingUntil === undefined) {
+    const stored = await chrome.storage.session.get(LIST_MARKS_MISSING_KEY);
+    if (!current()) return null;
+    listMarksMissingUntil = stored[LIST_MARKS_MISSING_KEY] || 0;
+  }
+  if (Date.now() < listMarksMissingUntil) return { retryAt: listMarksMissingUntil };
   const account = await activeSyncAccount(binding);
   if (!account || !current()) return null;
   const userId = account.userId;
   const now = Date.now();
-  if (listMarksSnapshot === undefined || listMarksMissingUntil === undefined) {
-    const stored = await chrome.storage.session.get([LIST_MARKS_CACHE_KEY, LIST_MARKS_MISSING_KEY]);
+  if (listMarksSnapshot === undefined) {
+    const stored = await chrome.storage.session.get(LIST_MARKS_CACHE_KEY);
     if (!current()) return null;
-    listMarksMissingUntil ??= stored[LIST_MARKS_MISSING_KEY] || 0;
-    if (listMarksSnapshot === undefined) {
-      const saved = stored[LIST_MARKS_CACHE_KEY];
-      listMarksSnapshot = saved?.userId === userId ? {
-        ...saved, index: AniRekoListMarks.buildIndex(saved.payload, userId),
-      } : null;
-    }
+    const saved = stored[LIST_MARKS_CACHE_KEY];
+    listMarksSnapshot = saved?.userId === userId ? {
+      ...saved, index: AniRekoListMarks.buildIndex(saved.payload, userId),
+    } : null;
   }
-  if (now < listMarksMissingUntil) return null;
   const old = listMarksSnapshot?.userId === userId ? listMarksSnapshot : null;
-  if (old?.index && now >= old.fetchedAt && now - old.fetchedAt < LIST_MARKS_TTL_MS) return old.index;
-  if (now < (old?.retryAt || 0)) return null;
+  if (old?.index && now >= old.fetchedAt && now - old.fetchedAt < LIST_MARKS_TTL_MS) return old;
+  if (now < (old?.retryAt || 0)) return old;
 
   const response = await apiClient.request('list-marks', { expectedUserId: userId })
     .catch(() => ({ ok: false, status: 503 }));
-  if (!current() || !await listMarksPreference(binding) || !await bulkAccountCurrent(userId, binding)
+  if (!current() || !await listMarksEnabled(binding) || !await bulkAccountCurrent(userId, binding)
     || !current()) return null;
   if ([401, 409].includes(response.status)) {
-    sessionInfoExpiresAt = 0;
-    clearListMarks(false);
-    await removeSession(binding, POPUP_SESSION_KEY).catch(() => {});
+    // A marks denial invalidates only this projection. The shared account
+    // check and the history endpoint own the popup session's lifecycle.
+    clearListMarks(false, Date.now() + SESSION_INFO_TTL_MS);
     return null;
   }
   if (response.status === 404) {
     listMarksMissingUntil = Date.now() + 24 * 3600_000;
     await setSession(binding, { [LIST_MARKS_MISSING_KEY]: listMarksMissingUntil }).catch(() => {});
-    return null;
+    return { retryAt: listMarksMissingUntil };
   }
   const index = response.ok ? AniRekoListMarks.buildIndex(response.payload, userId) : null;
   const fetchedAt = Date.now();
@@ -3834,12 +3841,15 @@ async function loadListMarks(binding, generation) {
   };
   listMarksSnapshot = { ...saved, index };
   await setSession(binding, { [LIST_MARKS_CACHE_KEY]: saved }).catch(() => {});
-  return current() ? index : null;
+  return current() ? listMarksSnapshot : null;
 }
 
 async function listMarksReply(groups) {
   const binding = captureLocalWrite();
   const generation = listMarksGeneration;
+  // A document can check the local switch before scanning. Only candidate
+  // groups can start a session check or request marks.
+  if (!groups.length) return { enabled: await listMarksEnabled(binding) && generation === listMarksGeneration };
   if (listMarksFlight && listMarksFlight.generation !== generation) await listMarksFlight.promise.catch(() => {});
   if (!localWriteCurrent(binding) || generation !== listMarksGeneration) return { available: false };
   if (!listMarksFlight) {
@@ -3847,10 +3857,11 @@ async function listMarksReply(groups) {
     listMarksFlight = reservation;
     reservation.promise = loadListMarks(binding, generation).finally(() => { listMarksFlight = null; });
   }
-  const index = await listMarksFlight.promise;
-  if (!index || !localWriteCurrent(binding) || generation !== listMarksGeneration) return { available: false };
-  const matches = groups.map(keys => AniRekoListMarks.resolveMark(keys, index));
-  return { available: true, snapshot: listMarksSnapshot.fetchedAt, matches };
+  const result = await listMarksFlight.promise;
+  if (!result || !localWriteCurrent(binding) || generation !== listMarksGeneration) return { available: false };
+  if (!result.index) return { available: false, retryAt: result.retryAt };
+  const matches = groups.map(keys => AniRekoListMarks.resolveMark(keys, result.index));
+  return { available: true, snapshot: result.fetchedAt, matches };
 }
 
 function captureProgressEvent(state, liveState = state) {

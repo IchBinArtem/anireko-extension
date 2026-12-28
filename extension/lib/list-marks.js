@@ -12,8 +12,8 @@
 
   function titleKeys(title) {
     const clean = title.normalize('NFKC').replace(/\[\s*\d+\s*[-–]\s*\d+\s+(?:из|of)\s+\d+\s*\]/giu, '');
-    return [...new Set([clean, ...clean.split(/\s+\/\s+/u)].map(keyFor)
-      .filter(key => key && key.length <= MAX_KEY_LENGTH))];
+    const parts = clean.trim().split(/\s+\/\s+/u).map(keyFor);
+    return parts.every(key => key && key.length <= MAX_KEY_LENGTH) ? [...new Set(parts)] : [];
   }
 
   function validKey(key) {
@@ -43,8 +43,8 @@
   }
 
   function resolveMark(keys, index) {
-    const found = keys.map(key => index.get(key)).filter(Boolean);
-    if (!found.length || found.some(mark => mark.animeId !== found[0].animeId)) return null;
+    const found = keys.map(key => index.get(key));
+    if (!found.length || !found[0] || found.some(mark => mark?.animeId !== found[0].animeId)) return null;
     const { status, episode } = found[0];
     return status === 'completed' || episode !== null ? { status, episode } : null;
   }
