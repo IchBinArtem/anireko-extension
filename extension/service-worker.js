@@ -3811,13 +3811,14 @@ async function loadListMarks(binding, generation) {
     if (!current()) return null;
     const saved = stored[LIST_MARKS_CACHE_KEY];
     listMarksSnapshot = saved?.userId === userId ? {
-      ...saved, index: AniRekoListMarks.buildIndex(saved.payload, userId),
+      ...saved, index: listMarksWindowCurrent(saved) ? AniRekoListMarks.buildIndex(saved.payload, userId) : null,
     } : null;
   }
   const old = listMarksSnapshot?.userId === userId ? listMarksSnapshot : null;
-  if (old?.index && now >= old.fetchedAt && now - old.fetchedAt < LIST_MARKS_TTL_MS) return old;
+  if (old?.index && listMarksWindowCurrent(old)) return old;
   if (now < (old?.retryAt || 0)) return old;
 
+  const startedAt = Date.now();
   const response = await apiClient.request('list-marks', { expectedUserId: userId })
     .catch(() => ({ ok: false, status: 503 }));
   if (!current() || !await listMarksEnabled(binding) || !await bulkAccountCurrent(userId, binding)
@@ -3833,15 +3834,24 @@ async function loadListMarks(binding, generation) {
     await setSession(binding, { [LIST_MARKS_MISSING_KEY]: listMarksMissingUntil }).catch(() => {});
     return { retryAt: listMarksMissingUntil };
   }
-  const index = response.ok ? AniRekoListMarks.buildIndex(response.payload, userId) : null;
-  const fetchedAt = Date.now();
-  const saved = index ? { userId, payload: response.payload, fetchedAt } : {
-    userId, retryAt: fetchedAt + Math.max(BULK_FAILURE_BACKOFF_MS,
+  const finishedAt = Date.now();
+  const expiresAt = startedAt + LIST_MARKS_TTL_MS;
+  const index = response.ok && finishedAt >= startedAt && finishedAt < expiresAt
+    ? AniRekoListMarks.buildIndex(response.payload, userId) : null;
+  const saved = index ? { userId, payload: response.payload, startedAt, expiresAt } : {
+    userId, retryAt: finishedAt + Math.max(BULK_FAILURE_BACKOFF_MS,
       Math.min(BULK_MAX_RETRY_MS, response.retryAfterMs || 0)),
   };
   listMarksSnapshot = { ...saved, index };
   await setSession(binding, { [LIST_MARKS_CACHE_KEY]: saved }).catch(() => {});
   return current() ? listMarksSnapshot : null;
+}
+
+function listMarksWindowCurrent(result) {
+  const now = Date.now();
+  return Number.isSafeInteger(result.startedAt)
+    && result.expiresAt === result.startedAt + LIST_MARKS_TTL_MS
+    && now >= result.startedAt && now < result.expiresAt;
 }
 
 async function listMarksReply(groups) {
@@ -3859,9 +3869,9 @@ async function listMarksReply(groups) {
   }
   const result = await listMarksFlight.promise;
   if (!result || !localWriteCurrent(binding) || generation !== listMarksGeneration) return { available: false };
-  if (!result.index) return { available: false, retryAt: result.retryAt };
+  if (!result.index || !listMarksWindowCurrent(result)) return { available: false, retryAt: result.retryAt };
   const matches = groups.map(keys => AniRekoListMarks.resolveMark(keys, result.index));
-  return { available: true, snapshot: result.fetchedAt, matches };
+  return { available: true, snapshot: result.startedAt, expiresAt: result.expiresAt, matches };
 }
 
 function captureProgressEvent(state, liveState = state) {

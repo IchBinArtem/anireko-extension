@@ -23,17 +23,21 @@
   let refreshAll = false;
   let observer;
   let viewport;
+  let paintViewport;
   let sizes;
+  let layoutShifts;
   let layer;
   let overlay;
   let markCount = 0;
   let scanTimer;
   let probeTimer;
+  let expiryTimer;
   let pending = false;
   let active = false;
   let epoch = 0;
   let route = location.href;
   let snapshot;
+  let expiresAt = 0;
   let retryAt = 0;
   let revalidate = false;
 
@@ -41,9 +45,33 @@
   const HEIGHT = 16;
   const GAP = 6;
   const OCCUPIED = 'img,picture,video,canvas,svg,iframe,object,embed,input,button,select,textarea,a,[role="button"],[role="img"]';
+  const IMAGE = /(?:url|image(?:-set)?|element|paint|cross-fade)\(/iu;
+
+  function unsafeRoot() {
+    const root = getComputedStyle(document.documentElement);
+    return [root.transform, root.translate, root.rotate, root.scale, root.perspective].some(value => value !== 'none');
+  }
+
+  function documentPositioned(card, view) {
+    const parents = [];
+    for (let node = card; node; node = node.parentElement) {
+      if (view.flow.has(node)) {
+        const allowed = view.flow.get(node);
+        for (const parent of parents) view.flow.set(parent, allowed);
+        return allowed;
+      }
+      parents.push(node);
+      if (['fixed', 'sticky'].includes(getComputedStyle(node).position)) {
+        for (const parent of parents) view.flow.set(parent, false);
+        return false;
+      }
+    }
+    for (const parent of parents) view.flow.set(parent, true);
+    return true;
+  }
 
   function positionFor({ title, card }, view) {
-    if (!title.isConnected || !card.contains(title)) return null;
+    if (!title.isConnected || !card.contains(title) || !documentPositioned(title, view)) return null;
     const style = getComputedStyle(title);
     if (style.visibility !== 'visible') return null;
     const rtl = style.direction === 'rtl';
@@ -54,7 +82,9 @@
     const occupied = [];
     let line;
     for (let node = tree.nextNode(), count = 0; node; node = tree.nextNode()) {
-      if (++count > 64) return null;
+      // Large but ordinary title cards can still be verified. An exhausted
+      // inspection budget leaves unknown space unpainted.
+      if (++count > 160) return null;
       if (node.nodeType === Node.ELEMENT_NODE) {
         if (node !== title && !node.contains(title) && node.matches(OCCUPIED)) occupied.push(node.getBoundingClientRect());
         continue;
@@ -101,7 +131,7 @@
         for (let element = hit; element && card.contains(element); element = element.parentElement) {
           if (checked.has(element)) break;
           checked.add(element);
-          if (getComputedStyle(element).backgroundImage !== 'none') return false;
+          if (IMAGE.test(getComputedStyle(element).backgroundImage)) return false;
         }
         return true;
       })) return { x, y };
@@ -112,8 +142,9 @@
   function drawMark(mark) {
     if (!overlay) {
       layer = document.createElement('div');
-      layer.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;'
-        + 'pointer-events:none!important;z-index:2147483647!important;contain:strict!important';
+      layer.style.cssText = 'all:initial!important;position:absolute!important;top:0!important;left:0!important;'
+        + 'width:0!important;height:0!important;pointer-events:none!important;z-index:2147483647!important;'
+        + 'contain:layout style!important';
       overlay = layer.attachShadow({ mode: 'closed' });
       document.documentElement.append(layer);
     }
@@ -146,18 +177,20 @@
   }
 
   function placeBatch(deadline) {
+    const drawable = !document.hidden && deadlineCurrent();
     const measured = [];
     let view;
     for (const record of layout) {
       if (measured.length >= 16 || performance.now() >= deadline) break;
       layout.delete(record);
       let point = null;
-      if (near.has(record) && record.mark) {
-        view ??= { width: document.documentElement.clientWidth, height: window.innerHeight };
-        point = positionFor(record, view);
+      if (drawable && near.has(record) && record.mark && record.paintable) {
+        view ??= { width: document.documentElement.clientWidth, height: window.innerHeight, unsafe: unsafeRoot(), flow: new Map() };
+        if (!view.unsafe) point = positionFor(record, view);
       }
       measured.push({ record, point });
     }
+    let origin = layer?.getBoundingClientRect();
     for (const { record, point } of measured) {
       if (!point) { erase(record); continue; }
       if (record.host && (record.painted.status !== record.mark.status || record.painted.episode !== record.mark.episode)) {
@@ -169,9 +202,39 @@
         markCount++;
       }
       if (!record.host) continue;
-      const transform = `translate(${point.x}px,${point.y}px)`;
+      origin ??= layer.getBoundingClientRect();
+      const transform = `translate(${point.x - origin.left}px,${point.y - origin.top}px)`;
       if (record.host.style.transform !== transform) record.host.style.transform = transform;
     }
+  }
+
+  function deadlineCurrent() {
+    const now = Date.now();
+    return snapshot !== undefined && now >= snapshot && now < expiresAt;
+  }
+
+  function clearExpired() {
+    if (!expiresAt || deadlineCurrent()) return;
+    expiresAt = 0;
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+    for (const record of near) {
+      erase(record);
+      record.mark = undefined;
+    }
+    revalidate = true;
+    schedule(0);
+  }
+
+  function expireAt(deadline) {
+    if (deadline === expiresAt && expiryTimer) return;
+    clearTimeout(expiryTimer);
+    expiresAt = deadline;
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null;
+      if (deadlineCurrent()) expireAt(deadline);
+      else clearExpired();
+    }, Math.max(0, deadline - Date.now()));
   }
 
   function similarCard(left, right) {
@@ -265,6 +328,7 @@
     layout.delete(record);
     near.delete(record);
     viewport.unobserve(record.card);
+    paintViewport.unobserve(record.title);
     sizes.unobserve(record.card);
     sizes.unobserve(record.title);
   }
@@ -301,6 +365,7 @@
   function scan() {
     scanTimer = null;
     if (changeRoute() || !active) return;
+    clearExpired();
     const deadline = performance.now() + 5;
     for (let count = 0; count < 200 && performance.now() < deadline; count++) {
       const change = changedTargets.entries().next().value;
@@ -384,12 +449,13 @@
     }
     // Do not interleave placement with candidate parsing or discovery.
     if (layout.size && !changedTargets.size && !reread.size && !ancestorPass) placeBatch(deadline);
-    if (layer && !layout.size && !scrollPass && !refreshAll) layer.style.removeProperty('visibility');
-    if (!pending && (dirty.size || revalidate) && Date.now() >= retryAt
+    if (layer && !document.hidden && !layout.size && !scrollPass && !refreshAll && !ancestorPass
+      && !layoutRoots.size && !changedTargets.size && !reread.size) layer.style.removeProperty('visibility');
+    if (!document.hidden && !pending && (dirty.size || revalidate) && Date.now() >= retryAt
       && !changedTargets.size && !reread.size) void matchVisible();
     if (walk || roots.size || removed.size || changedTargets.size || reread.size || layout.size
       || layoutRoots.size || ancestorPass || scrollPass || refreshAll
-      || (!pending && (dirty.size || revalidate) && Date.now() >= retryAt)) schedule(0);
+      || (!document.hidden && !pending && (dirty.size || revalidate) && Date.now() >= retryAt)) schedule(0);
   }
 
   async function matchVisible() {
@@ -421,8 +487,13 @@
     const reply = await query(candidates.map(({ candidate }) => candidate.keys));
     if (captured !== epoch || changeRoute()) return;
     pending = false;
-    if (!reply?.available) {
+    const now = Date.now();
+    if (!reply?.available || !Number.isSafeInteger(reply.snapshot) || !Number.isSafeInteger(reply.expiresAt)
+      || now < reply.snapshot || now >= reply.expiresAt) {
       for (const record of near) { record.mark = undefined; layout.add(record); }
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+      expiresAt = 0;
       retryAt = reply?.retryAt || Date.now() + 60_000;
       refreshVisible(retryAt - Date.now());
       schedule(0);
@@ -437,6 +508,7 @@
     }
     retryAt = 0;
     snapshot = reply.snapshot;
+    expireAt(reply.expiresAt);
     for (const [i, { record, candidate, revision }] of candidates.entries()) {
       if (record.revision !== revision || record.candidate?.raw !== candidate.raw || !near.has(record)) continue;
       const mark = reply.matches[i];
@@ -465,6 +537,9 @@
       if (changed && target) {
         const descendantsChanged = mutation.type === 'attributes' && mutation.attributeName !== 'title';
         changedTargets.set(target, descendantsChanged || changedTargets.get(target));
+        if (descendantsChanged && target === document.documentElement && layer) {
+          layer.style.setProperty('visibility', 'hidden', 'important');
+        }
       }
     }
     if (roots.size || removed.size || changedTargets.size) schedule();
@@ -473,19 +548,35 @@
   function start() {
     if (active) return;
     active = true;
+    paintViewport = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const record = records.get(candidateCards.get(entry.target));
+        if (!record || !near.has(record)) continue;
+        record.paintable = entry.isIntersecting;
+        if (entry.isIntersecting && record.mark && !record.host) layout.add(record);
+      }
+      if (layout.size) schedule(0);
+    }, { threshold: [0, 0.5, 1] });
+    layoutShifts = new PerformanceObserver(entries => {
+      if (entries.getEntries().some(entry => entry.sources?.some(source => source.node !== layer))) refreshGeometry();
+    });
+    layoutShifts.observe({ type: 'layout-shift' });
     sizes = new ResizeObserver(entries => {
       for (const { target } of entries) {
+        if (target === document.body) { refreshGeometry(); continue; }
         const card = records.get(target) || records.get(candidateCards.get(target));
         if (near.has(card)) layout.add(card);
       }
       if (layout.size) schedule(0);
     });
+    sizes.observe(document.body);
     viewport = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const record = records.get(entry.target);
         if (!record) continue;
         if (entry.isIntersecting) {
           near.add(record);
+          paintViewport.observe(record.title);
           sizes.observe(record.card);
           sizes.observe(record.title);
           if (!record.checked) reread.add(record);
@@ -501,6 +592,8 @@
           dirty.delete(record);
           reread.delete(record);
           layout.delete(record);
+          record.paintable = false;
+          paintViewport.unobserve(record.title);
           sizes.unobserve(record.card);
           sizes.unobserve(record.title);
           erase(record);
@@ -526,12 +619,17 @@
     retryAt = 0;
     clearTimeout(scanTimer);
     clearTimeout(probeTimer);
+    clearTimeout(expiryTimer);
+    expiresAt = 0;
+    expiryTimer = null;
     probeTimer = null;
     scanTimer = null;
     walk = null;
     observer?.disconnect();
     viewport?.disconnect();
+    paintViewport?.disconnect();
     sizes?.disconnect();
+    layoutShifts?.disconnect();
     for (const record of records.values()) erase(record);
     records.clear();
     dirty.clear();
@@ -594,17 +692,27 @@
   window.addEventListener('pagehide', stop);
   function refreshGeometry() {
     if (!active || !near.size) return;
-    if (layer) layer.style.setProperty('visibility', 'hidden', 'important');
     refreshAll = true;
     schedule(0);
   }
   window.addEventListener('resize', refreshGeometry);
-  window.addEventListener('scroll', refreshGeometry, { capture: true, passive: true });
+  window.addEventListener('scroll', event => {
+    // The document-anchored layer moves with ordinary scrolling. Only
+    // nested scrollers change positions relative to that layer.
+    if (event.target !== document && event.target !== window) refreshGeometry();
+  }, { capture: true, passive: true });
   window.addEventListener('pageshow', event => { if (event.persisted) void probe(); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+    if (document.hidden) {
+      layer?.style.setProperty('visibility', 'hidden', 'important');
+      return;
+    }
+    clearExpired();
     if (!active) void probe();
-    else refreshVisible(0);
+    else {
+      refreshGeometry();
+      refreshVisible(0);
+    }
   });
   void probe();
 })();

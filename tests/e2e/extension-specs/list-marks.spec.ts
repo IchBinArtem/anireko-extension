@@ -22,15 +22,26 @@ const endpoint = '/api/extension/list-marks.php?expected_user_id=18';
 const instrumentation = `
   (() => {
     const original = document.createTreeWalker.bind(document);
-    let full = 0, nodes = 0, textWalks = 0, geometryReads = 0, groups = 0, messages = 0, overlay;
+    let full = 0, nodes = 0, textWalks = 0, geometryReads = 0, groups = 0, messages = 0, overlay, expiresAt = 0;
     const timer = window.setTimeout.bind(window);
-    let idle;
+    const now = Date.now.bind(Date);
+    let idle, expiry, offset = 0, release;
+    Date.now = () => now() + offset;
     window.setTimeout = (callback, delay, ...args) => {
       const id = timer(callback, delay, ...args);
       if (delay === 60000) idle = () => { clearTimeout(id); callback(...args); };
+      if (delay > 60000 && delay <= 1800000) expiry = () => { clearTimeout(id); callback(...args); };
       return id;
     };
     document.addEventListener('test-list-marks-idle', () => idle?.());
+    document.addEventListener('test-list-marks-expire', () => {
+      offset = Math.max(0, expiresAt - now() + 1);
+      expiry?.();
+    });
+    document.addEventListener('test-list-marks-clock-past-deadline', () => {
+      offset = Math.max(0, expiresAt - now() + 1);
+    });
+    document.addEventListener('test-list-marks-release', () => release?.());
     document.createTreeWalker = (root, ...args) => {
       const walker = original(root, ...args);
       if (args[0] === (NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)) {
@@ -64,7 +75,8 @@ const instrumentation = `
           label: shadows.get(node).firstElementChild.getAttribute('aria-label') };
       }) : [];
       document.documentElement.dataset.testMarksState = JSON.stringify({
-        marks, full, textWalks, geometryReads, groups, messages,
+        marks, full, textWalks, geometryReads, groups, messages, expiresAt,
+        hidden: Boolean(overlay?.host.isConnected && getComputedStyle(overlay.host).visibility === 'hidden'),
         private: !overlay || (overlay.host.shadowRoot === null && overlay.host.textContent === '')
       });
     });
@@ -75,6 +87,12 @@ const instrumentation = `
         groups += args[0].keys.length;
       }
       const reply = await send(...args);
+      if (reply?.expiresAt) expiresAt = reply.expiresAt;
+      if (args[0]?.keys?.length && document.body.hasAttribute('data-test-hold-reply')) {
+        document.body.dataset.testReplyHeld = 'yes';
+        await new Promise(resolve => { release = resolve; });
+        document.body.dataset.testReplyHeld = 'released';
+      }
       if (args[0]?.type === 'list-marks' && !args[0].keys.length) {
         document.body.dataset.testMarksProbe = reply?.enabled ? 'enabled' : 'disabled';
       } else if (args[0]?.type === 'list-marks') {
@@ -136,7 +154,8 @@ async function enableMarks(worker: Worker, { diagnostics = false, enabled = true
 
 type Mark = { card: string; x: number; y: number; width: number; height: number; label: string; onControl: boolean };
 async function marksState(page: Page): Promise<{
-  marks: Mark[]; full: number; textWalks: number; geometryReads: number; groups: number; messages: number; private: boolean;
+  marks: Mark[]; full: number; textWalks: number; geometryReads: number; groups: number; messages: number;
+  private: boolean; hidden: boolean; expiresAt: number;
 }> {
   return page.evaluate(() => {
     document.dispatchEvent(new Event('test-list-marks-read'));
@@ -226,6 +245,68 @@ test('placement avoids thumbnails and controls and revalidates clipped and RTL c
   expect((await marksState(page)).groups).toBe(desktop.groups);
 });
 
+test('placement survives large cards and same-size movement and suppresses transforms and posters', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await page.goto(list);
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'disabled');
+  await page.locator('#card-0').evaluate(card => {
+    card.setAttribute('style', 'background-image: linear-gradient(white, #eee)');
+    const details = document.createElement('div');
+    for (let i = 0; i < 80; i++) details.append(document.createElement('span'));
+    card.append(details);
+  });
+  await enableMarks(worker);
+  await expectLabel(0, 'Completed');
+  const title = page.locator('#card-0 h2');
+  const before = await title.boundingBox();
+  const findMark = async () => (await marksState(page)).marks.find(mark => mark.card === 'card-0');
+  const initial = await findMark();
+  const offset = initial!.y - before!.y;
+  await page.locator('#cards').evaluate(list => {
+    const spacer = document.createElement('div');
+    spacer.style.height = '46px';
+    list.before(spacer);
+  });
+  await expect.poll(async () => {
+    const mark = await findMark();
+    const box = await title.boundingBox();
+    return mark && box ? Math.round(mark.y - box.y - offset) : null;
+  }).toBe(0);
+  const shifted = await title.boundingBox();
+  expect(shifted).toMatchObject({ y: before!.y + 46, width: before!.width, height: before!.height });
+  await page.evaluate(() => { document.documentElement.style.transform = 'translate(40px, 24px) scale(.95)'; });
+  await markCount(page).toBe(0);
+  await page.evaluate(() => { document.documentElement.style.transform = ''; });
+  await expectLabel(0, 'Completed');
+
+  const card = page.locator('#card-0');
+  await card.evaluate(node => {
+    const heading = node.querySelector('h2')!;
+    const range = document.createRange();
+    range.selectNodeContents(heading);
+    const leftEdge = node.getBoundingClientRect().left;
+    node.setAttribute('style', 'position:relative;background-image:linear-gradient(white,#eee)');
+    const end = range.getBoundingClientRect().right - leftEdge;
+    for (const style of ['left:1px;width:38px', `left:${end}px;right:1px`]) {
+      const control = document.createElement('button');
+      control.style.cssText = `position:absolute;top:6px;height:22px;${style}`;
+      node.append(control);
+    }
+  });
+  await expectLabel(0, null);
+  await card.evaluate(node => {
+    node.querySelectorAll('button').forEach(control => control.remove());
+  });
+  await expectLabel(0, 'Completed');
+  await card.evaluate(node => {
+    const poster = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="blue"/></svg>';
+    (node as HTMLElement).style.backgroundImage = `url("data:image/svg+xml,${encodeURIComponent(poster)}")`;
+  });
+  await expectLabel(0, null);
+  await card.evaluate(node => { (node as HTMLElement).style.backgroundImage = 'linear-gradient(white,#eee)'; });
+  await expectLabel(0, 'Completed');
+});
+
 test('list additions, removal and SPA reuse update only current cards', async ({ app }) => {
   const { page, worker, list, expectLabel } = app;
   await enableMarks(worker);
@@ -282,14 +363,56 @@ test('account and switch clear marks and discard a delayed reply', async ({ app 
   fixture.pending.shift()!();
   await expectLabel(6, 'Completed');
   await markCount(page).toBe(1);
+  await worker.evaluate(() => chrome.storage.local.remove('sync-account'));
+  await markCount(page).toBe(0);
+  await worker.evaluate(() => chrome.storage.local.set({ 'sync-account': { id: 953 } }));
+  await expectLabel(6, 'Completed');
   fixture.user = null;
   await worker.evaluate(() => (globalThis as any).AniRekoTestHooks.expirePopupSession());
-  await page.evaluate(() => history.pushState({}, '', '/list-marks.html?route=signed-out'));
+  await page.evaluate(() => document.dispatchEvent(new Event('test-list-marks-idle')));
   await markCount(page).toBe(0);
+});
+
+test('visible marks expire while revalidation is stalled and ignore the late cached reply', async ({ app }) => {
+  const { page, worker, list, fixture, expectLabel } = app;
+  await enableMarks(worker);
+  await page.goto(list);
+  await expectLabel(0, 'Completed');
+  const deadline = (await marksState(page)).expiresAt;
+  await page.evaluate(() => document.dispatchEvent(new Event('test-list-marks-idle')));
+  await expect.poll(async () => (await marksState(page)).messages).toBe(2);
+  expect((await marksState(page)).expiresAt).toBe(deadline);
+  await page.locator('#card-1 h2').evaluate(node => { node.textContent = 'Four Digit Title'; });
+  await expectLabel(1, 'Episode 9999');
+  await page.locator('body').evaluate(node => node.setAttribute('data-test-hold-reply', 'yes'));
+  await page.evaluate(() => document.dispatchEvent(new Event('test-list-marks-idle')));
+  await expect(page.locator('body')).toHaveAttribute('data-test-reply-held', 'yes');
+  await page.evaluate(() => document.dispatchEvent(new Event('test-list-marks-expire')));
+  await markCount(page).toBe(0);
+  await page.evaluate(() => {
+    document.body.removeAttribute('data-test-hold-reply');
+    document.dispatchEvent(new Event('test-list-marks-release'));
+  });
+  await expect(page.locator('body')).toHaveAttribute('data-test-reply-held', 'released');
+  await markCount(page).toBe(0);
+  await page.reload();
+  await expectLabel(0, 'Completed');
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('test-list-marks-clock-past-deadline'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await markCount(page).toBe(0);
+  expect(fixture.requests).toEqual([endpoint]);
 });
 
 test('1000 cards bound mutations, idle revalidation and scroll', async ({ app }, info) => {
   const { page, worker, list, fixture, expectLabel } = app;
+  await page.addInitScript(() => {
+    const tasks: number[] = [];
+    (globalThis as any).listMarksTasks = tasks;
+    new PerformanceObserver(entries => tasks.push(...entries.getEntries().map(entry => entry.duration)))
+      .observe({ type: 'longtask', buffered: true });
+  });
   await enableMarks(worker);
   const start = performance.now();
   await page.goto(`${list}?large=1`);
@@ -327,17 +450,30 @@ test('1000 cards bound mutations, idle revalidation and scroll', async ({ app },
   expect(fixture.requests).toEqual([endpoint]);
   const idle = await marksState(page);
   expect(idle.textWalks - noise.textWalks).toBeLessThan(5);
+  const slowScroll = await page.evaluate(async () => {
+    let missing = 0;
+    for (let i = 0; i < 30; i++) {
+      window.scrollTo(0, i * 3);
+      await new Promise(requestAnimationFrame);
+      document.dispatchEvent(new Event('test-list-marks-read'));
+      const state = JSON.parse(document.documentElement.dataset.testMarksState!);
+      if (state.hidden || !state.marks.some((mark: { card: string }) => mark.card === 'card-15')) missing++;
+    }
+    return missing;
+  });
+  expect(slowScroll).toBe(0);
   await page.locator('#card-650').scrollIntoViewIfNeeded();
   await expectLabel(650, 'Completed');
   await expectLabel(0, null);
   const scroll = await marksState(page);
   expect(scroll.full).toBe(1);
   expect(scroll.groups - idle.groups).toBeLessThan(100);
+  const longTasks = await page.evaluate(() => (globalThis as any).listMarksTasks);
   console.log(JSON.stringify({ cards: 1000, firstMarkMs, scanMs, marked: initial.marks.length,
     noisyFrames: 60, noiseGroups: noise.groups - initial.groups, noiseTextWalks: noise.textWalks - initial.textWalks,
     noiseGeometry: noise.geometryReads - initial.geometryReads, idleGroups: idle.groups - noise.groups,
     idleTextWalks: idle.textWalks - noise.textWalks, scrollGroups: scroll.groups - idle.groups,
-    scrollGeometry: scroll.geometryReads - idle.geometryReads, fullWalks: scroll.full }));
+    scrollGeometry: scroll.geometryReads - idle.geometryReads, fullWalks: scroll.full, slowScrollMissing: slowScroll, longTasks }));
   await page.screenshot({ path: info.outputPath('list-marks-1000-cards.png') });
 });
 

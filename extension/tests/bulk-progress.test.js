@@ -88,6 +88,53 @@ test('missing list marks endpoint stays quiet across worker restart and switch c
   assert.equal(calls, 2);
 });
 
+test('a delayed marks reply and worker restart preserve its request-start expiry', async () => {
+  const session = storage();
+  const start = Date.now();
+  const ttl = 30 * 60_000;
+  const clock = (context, now) => {
+    context.marksClock = now;
+    vm.runInContext('Date.now = () => marksClock', context);
+  };
+  const context = worker(storage(), session);
+  clock(context, start);
+  const groups = [['some title']];
+  let calls = 0;
+  context.fixtureRequest = async () => {
+    calls++;
+    context.marksClock += 7 * 60_000;
+    return { ok: true, status: 200, payload: { version: 1, user_id: 1, truncated: false, items: [] } };
+  };
+  assert.equal((await context.listMarksReply(groups)).expiresAt, start + ttl);
+  const restored = worker(storage(), session);
+  clock(restored, start + ttl - 1);
+  restored.fixtureRequest = async () => { calls++; return { ok: false, status: 503 }; };
+  assert.equal((await restored.listMarksReply(groups)).expiresAt, start + ttl);
+  assert.equal(calls, 1);
+  restored.marksClock = start + ttl;
+  assert.equal((await restored.listMarksReply(groups)).available, false);
+  assert.equal((await restored.listMarksReply(groups)).available, false);
+  assert.equal(calls, 2);
+});
+
+test('an already expired response or a cache without request provenance is never served', async () => {
+  const start = Date.now();
+  const payload = { version: 1, user_id: 1, truncated: false, items: [] };
+  const session = storage({ 'list-marks-cache-v1': { userId: 1, payload, fetchedAt: start } });
+  const context = worker(storage(), session);
+  context.marksClock = start;
+  vm.runInContext('Date.now = () => marksClock', context);
+  let calls = 0;
+  context.fixtureRequest = async () => {
+    calls++;
+    context.marksClock += 30 * 60_000;
+    return { ok: true, status: 200, payload };
+  };
+  assert.equal((await context.listMarksReply([['some title']])).available, false);
+  assert.equal(calls, 1);
+  assert.equal(session.data['list-marks-cache-v1'].payload, undefined);
+});
+
 test('marks denial only clears marks, preserving the restored account for an authoritative history 401', async () => {
   const snapshot = { fetchedAt: Date.now(), user: { id: 1, name: 'User' } };
   const session = storage({ 'popup-session-info-v1': snapshot });
