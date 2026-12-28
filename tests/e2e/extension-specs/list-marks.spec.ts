@@ -317,6 +317,99 @@ test('placement survives large cards and same-size movement and suppresses trans
   await expectLabel(0, 'Completed');
 });
 
+test('own portrait fallback keeps the title and linked poster intact', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await page.goto(`${list}?posters`);
+  const title = page.locator('#card-0 h2');
+  const titleBox = await title.boundingBox();
+  await enableMarks(worker);
+  const ownSlot = async (index: number, label: string) => {
+    const box = await page.locator(`#card-${index} img`).boundingBox();
+    expect(box).toBeTruthy();
+    await expect.poll(async () => (await marksState(page)).marks.find(mark => mark.card === `card-${index}`))
+      .toMatchObject({ x: box!.x + 6, y: box!.y + 6, width: 28, height: 16, label, onControl: true });
+    return box!;
+  };
+  const posterBox = await ownSlot(0, 'Completed');
+  await ownSlot(1, 'Episode 12');
+  expect(await title.boundingBox()).toEqual(titleBox);
+  expect((await marksState(page)).private).toBe(true);
+  await page.locator('#card-0 a').evaluate(link => link.addEventListener('click', event => {
+    event.preventDefault();
+    document.body.dataset.testPosterClicked = 'yes';
+  }));
+  await page.mouse.click(posterBox.x + 20, posterBox.y + 14);
+  await expect(page.locator('body')).toHaveAttribute('data-test-poster-clicked', 'yes');
+  const groups = (await marksState(page)).groups;
+  const card = page.locator('#card-0');
+  await card.evaluate(node => node.setAttribute('dir', 'rtl'));
+  await ownSlot(0, 'Completed');
+  for (const variant of ['covered', 'uncertain', 'clipped', 'side']) {
+    await card.evaluate((node, variant) => node.classList.add(variant), variant);
+    await expectLabel(0, null);
+    await card.evaluate((node, variant) => node.classList.remove(variant), variant);
+    await ownSlot(0, 'Completed');
+  }
+  await card.evaluate(node => {
+    const image = node.querySelector('img')!.cloneNode() as HTMLImageElement;
+    image.className = 'second-poster';
+    image.style.width = image.style.height = '24px';
+    node.append(image);
+  });
+  await expectLabel(0, null);
+  await card.locator('.second-poster').evaluate(image => image.remove());
+  await ownSlot(0, 'Completed');
+  await card.locator('img').evaluate(image => image.removeAttribute('src'));
+  await expectLabel(0, null);
+  await card.locator('img').evaluate(image => {
+    image.src = (document.querySelector('#card-1 img') as HTMLImageElement).src;
+  });
+  await ownSlot(0, 'Completed');
+  expect((await marksState(page)).groups).toBe(groups);
+
+  await card.evaluate(node => {
+    node.removeAttribute('dir');
+    node.classList.add('title-space');
+  });
+  await expect.poll(async () => {
+    const mark = (await marksState(page)).marks.find(mark => mark.card === 'card-0');
+    return Boolean(mark && !mark.onControl && mark.y > posterBox.y + posterBox.height);
+  }).toBe(true);
+  await card.evaluate(node => node.classList.remove('title-space'));
+  await ownSlot(0, 'Completed');
+  await worker.evaluate(() => chrome.storage.local.remove('sync-account'));
+  await markCount(page).toBe(0);
+});
+
+test('poster-only and title-only viewport edges recheck placement, motion and expiry', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await page.setViewportSize({ width: 390, height: 760 });
+  await page.goto(`${list}?posters`);
+  const poster = page.locator('#card-0 img');
+  const box = (await poster.boundingBox())!;
+  await page.locator('#cards').evaluate((grid, shift) => {
+    grid.style.position = 'relative';
+    grid.style.top = `${shift}px`;
+  }, 710 - box.y);
+  const posterTop = (await poster.boundingBox())!.y;
+  expect((await page.locator('#card-0 h2').boundingBox())!.y).toBeGreaterThan(760);
+  await enableMarks(worker);
+  await expectLabel(0, 'Completed');
+  await expect.poll(async () => (await marksState(page)).marks.find(mark => mark.card === 'card-0')?.y).toBe(posterTop + 6);
+  await page.evaluate(top => window.scrollTo(0, top + 25), posterTop);
+  await expectLabel(0, null);
+  await page.evaluate(top => window.scrollTo(0, top - 10), posterTop);
+  await expectLabel(0, 'Completed');
+
+  await page.addStyleTag({ content: '@keyframes poster-move {to {transform:translateX(10px)}}' });
+  await poster.evaluate(image => { image.style.animation = 'poster-move 1s linear infinite alternate'; });
+  await expectLabel(0, null);
+  await poster.evaluate(image => { image.style.animation = ''; });
+  await expectLabel(0, 'Completed');
+  await page.evaluate(() => document.dispatchEvent(new Event('test-list-marks-expire')));
+  await markCount(page).toBe(0);
+});
+
 test('list additions, removal and SPA reuse update only current cards', async ({ app }) => {
   const { page, worker, list, expectLabel } = app;
   await enableMarks(worker);

@@ -589,10 +589,17 @@ function createListMarksFixture() {
       ];
       const params = new URL(request.url, 'http://localhost').searchParams;
       const representative = params.has('representative');
+      const posters = params.has('posters');
       if (representative) {
         titles[0] = '<button class="thumb" aria-label="Thumbnail"></button><h2>Completed Title</h2><button class="action">More</button>';
         titles[1] = `<h2 class="clip" title="${longWatching}">${longWatching}</h2>`;
         titles[5] = `<h2 dir="rtl" class="clip" title="${longCompleted}">${longCompleted}</h2>`;
+      }
+      if (posters) {
+        const art = color => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="128" height="180"><path fill="${color}" d="M0 0h128v180H0z"/></svg>`);
+        const image = (color, state) => `<span class="poster ${state}"><img src="${art(color)}" alt=""></span>`;
+        titles[0] = `<a href="#poster">${image('coral', 'completed')}</a><h2>Completed Title</h2>`;
+        titles[1] = `<a href="#poster">${image('teal', 'watching')}<h2>Watching Title</h2></a>`;
       }
       const large = params.has('large');
       if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
@@ -609,11 +616,27 @@ function createListMarksFixture() {
         .representative #card-0 .action {display:none}
         .representative #card-0.blocked .action {display:block;flex:1}
         .representative #card-0.blocked {max-width:224px}
+        .posters {padding:20px 0 810px}
+        .posters .card {width:128px;min-width:0;padding:0;background:linear-gradient(white,#ddd)}
+        .posters .card > a {display:block}
+        .posters h2 {padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .posters .poster {display:block;position:relative;width:128px;height:180px}
+        .posters .poster img {width:128px;height:180px;display:block}
+        .posters .poster::before {content:"";position:absolute;top:4px;right:4px;width:28px;height:24px;border:2px solid #777}
+        .posters .poster::after {content:"✓";position:absolute;top:4px;right:4px;width:32px;text-align:center;font-size:17px}
+        .posters .watching::after {content:"▶"}
+        .posters .uncertain .poster::after {right:auto;left:6px;transform:rotate(2deg)}
+        .posters .covered .poster::before {right:auto;left:6px}
+        .posters .clipped .poster {height:18px;overflow:hidden}
+        .posters .side > a {float:left}
+        .posters .side h2 {width:85px}
+        .posters .side {width:215px}
+        .posters .title-space {width:172px}
         @media(max-width:600px) {
           #cards {grid-template-columns:minmax(0,1fr)}
           .representative .clip {width:100%}
         }</style>
-        <nav><a>Completed Title</a></nav><main class="${representative ? 'representative' : ''}"><h1>Completed Title</h1>
+        <nav><a>Completed Title</a></nav><main class="${representative ? 'representative' : posters ? 'posters' : ''}"><h1>Completed Title</h1>
         <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>
         <div id="noise"></div></main>`);
       return;

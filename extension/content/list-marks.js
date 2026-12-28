@@ -10,6 +10,7 @@
   const dirty = new Set();
   const reread = new Set();
   const layout = new Set();
+  const posterSlots = new Map();
   const near = new Set();
   const removed = new Set();
   const roots = new Set();
@@ -48,6 +49,7 @@
   const WIDTH = 28;
   const HEIGHT = 16;
   const GAP = 6;
+  const POSTER_INSET = 6;
   const OCCUPIED = 'img,picture,video,canvas,svg,iframe,object,embed,input,button,select,textarea,a,[role="button"],[role="img"]';
   const IMAGE = /(?:url|image(?:-set)?|element|paint|cross-fade)\(/iu;
   const MOVING = /^(?:transform|translate|rotate|scale|offset-?(?:path|distance|position|rotate|anchor))$/iu;
@@ -86,7 +88,81 @@
     return true;
   }
 
-  function positionFor({ title, card }, view) {
+  function fits(x, y, bounds) {
+    return x >= bounds.left && y >= bounds.top && x + WIDTH <= bounds.right && y + HEIGHT <= bounds.bottom;
+  }
+
+  function intersects(x, y, rect) {
+    return x < rect.right && x + WIDTH > rect.left && y < rect.bottom && y + HEIGHT > rect.top;
+  }
+
+  function ownsPosterHit(element, poster) {
+    return element === poster || element.tagName === 'PICTURE' && element.contains(poster)
+      || element.tagName === 'A' && element.contains(poster);
+  }
+
+  function clearHitPoints(x, y, title, card, poster) {
+    const points = [[1, 1], [WIDTH - 1, 1], [WIDTH / 2, HEIGHT / 2], [1, HEIGHT - 1], [WIDTH - 1, HEIGHT - 1]];
+    const checked = new Set();
+    return points.every(([dx, dy]) => {
+      const hit = document.elementFromPoint(x + dx, y + dy);
+      if (!hit || !card.contains(hit) || poster && !hit.contains(poster)) return false;
+      const target = hit.closest(OCCUPIED);
+      if (target && (poster ? !ownsPosterHit(target, poster) : !target.contains(title))) return false;
+      for (let node = hit; node && card.contains(node); node = node.parentElement) {
+        if (checked.has(node)) break;
+        checked.add(node);
+        if (node !== poster && IMAGE.test(getComputedStyle(node).backgroundImage)) return false;
+      }
+      return true;
+    });
+  }
+
+  function pixels(value) {
+    return /^-?(?:\d*\.)?\d+px$/u.test(value) ? Number.parseFloat(value) : NaN;
+  }
+
+  function clearPosterPseudos(poster, card, x, y) {
+    for (let element = poster; element && card.contains(element); element = element.parentElement) {
+      const owner = getComputedStyle(element);
+      if (owner.opacity === '0' || owner.clipPath !== 'none' || owner.maskImage !== 'none') return false;
+      if (element !== poster && (owner.overflowX !== 'visible' || owner.overflowY !== 'visible')) {
+        const bounds = element.getBoundingClientRect();
+        if (owner.overflowX !== 'visible' && (x < bounds.left + pixels(owner.borderLeftWidth)
+          || x + WIDTH > bounds.right - pixels(owner.borderRightWidth))) return false;
+        if (owner.overflowY !== 'visible' && (y < bounds.top + pixels(owner.borderTopWidth)
+          || y + HEIGHT > bounds.bottom - pixels(owner.borderBottomWidth))) return false;
+      }
+      for (const name of ['::before', '::after']) {
+        const style = getComputedStyle(element, name);
+        if (!style.content || ['none', 'normal'].includes(style.content) || style.display === 'none'
+          || style.visibility === 'hidden') continue;
+        // Only resolve a simple, completely anchored box whose owner is its
+        // containing block. Empty CSS strings can still paint backgrounds.
+        if (style.position !== 'absolute' || !['relative', 'absolute'].includes(owner.position)
+          || [owner.transform, owner.translate, owner.rotate, owner.scale].some(value => value !== 'none')
+          || style.animationName !== 'none' || style.transitionDuration !== '0s'
+          || [style.transform, style.translate, style.rotate, style.scale, style.filter].some(value => value !== 'none')
+          || style.boxShadow !== 'none' || style.textShadow !== 'none' || style.outlineStyle !== 'none'
+          || style.textIndent !== '0px' || !/^"[^"]*"$/u.test(style.content)) return false;
+        const glyphs = [...style.content.slice(1, -1)].length;
+        if (glyphs > 1) return false;
+        const ink = glyphs ? 2 * pixels(style.fontSize) : 0;
+        const rect = element.getBoundingClientRect();
+        const box = (size, extra) => pixels(size) + (style.boxSizing === 'border-box'
+          ? 0 : extra.map(pixels).reduce((sum, value) => sum + value, 0));
+        const left = rect.right - pixels(owner.borderRightWidth) - pixels(style.right) - pixels(style.marginRight)
+          - box(style.width, [style.paddingLeft, style.paddingRight, style.borderLeftWidth, style.borderRightWidth]) - ink;
+        const top = rect.bottom - pixels(owner.borderBottomWidth) - pixels(style.bottom) - pixels(style.marginBottom)
+          - box(style.height, [style.paddingTop, style.paddingBottom, style.borderTopWidth, style.borderBottomWidth]) - ink;
+        if (!(style.left === 'auto' && left >= x + WIDTH || style.top === 'auto' && top >= y + HEIGHT)) return false;
+      }
+    }
+    return true;
+  }
+
+  function positionFor(record, view) {
+    const { title, card } = record;
     if (!title.isConnected || !card.contains(title) || !documentPositioned(title, view)) return null;
     const style = getComputedStyle(title);
     if (style.visibility !== 'visible') return null;
@@ -96,13 +172,26 @@
     const tree = document.createTreeWalker(card, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     const occupied = [];
+    const elements = [];
+    let poster;
+    let multipleImages = false;
     let line;
     for (let node = tree.nextNode(), count = 0; node; node = tree.nextNode()) {
       // Large but ordinary title cards can still be verified. An exhausted
       // inspection budget leaves unknown space unpainted.
       if (++count > 160) return null;
       if (node.nodeType === Node.ELEMENT_NODE) {
-        if (node !== title && !node.contains(title) && node.matches(OCCUPIED)) occupied.push(node.getBoundingClientRect());
+        elements.push(node);
+        const blocker = node !== title && !node.contains(title) && node.matches(OCCUPIED);
+        if (node.tagName === 'IMG' || blocker) {
+          const rect = node.getBoundingClientRect();
+          if (blocker) occupied.push({ rect, owner: node });
+          if (node.tagName === 'IMG' && rect.width > 0 && rect.height > 0
+            && getComputedStyle(node).visibility === 'visible') {
+            if (poster) multipleImages = true;
+            else poster = { node, rect };
+          }
+        }
         continue;
       }
       if (node.length > 512) return null;
@@ -118,7 +207,7 @@
           top: text.top, bottom: text.bottom,
         };
         if (rect.right <= rect.left) continue;
-        occupied.push(rect);
+        occupied.push({ rect });
         if (!inTitle) continue;
         if (!line) line = { ...rect };
         else if (rect.top < line.bottom && rect.bottom > line.top) {
@@ -128,31 +217,41 @@
       }
     }
     if (!line) return null;
+    const viewportBounds = { left: 0, top: 0, right: view.width, bottom: view.height };
     const y = (line.top + line.bottom - HEIGHT) / 2;
     const leading = line.left - GAP - WIDTH;
     const trailing = line.right + GAP;
-    for (const x of rtl ? [trailing, leading] : [leading, trailing]) {
-      if (x < Math.max(0, container.left) || x + WIDTH > Math.min(view.width, container.right)
-        || y < Math.max(0, container.top) || y + HEIGHT > Math.min(view.height, container.bottom)
-        || occupied.some(rect => x < rect.right && x + WIDTH > rect.left && y < rect.bottom && y + HEIGHT > rect.top)) continue;
-      // Check hit targets and clipping as well as rectangles. The shared
-      // overlay is transparent to hit-testing, including its shadow tree.
-      const points = [[1, 1], [WIDTH - 1, 1], [WIDTH / 2, HEIGHT / 2], [1, HEIGHT - 1], [WIDTH - 1, HEIGHT - 1]];
-      const checked = new Set();
-      if (points.every(([dx, dy]) => {
-        const hit = document.elementFromPoint(x + dx, y + dy);
-        if (!hit || !card.contains(hit)) return false;
-        const target = hit.closest(OCCUPIED);
-        if (target && !target.contains(title)) return false;
-        for (let element = hit; element && card.contains(element); element = element.parentElement) {
-          if (checked.has(element)) break;
-          checked.add(element);
-          if (IMAGE.test(getComputedStyle(element).backgroundImage)) return false;
-        }
-        return true;
-      })) return { x, y };
+    if (record.titlePaintable) {
+      for (const x of rtl ? [trailing, leading] : [leading, trailing]) {
+        if (!fits(x, y, container) || !fits(x, y, viewportBounds)
+          || occupied.some(({ rect }) => intersects(x, y, rect))) continue;
+        if (clearHitPoints(x, y, title, card)) return { x, y };
+      }
     }
-    return null;
+    if (!poster || multipleImages) return null;
+    const { node, rect } = poster;
+    record.poster = node;
+    if (!node.complete || !node.naturalWidth || rect.width < 96 || rect.height < 128 || rect.height <= rect.width
+      || rect.bottom > line.top + 2 || rect.right <= line.left || rect.left >= line.right
+      || !documentPositioned(node, view)) return null;
+
+    const x = rect.left + POSTER_INSET;
+    const top = rect.top + POSTER_INSET;
+    if (!fits(x, top, rect) || !fits(x, top, container)
+      || occupied.some(({ rect: box, owner }) => intersects(x, top, box) && (!owner || !ownsPosterHit(owner, node)))) return null;
+    // Recheck when scrolling moves this exact corner across a viewport edge,
+    // even if the enclosing card remains inside both observer thresholds.
+    const inView = fits(x, top, viewportBounds);
+    posterSlots.set(record, { x: x + window.scrollX, y: top + window.scrollY, inView });
+    if (!inView || !clearHitPoints(x, top, title, card, node) || !clearPosterPseudos(node, card, x, top)) return null;
+    // Pointer-transparent positioned overlays may be absent from hit tests.
+    if (elements.some(element => {
+      if (element.contains(node) || node.contains(element) || !intersects(x, top, element.getBoundingClientRect())) return false;
+      const style = getComputedStyle(element);
+      return style.visibility === 'visible' && style.opacity !== '0' && (style.position !== 'static'
+        || style.backgroundImage !== 'none' || style.backgroundColor !== 'rgba(0, 0, 0, 0)');
+    })) return null;
+    return { x, y: top };
   }
 
   function drawMark(mark) {
@@ -200,10 +299,17 @@
     for (const record of layout) {
       if (measured.length >= 16 || performance.now() >= deadline) break;
       layout.delete(record);
+      posterSlots.delete(record);
+      const oldPoster = record.poster;
+      record.poster = null;
       let point = null;
-      if (drawable && near.has(record) && record.mark && record.paintable) {
+      if (drawable && near.has(record) && record.mark && record.paintable && record.titlePaintable !== undefined) {
         view ??= { width: document.documentElement.clientWidth, height: window.innerHeight, unsafe: unsafeRoot(), flow: new Map() };
         if (!view.unsafe) point = positionFor(record, view);
+      }
+      if (record.poster !== oldPoster) {
+        if (oldPoster) { sizes.unobserve(oldPoster); paintViewport.unobserve(oldPoster); }
+        if (record.poster) { sizes.observe(record.poster); paintViewport.observe(record.poster); }
       }
       measured.push({ record, point });
     }
@@ -235,6 +341,7 @@
     expiresAt = 0;
     clearTimeout(expiryTimer);
     expiryTimer = null;
+    posterSlots.clear();
     for (const record of near) {
       erase(record);
       record.mark = undefined;
@@ -274,9 +381,13 @@
     if (!title.matches(TITLE) || title.closest(EXCLUDED)
       || title.children.length > 4) return null;
     const descendants = document.createTreeWalker(title, NodeFilter.SHOW_ELEMENT);
+    let imageLink = false;
     for (let child = descendants.nextNode(), count = 0; child; child = descendants.nextNode()) {
       if (++count > 32 || child.matches(TITLE)) return null;
+      if (child.tagName === 'IMG' && title.tagName === 'A') imageLink = true;
     }
+    // An image-only poster link must not claim the repeated card before its title.
+    if (imageLink && !boundedText(title, null, 360).trim()) return null;
     for (let card = title, depth = 0; card && depth < 6; card = card.parentElement, depth++) {
       if (card.matches('main,body,html,h1')) return null;
       // A card is a repeated container or a link, rather than repeated fields
@@ -344,10 +455,13 @@
     reread.delete(record);
     layout.delete(record);
     near.delete(record);
+    posterSlots.delete(record);
     viewport.unobserve(record.card);
+    paintViewport.unobserve(record.card);
     paintViewport.unobserve(record.title);
     sizes.unobserve(record.card);
     sizes.unobserve(record.title);
+    if (record.poster) { sizes.unobserve(record.poster); paintViewport.unobserve(record.poster); }
   }
 
   function register(title) {
@@ -561,6 +675,10 @@
     if (changeRoute()) return;
     for (const mutation of mutations) {
       const target = mutation.target.nodeType === Node.ELEMENT_NODE ? mutation.target : mutation.target.parentElement;
+      if (mutation.type === 'attributes' && /^(?:src|srcset|sizes)$/u.test(mutation.attributeName)) {
+        queueImageLayout(target);
+        continue;
+      }
       let changed = mutation.type !== 'childList';
       for (const node of mutation.addedNodes) {
         changed = true;
@@ -586,10 +704,15 @@
     active = true;
     paintViewport = new IntersectionObserver(entries => {
       for (const entry of entries) {
-        const record = records.get(candidateCards.get(entry.target));
+        const record = records.get(entry.target) || records.get(candidateCards.get(entry.target)) || enclosingRecord(entry.target);
         if (!record || !near.has(record)) continue;
-        record.paintable = entry.isIntersecting;
-        if (entry.isIntersecting && record.mark && !record.host) layout.add(record);
+        if (entry.target === record.poster) { layout.add(record); continue; }
+        if (entry.target !== record.title && entry.target !== record.card) continue;
+        const field = entry.target === record.title ? 'titlePaintable' : 'paintable';
+        const changed = record[field] !== entry.isIntersecting;
+        record[field] = entry.isIntersecting;
+        if (record.card === record.title) record.paintable = entry.isIntersecting;
+        if (record.mark && (changed || entry.isIntersecting && (!record.host || posterSlots.has(record)))) layout.add(record);
       }
       if (layout.size) schedule(0);
     }, { threshold: [0, 0.5, 1] });
@@ -600,8 +723,8 @@
     sizes = new ResizeObserver(entries => {
       for (const { target } of entries) {
         if (target === document.body) { refreshGeometry(); continue; }
-        const card = records.get(target) || records.get(candidateCards.get(target));
-        if (near.has(card)) layout.add(card);
+        const card = records.get(target) || records.get(candidateCards.get(target)) || enclosingRecord(target);
+        if (near.has(card) && [card.card, card.title, card.poster].includes(target)) layout.add(card);
       }
       if (layout.size) schedule(0);
     });
@@ -612,6 +735,7 @@
         if (!record) continue;
         if (entry.isIntersecting) {
           near.add(record);
+          paintViewport.observe(record.card);
           paintViewport.observe(record.title);
           sizes.observe(record.card);
           sizes.observe(record.title);
@@ -628,10 +752,18 @@
           dirty.delete(record);
           reread.delete(record);
           layout.delete(record);
+          posterSlots.delete(record);
           record.paintable = false;
+          record.titlePaintable = undefined;
+          paintViewport.unobserve(record.card);
           paintViewport.unobserve(record.title);
           sizes.unobserve(record.card);
           sizes.unobserve(record.title);
+          if (record.poster) {
+            sizes.unobserve(record.poster);
+            paintViewport.unobserve(record.poster);
+            record.poster = null;
+          }
           erase(record);
         }
       }
@@ -639,7 +771,7 @@
     }, { rootMargin: '300px' });
     observer = new MutationObserver(changed);
     observer.observe(document.body, { subtree: true, childList: true, characterData: true,
-      attributes: true, attributeFilter: ['title', 'class', 'style', 'dir', 'hidden'] });
+      attributes: true, attributeFilter: ['title', 'class', 'style', 'dir', 'hidden', 'src', 'srcset', 'sizes'] });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'dir'] });
     roots.add(document.body);
     schedule();
@@ -678,6 +810,7 @@
     layoutRoots.clear();
     reread.clear();
     layout.clear();
+    posterSlots.clear();
     layer?.remove();
     overlay = layer = null;
   }
@@ -740,11 +873,41 @@
     refreshAll = true;
     schedule(0);
   }
+  function enclosingRecord(element) {
+    for (let node = element, depth = 0; node && depth < 12; node = node.parentElement, depth++) {
+      const record = records.get(node);
+      if (record) return record;
+    }
+    return null;
+  }
+  function queueImageLayout(element) {
+    if (!active || !['IMG', 'SOURCE'].includes(element?.tagName)) return;
+    const record = enclosingRecord(element);
+    if (!near.has(record) || !record.mark) return;
+    layout.add(record);
+    schedule(0);
+  }
+  document.addEventListener('load', event => queueImageLayout(event.target), true);
+  function refreshPosterInteraction(event) {
+    if (!posterSlots.size || !(event.target instanceof Element)) return;
+    const record = enclosingRecord(event.target);
+    if (!posterSlots.has(record)) return;
+    layout.add(record);
+    schedule(0);
+  }
+  for (const event of ['pointerover', 'pointerout', 'focusin', 'focusout']) {
+    document.addEventListener(event, refreshPosterInteraction, true);
+  }
   function refreshAnimated(event) {
-    if (!active || !(event.target instanceof Element) || event.pseudoElement) return;
+    if (!active || !(event.target instanceof Element)) return;
     const element = event.target;
+    if (event.pseudoElement) {
+      const record = enclosingRecord(element);
+      if (posterSlots.has(record)) { layout.add(record); schedule(0); }
+      return;
+    }
     if (!moving(element) && !animated.delete(element)) return;
-    const record = records.get(element) || records.get(candidateCards.get(element));
+    const record = records.get(candidateCards.get(element)) || enclosingRecord(element);
     if (near.has(record)) layout.add(record);
     else layoutRoots.add(element);
     schedule(0);
@@ -754,9 +917,20 @@
   }
   window.addEventListener('resize', refreshGeometry);
   window.addEventListener('scroll', event => {
-    // The document-anchored layer moves with ordinary scrolling. Only
-    // nested scrollers change positions relative to that layer.
-    if (event.target !== document && event.target !== window) refreshGeometry();
+    // The document-anchored layer moves with ordinary scrolling. Check only
+    // known poster corners for a visibility boundary, without reading cards.
+    if (event.target !== document && event.target !== window) { refreshGeometry(); return; }
+    if (!posterSlots.size) return;
+    const left = window.scrollX;
+    const top = window.scrollY;
+    const viewportBounds = { left, top, right: left + document.documentElement.clientWidth, bottom: top + window.innerHeight };
+    for (const [record, slot] of posterSlots) {
+      const inView = fits(slot.x, slot.y, viewportBounds);
+      if (inView === slot.inView) continue;
+      slot.inView = inView;
+      layout.add(record);
+    }
+    if (layout.size) schedule(0);
   }, { capture: true, passive: true });
   window.addEventListener('pageshow', event => { if (event.persisted) void probe(); });
   document.addEventListener('visibilitychange', () => {
