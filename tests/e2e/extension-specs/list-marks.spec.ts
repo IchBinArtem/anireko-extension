@@ -17,15 +17,26 @@ const { createListMarksFixture } = require('./fixture-server.cjs') as {
     statistics: { pathname: string; payload: { event?: string; events?: unknown[] } }[];
   };
 };
-const mark = '[data-anireko-list-mark]';
 const endpoint = '/api/extension/list-marks.php?expected_user_id=18';
 
 const instrumentation = `
   (() => {
     const original = document.createTreeWalker.bind(document);
-    let full = 0, nodes = 0;
+    let full = 0, nodes = 0, textWalks = 0, geometryReads = 0, groups = 0, messages = 0, overlay;
+    const timer = window.setTimeout.bind(window);
+    let idle;
+    window.setTimeout = (callback, delay, ...args) => {
+      const id = timer(callback, delay, ...args);
+      if (delay === 60000) idle = () => { clearTimeout(id); callback(...args); };
+      return id;
+    };
+    document.addEventListener('test-list-marks-idle', () => idle?.());
     document.createTreeWalker = (root, ...args) => {
       const walker = original(root, ...args);
+      if (args[0] === (NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)) {
+        if (args[1]) textWalks++;
+        else geometryReads++;
+      }
       if (root !== document.body) return walker;
       document.body.dataset.testFullWalks = String(++full);
       const next = walker.nextNode.bind(walker);
@@ -36,8 +47,33 @@ const instrumentation = `
       };
       return walker;
     };
+    const attach = Element.prototype.attachShadow;
+    const shadows = new WeakMap();
+    Element.prototype.attachShadow = function (...args) {
+      const shadow = attach.apply(this, args);
+      shadows.set(this, shadow);
+      if (this.tagName === 'DIV') overlay = shadow;
+      return shadow;
+    };
+    document.addEventListener('test-list-marks-read', () => {
+      const marks = overlay?.host.isConnected ? [...overlay.children].map(node => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+        return { card: hit?.closest('.card')?.id, x, y, width, height,
+          onControl: Boolean(hit?.closest('button,img')),
+          label: shadows.get(node).firstElementChild.getAttribute('aria-label') };
+      }) : [];
+      document.documentElement.dataset.testMarksState = JSON.stringify({
+        marks, full, textWalks, geometryReads, groups, messages,
+        private: !overlay || (overlay.host.shadowRoot === null && overlay.host.textContent === '')
+      });
+    });
     const send = chrome.runtime.sendMessage.bind(chrome.runtime);
     chrome.runtime.sendMessage = async (...args) => {
+      if (args[0]?.type === 'list-marks' && args[0].keys.length) {
+        messages++;
+        groups += args[0].keys.length;
+      }
       const reply = await send(...args);
       if (args[0]?.type === 'list-marks' && !args[0].keys.length) {
         document.body.dataset.testMarksProbe = reply?.enabled ? 'enabled' : 'disabled';
@@ -51,7 +87,7 @@ const instrumentation = `
 
 const test = baseTest.extend<{
   app: { page: Page; worker: Worker; list: string; fixture: ReturnType<typeof createListMarksFixture>;
-    expectLabel(i: number, label: string): Promise<void> };
+    expectLabel(i: number | string, label: string | null): Promise<void> };
 }>({
   app: async ({}, use) => {
     const fixture = createListMarksFixture();
@@ -75,18 +111,8 @@ const test = baseTest.extend<{
       });
       const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
       const page = await context.newPage();
-      const session = await context.newCDPSession(page);
-      const expectLabel = async (i: number, label: string) => {
-        await expect.poll(async () => {
-          const { root } = await session.send('DOM.getDocument');
-          const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector: `#card-${i} ${mark}` });
-          if (!nodeId) return null;
-          const { node } = await session.send('DOM.describeNode', { nodeId, depth: 2, pierce: true });
-          const shadow = node.shadowRoots?.[0];
-          const attributes = shadow?.shadowRootType === 'closed' ? shadow.children?.[0]?.attributes ?? [] : [];
-          const at = attributes.indexOf('aria-label');
-          return at < 0 ? null : attributes[at + 1];
-        }).toBe(label);
+      const expectLabel = async (i: number | string, label: string | null) => {
+        await expect.poll(async () => (await marksState(page)).marks.find(mark => mark.card === `card-${i}`)?.label ?? null).toBe(label);
       };
       await use({ page, worker, fixture, list: `${origin}/list-marks.html`, expectLabel });
     } finally {
@@ -108,12 +134,16 @@ async function enableMarks(worker: Worker, { diagnostics = false, enabled = true
   }), { diagnostics, enabled });
 }
 
-const cardMark = (page: Page, i: number) => page.locator(`#card-${i} ${mark}`);
-const publicMark = (page: Page, i: number) => cardMark(page, i).evaluate(element => ({
-  attributes: Array.from(element.attributes, attribute => [attribute.name, attribute.value]),
-  text: element.textContent, width: element.getBoundingClientRect().width,
-  height: element.getBoundingClientRect().height, closed: element.shadowRoot === null,
-}));
+type Mark = { card: string; x: number; y: number; width: number; height: number; label: string; onControl: boolean };
+async function marksState(page: Page): Promise<{
+  marks: Mark[]; full: number; textWalks: number; geometryReads: number; groups: number; messages: number; private: boolean;
+}> {
+  return page.evaluate(() => {
+    document.dispatchEvent(new Event('test-list-marks-read'));
+    return JSON.parse(document.documentElement.dataset.testMarksState || '{"marks":[]}');
+  });
+}
+const markCount = (page: Page) => expect.poll(async () => (await marksState(page)).marks.length);
 
 test('render and layout preserve titles at 1280 and 390 pixels', async ({ app }, info) => {
   const { page, worker, fixture, list, expectLabel } = app;
@@ -134,13 +164,13 @@ test('render and layout preserve titles at 1280 and 390 pixels', async ({ app },
   await expectLabel(0, 'Completed');
   await expectLabel(1, 'Episode 12');
   await expectLabel(5, 'Completed');
-  await expect(page.locator(mark)).toHaveCount(3);
-  expect(await page.locator(mark).evaluateAll(nodes => nodes.map(node =>
-    node.parentElement?.matches('h2') && node.parentNode?.firstChild === node))).toEqual([true, true, true]);
+  await markCount(page).toBe(3);
+  expect(await page.locator('[data-anireko-list-mark]').count()).toBe(0);
   expect(await measureTitle()).toEqual(originalTitle);
   expect(await ellipsis.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
-  expect(await publicMark(page, 1)).toEqual(await publicMark(page, 0));
-  expect(await publicMark(page, 0)).toMatchObject({ text: '', width: 28, height: 16, closed: true });
+  const state = await marksState(page);
+  expect(state.private).toBe(true);
+  for (const mark of state.marks) expect(mark).toMatchObject({ width: 28, height: 16, onControl: false });
   expect(fixture.requests).toEqual([endpoint]);
   await page.screenshot({ path: info.outputPath('list-marks-1280.png') });
 
@@ -153,9 +183,47 @@ test('render and layout preserve titles at 1280 and 390 pixels', async ({ app },
   expect(narrow.body).toBeLessThanOrEqual(390);
   expect(await ellipsis.evaluate(node => node.getBoundingClientRect().height)).toBe(originalTitle.titleHeight);
   await page.screenshot({ path: info.outputPath('list-marks-390.png') });
-  await page.goto(`${list}?tight=1`);
+});
+
+test('placement avoids thumbnails and controls and revalidates clipped and RTL cards', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await page.goto(`${list}?representative=1`);
+  await expect(page.locator('body')).toHaveAttribute('data-test-marks-probe', 'disabled');
+  const bounds = async (selector: string) => {
+    const box = await page.locator(selector).boundingBox();
+    if (!box) throw new Error(`Missing bounds for ${selector}`);
+    return box;
+  };
+  const titleRect = await bounds('#card-0 h2');
+  const thumbnail = await bounds('.thumb');
+  await enableMarks(worker);
+  await expectLabel(0, 'Completed');
   await expectLabel(1, 'Episode 12');
-  await expect(cardMark(page, 0)).toHaveCount(0);
+  await expectLabel(5, 'Completed');
+  const desktop = await marksState(page);
+  expect(desktop.marks.map(mark => mark.card).sort()).toEqual(['card-0', 'card-1', 'card-5']);
+  expect(desktop.marks.every(mark => !mark.onControl)).toBe(true);
+  const rtlTitle = await bounds('#card-5 h2');
+  const rtlMark = desktop.marks.find(mark => mark.card === 'card-5')!;
+  expect(rtlMark.x + rtlMark.width).toBeLessThanOrEqual(rtlTitle.x);
+  expect(desktop.marks.find(mark => mark.card === 'card-0')!.x).toBeGreaterThan(thumbnail.x + thumbnail.width);
+  expect(await bounds('#card-0 h2')).toEqual(titleRect);
+
+  await page.setViewportSize({ width: 390, height: 760 });
+  await expectLabel(0, 'Completed');
+  await expectLabel(1, null);
+  await expectLabel(5, null);
+  await markCount(page).toBe(1);
+  await page.setViewportSize({ width: 1280, height: 760 });
+  await expectLabel(1, 'Episode 12');
+  await expectLabel(5, 'Completed');
+  await markCount(page).toBe(3);
+  await page.locator('#card-0').evaluate(card => card.classList.add('blocked'));
+  await expectLabel(0, null);
+  await markCount(page).toBe(2);
+  await page.locator('#card-0').evaluate(card => card.classList.remove('blocked'));
+  await expectLabel(0, 'Completed');
+  expect((await marksState(page)).groups).toBe(desktop.groups);
 });
 
 test('list additions, removal and SPA reuse update only current cards', async ({ app }) => {
@@ -177,22 +245,22 @@ test('list additions, removal and SPA reuse update only current cards', async ({
     card.innerHTML = '<h2>Completed Title</h2>';
     list.append(card);
   });
-  await expect(page.locator(`#card-extra ${mark}`)).toHaveCount(0);
+  await expectLabel('extra', null);
   await page.locator('#card-extra').scrollIntoViewIfNeeded();
-  await expect(page.locator(`#card-extra ${mark}`)).toHaveCount(1);
+  await expectLabel('extra', 'Completed');
   await page.locator('#card-extra').evaluate(node => node.remove());
-  await expect(page.locator(`#card-extra ${mark}`)).toHaveCount(0);
+  await expectLabel('extra', null);
   await page.locator('#card-0 h2').scrollIntoViewIfNeeded();
   await expectLabel(0, 'Episode 12');
   await page.locator('#card-0 h2').evaluate(title => { title.textContent = 'Four Digit Title'; });
   await expectLabel(0, 'Episode 9999');
-  expect(await publicMark(page, 0)).toEqual(await publicMark(page, 1));
+  expect((await marksState(page)).marks.find(mark => mark.card === 'card-0')).toMatchObject({ width: 28, height: 16 });
   await page.evaluate(() => {
     history.pushState({}, '', '/list-marks.html?route=reused');
     document.querySelector('#card-0 h2')!.textContent = 'Homonym';
   });
   await expectLabel(1, 'Episode 12');
-  await expect(cardMark(page, 0)).toHaveCount(0);
+  await expectLabel(0, null);
 });
 
 test('account and switch clear marks and discard a delayed reply', async ({ app }) => {
@@ -202,7 +270,7 @@ test('account and switch clear marks and discard a delayed reply', async ({ app 
   await expectLabel(0, 'Completed');
   fixture.hold = true;
   await worker.evaluate(() => chrome.storage.local.set({ 'list-marks': false }));
-  await expect(page.locator(mark)).toHaveCount(0);
+  await markCount(page).toBe(0);
   await worker.evaluate(() => chrome.storage.local.set({ 'list-marks': true }));
   await expect.poll(() => fixture.pending.length).toBe(1);
   fixture.user = 953;
@@ -213,34 +281,63 @@ test('account and switch clear marks and discard a delayed reply', async ({ app 
   });
   fixture.pending.shift()!();
   await expectLabel(6, 'Completed');
-  await expect(page.locator(mark)).toHaveCount(1);
+  await markCount(page).toBe(1);
   fixture.user = null;
   await worker.evaluate(() => (globalThis as any).AniRekoTestHooks.expirePopupSession());
   await page.evaluate(() => history.pushState({}, '', '/list-marks.html?route=signed-out'));
-  await expect(page.locator(mark)).toHaveCount(0);
+  await markCount(page).toBe(0);
 });
 
-test('1000 cards receive one full walk across 60 noisy frames', async ({ app }, info) => {
-  const { page, worker, list } = app;
+test('1000 cards bound mutations, idle revalidation and scroll', async ({ app }, info) => {
+  const { page, worker, list, fixture, expectLabel } = app;
   await enableMarks(worker);
   const start = performance.now();
   await page.goto(`${list}?large=1`);
-  await expect(cardMark(page, 0)).toHaveCount(1);
+  await expectLabel(0, 'Completed');
   const firstMarkMs = Math.round(performance.now() - start);
   await expect(page.locator('body')).toHaveAttribute('data-test-walk-nodes', '2000');
   const scanMs = Math.round(performance.now() - start);
   expect(await page.locator('.card').count()).toBe(1000);
-  const markedNearViewport = await page.locator(mark).count();
+  const initial = await marksState(page);
   await page.evaluate(async () => {
-    const noise = document.querySelector('#noise')!;
+    const noise = document.createElement('div');
+    document.querySelector('#card-0')!.append(noise);
+    const parts = Array.from({ length: 20 }, () => {
+      const span = document.createElement('span');
+      const text = document.createTextNode(' ');
+      span.append(text);
+      noise.append(span);
+      return text;
+    });
     for (let frame = 0; frame < 60; frame++) {
       await new Promise(requestAnimationFrame);
-      noise.replaceChildren(document.createElement('span'));
+      for (const node of parts) node.data = frame % 2 ? ' ' : '  ';
     }
   });
   await expect(page.locator('body')).toHaveAttribute('data-test-full-walks', '1');
   await expect(page.locator('body')).toHaveAttribute('data-test-walk-nodes', '2000');
-  console.log(JSON.stringify({ cards: 1000, firstMarkMs, scanMs, markedNearViewport, fullWalks: 1, noisyFrames: 60 }));
+  const noise = await marksState(page);
+  expect(noise.groups).toBe(initial.groups);
+  expect(noise.textWalks - initial.textWalks).toBeLessThan(120);
+  const sessions = fixture.sessionRequests;
+  await worker.evaluate(() => (globalThis as any).AniRekoTestHooks.expirePopupSession());
+  await page.evaluate(() => document.dispatchEvent(new Event('test-list-marks-idle')));
+  await expect.poll(async () => (await marksState(page)).groups).toBe(noise.groups + 1);
+  await expect.poll(() => fixture.sessionRequests).toBe(sessions + 1);
+  expect(fixture.requests).toEqual([endpoint]);
+  const idle = await marksState(page);
+  expect(idle.textWalks - noise.textWalks).toBeLessThan(5);
+  await page.locator('#card-650').scrollIntoViewIfNeeded();
+  await expectLabel(650, 'Completed');
+  await expectLabel(0, null);
+  const scroll = await marksState(page);
+  expect(scroll.full).toBe(1);
+  expect(scroll.groups - idle.groups).toBeLessThan(100);
+  console.log(JSON.stringify({ cards: 1000, firstMarkMs, scanMs, marked: initial.marks.length,
+    noisyFrames: 60, noiseGroups: noise.groups - initial.groups, noiseTextWalks: noise.textWalks - initial.textWalks,
+    noiseGeometry: noise.geometryReads - initial.geometryReads, idleGroups: idle.groups - noise.groups,
+    idleTextWalks: idle.textWalks - noise.textWalks, scrollGroups: scroll.groups - idle.groups,
+    scrollGeometry: scroll.geometryReads - idle.geometryReads, fullWalks: scroll.full }));
   await page.screenshot({ path: info.outputPath('list-marks-1000-cards.png') });
 });
 
@@ -260,7 +357,7 @@ test('an unreleased marks endpoint leaves the page alone and produces no failure
   expect(await page.locator('main').innerHTML()).toBe(original);
   await page.goto(`${list}?second=1`);
   await expect(page.locator('body')).toHaveAttribute('data-test-marks-reply', 'unavailable');
-  await expect(page.locator(mark)).toHaveCount(0);
+  await markCount(page).toBe(0);
   expect(await page.locator('main').innerHTML()).toBe(original);
   expect(fixture.requests).toEqual([endpoint]);
   expect(fixture.statistics.flatMap(({ payload }) => payload.events || [])).not.toContainEqual(

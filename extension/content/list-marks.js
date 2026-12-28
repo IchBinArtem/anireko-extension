@@ -8,16 +8,24 @@
     + '.comments,.comment,#comments,[class*="comment-"],[class*="-comment"]';
   const records = new Map();
   const dirty = new Set();
+  const reread = new Set();
+  const layout = new Set();
   const near = new Set();
   const removed = new Set();
   const roots = new Set();
-  const changedTargets = new Set();
-  const ownMarks = new WeakSet();
-  const ready = new Map();
+  const changedTargets = new Map();
   const candidateByContainer = new WeakMap();
+  const candidateCards = new WeakMap();
   let walk;
+  let layoutRoots = new Set();
+  let ancestorPass;
+  let scrollPass;
+  let refreshAll = false;
   let observer;
   let viewport;
+  let sizes;
+  let layer;
+  let overlay;
   let markCount = 0;
   let scanTimer;
   let probeTimer;
@@ -27,27 +35,94 @@
   let route = location.href;
   let snapshot;
   let retryAt = 0;
+  let revalidate = false;
 
-  function drawMark(title, card, mark) {
+  const WIDTH = 28;
+  const HEIGHT = 16;
+  const GAP = 6;
+  const OCCUPIED = 'img,picture,video,canvas,svg,iframe,object,embed,input,button,select,textarea,a,[role="button"],[role="img"]';
+
+  function positionFor({ title, card }, view) {
+    if (!title.isConnected || !card.contains(title)) return null;
     const style = getComputedStyle(title);
+    if (style.visibility !== 'visible') return null;
     const rtl = style.direction === 'rtl';
     const bounds = title.getBoundingClientRect();
     const container = card.getBoundingClientRect();
-    // Use only existing space in the card. A mark must not displace the
-    // title, obscure a neighboring card, or get clipped by an ellipsis box.
-    const inset = parseFloat(rtl ? style.paddingRight : style.paddingLeft) || 0;
-    const gap = style.overflowX === 'visible'
-      ? (rtl ? container.right - bounds.right : bounds.left - container.left) + inset : inset;
-    if (gap < 34 || bounds.height < 16) return null;
+    const tree = document.createTreeWalker(card, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    const occupied = [];
+    let line;
+    for (let node = tree.nextNode(), count = 0; node; node = tree.nextNode()) {
+      if (++count > 64) return null;
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node !== title && !node.contains(title) && node.matches(OCCUPIED)) occupied.push(node.getBoundingClientRect());
+        continue;
+      }
+      if (node.length > 512) return null;
+      if (!node.data.trim()) continue;
+      range.selectNodeContents(node);
+      for (const text of range.getClientRects()) {
+        if (!text.width || !text.height) continue;
+        const inTitle = title.contains(node);
+        const clipped = inTitle && style.overflowX !== 'visible';
+        const rect = {
+          left: clipped ? Math.max(bounds.left, text.left) : text.left,
+          right: clipped ? Math.min(bounds.right, text.right) : text.right,
+          top: text.top, bottom: text.bottom,
+        };
+        if (rect.right <= rect.left) continue;
+        occupied.push(rect);
+        if (!inTitle) continue;
+        if (!line) line = { ...rect };
+        else if (rect.top < line.bottom && rect.bottom > line.top) {
+          line.left = Math.min(line.left, rect.left);
+          line.right = Math.max(line.right, rect.right);
+        }
+      }
+    }
+    if (!line) return null;
+    const y = (line.top + line.bottom - HEIGHT) / 2;
+    const leading = line.left - GAP - WIDTH;
+    const trailing = line.right + GAP;
+    for (const x of rtl ? [trailing, leading] : [leading, trailing]) {
+      if (x < Math.max(0, container.left) || x + WIDTH > Math.min(view.width, container.right)
+        || y < Math.max(0, container.top) || y + HEIGHT > Math.min(view.height, container.bottom)
+        || occupied.some(rect => x < rect.right && x + WIDTH > rect.left && y < rect.bottom && y + HEIGHT > rect.top)) continue;
+      // Check hit targets and clipping as well as rectangles. The shared
+      // overlay is transparent to hit-testing, including its shadow tree.
+      const points = [[1, 1], [WIDTH - 1, 1], [WIDTH / 2, HEIGHT / 2], [1, HEIGHT - 1], [WIDTH - 1, HEIGHT - 1]];
+      const checked = new Set();
+      if (points.every(([dx, dy]) => {
+        const hit = document.elementFromPoint(x + dx, y + dy);
+        if (!hit || !card.contains(hit)) return false;
+        const target = hit.closest(OCCUPIED);
+        if (target && !target.contains(title)) return false;
+        for (let element = hit; element && card.contains(element); element = element.parentElement) {
+          if (checked.has(element)) break;
+          checked.add(element);
+          if (getComputedStyle(element).backgroundImage !== 'none') return false;
+        }
+        return true;
+      })) return { x, y };
+    }
+    return null;
+  }
+
+  function drawMark(mark) {
+    if (!overlay) {
+      layer = document.createElement('div');
+      layer.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;'
+        + 'pointer-events:none!important;z-index:2147483647!important;contain:strict!important';
+      overlay = layer.attachShadow({ mode: 'closed' });
+      document.documentElement.append(layer);
+    }
     const completed = mark.status === 'completed';
     const host = document.createElement('span');
-    ownMarks.add(host);
     host.setAttribute('data-anireko-list-mark', '');
     const ru = chrome.i18n.getUILanguage().startsWith('ru');
     // The page can measure the host, so its box is the same for every state.
-    host.style.cssText = 'all:initial!important;position:absolute!important;display:block!important;width:28px!important;'
-      + 'height:16px!important;pointer-events:none!important;'
-      + `transform:translateX(${rtl ? 34 : -34}px)!important`;
+    host.style.cssText = 'position:absolute;display:block;width:28px;height:16px;pointer-events:none';
     const label = document.createElement('span');
     label.setAttribute('role', 'img');
     label.setAttribute('aria-label', completed ? (ru ? 'Просмотрено' : 'Completed')
@@ -66,9 +141,37 @@
       label.append(icon);
     } else label.textContent = String(mark.episode);
     host.attachShadow({ mode: 'closed' }).append(label);
-    // In front of the text: a clipped long title must not hide or wrap the mark.
-    title.prepend(host);
+    overlay.append(host);
     return host;
+  }
+
+  function placeBatch(deadline) {
+    const measured = [];
+    let view;
+    for (const record of layout) {
+      if (measured.length >= 16 || performance.now() >= deadline) break;
+      layout.delete(record);
+      let point = null;
+      if (near.has(record) && record.mark) {
+        view ??= { width: document.documentElement.clientWidth, height: window.innerHeight };
+        point = positionFor(record, view);
+      }
+      measured.push({ record, point });
+    }
+    for (const { record, point } of measured) {
+      if (!point) { erase(record); continue; }
+      if (record.host && (record.painted.status !== record.mark.status || record.painted.episode !== record.mark.episode)) {
+        erase(record);
+      }
+      if (!record.host && markCount < 500) {
+        record.host = drawMark(record.mark);
+        record.painted = record.mark;
+        markCount++;
+      }
+      if (!record.host) continue;
+      const transform = `translate(${point.x}px,${point.y}px)`;
+      if (record.host.style.transform !== transform) record.host.style.transform = transform;
+    }
   }
 
   function similarCard(left, right) {
@@ -89,7 +192,7 @@
 
   function cardFor(title, remember = false) {
     if (!title.matches(TITLE) || title.closest(EXCLUDED)
-      || title.children.length - Number(ownMarks.has(title.firstElementChild)) > 4) return null;
+      || title.children.length > 4) return null;
     const descendants = document.createTreeWalker(title, NodeFilter.SHOW_ELEMENT);
     for (let child = descendants.nextNode(), count = 0; child; child = descendants.nextNode()) {
       if (++count > 32 || child.matches(TITLE)) return null;
@@ -141,6 +244,7 @@
     if (!record.title.isConnected || cardFor(record.title) !== record.card) return null;
     const raw = titleText(record.title);
     if (raw.length < 3 || raw.length > 180 || contradictsTitle(record.title, record.card, raw)) return null;
+    if (record.candidate?.raw === raw) return record.candidate;
     const keys = titleKeys(raw);
     return keys.length && keys.length <= MAX_KEYS ? { raw, keys } : null;
   }
@@ -149,6 +253,7 @@
     if (!record.host) return;
     record.host.remove();
     record.host = null;
+    record.painted = null;
     markCount--;
   }
 
@@ -156,19 +261,24 @@
     erase(record);
     records.delete(record.card);
     dirty.delete(record);
+    reread.delete(record);
+    layout.delete(record);
     near.delete(record);
-    ready.delete(record);
     viewport.unobserve(record.card);
+    sizes.unobserve(record.card);
+    sizes.unobserve(record.title);
   }
 
   function register(title) {
     if (!title.matches(TITLE)) return;
+    if (records.get(candidateCards.get(title))?.title === title) return;
     const card = cardFor(title, true);
     if (!card) return;
     const existing = records.get(card);
     if (existing?.title.isConnected && card.contains(existing.title)) return;
     if (existing) forget(existing);
-    records.set(card, { card, title, revision: 0, host: null, raw: null });
+    candidateCards.set(title, card);
+    records.set(card, { card, title, revision: 0, host: null, candidate: null, mark: undefined, checked: false });
     viewport.observe(card);
   }
 
@@ -176,15 +286,16 @@
     for (let node = element, depth = 0; node && depth < 8; node = node.parentElement, depth++) {
       const record = records.get(node);
       if (!record) continue;
-      record.revision++;
-      if (near.has(record)) dirty.add(record);
-      return;
+      if (near.has(record)) reread.add(record);
+      else record.checked = false;
+      return record;
     }
+    return null;
   }
 
-  function schedule() {
+  function schedule(delay = 45) {
     if (!active || scanTimer) return;
-    scanTimer = setTimeout(scan, 45);
+    scanTimer = setTimeout(scan, delay);
   }
 
   function scan() {
@@ -192,25 +303,57 @@
     if (changeRoute() || !active) return;
     const deadline = performance.now() + 5;
     for (let count = 0; count < 200 && performance.now() < deadline; count++) {
-      const target = changedTargets.values().next().value;
-      if (target) {
+      const change = changedTargets.entries().next().value;
+      if (change) {
+        const [target, descendantsChanged] = change;
         changedTargets.delete(target);
-        invalidateAround(target);
-        const title = target.closest(TITLE);
-        if (title) register(title);
+        if (!invalidateAround(target)) {
+          if (descendantsChanged) layoutRoots.add(target);
+          const title = target.closest(TITLE);
+          if (title) register(title);
+        }
         continue;
       }
-      const result = ready.values().next().value;
-      if (result) {
-        const { record, mark, raw, revision } = result;
-        ready.delete(record);
-        if (records.get(record.card) !== record || record.revision !== revision || !near.has(record)
-          || readCandidate(record)?.raw !== raw) continue;
-        if (!mark) erase(record);
-        else if (!record.host && markCount < 500) {
-          record.host = drawMark(record.title, record.card, mark);
-          if (record.host) markCount++;
+      if (!ancestorPass && layoutRoots.size) {
+        ancestorPass = { roots: layoutRoots, cards: near.values() };
+        layoutRoots = new Set();
+      }
+      if (ancestorPass) {
+        const card = ancestorPass.cards.next().value;
+        if (!card) ancestorPass = null;
+        else {
+          for (let element = card.card; element; element = element.parentElement) {
+            if (!ancestorPass.roots.has(element)) continue;
+            reread.add(card);
+            break;
+          }
         }
+        continue;
+      }
+      if (refreshAll && !scrollPass) {
+        refreshAll = false;
+        scrollPass = near.values();
+      }
+      if (scrollPass) {
+        const card = scrollPass.next().value;
+        if (!card) scrollPass = null;
+        else if (card.mark) layout.add(card);
+        continue;
+      }
+      const record = reread.values().next().value;
+      if (record) {
+        reread.delete(record);
+        if (!record.title.isConnected || !record.card.contains(record.title)) { forget(record); continue; }
+        const next = readCandidate(record);
+        record.checked = true;
+        if (next?.raw !== record.candidate?.raw) {
+          record.revision++;
+          record.mark = undefined;
+          if (next) dirty.add(record);
+          else dirty.delete(record);
+        } else if (next && record.mark === undefined) dirty.add(record);
+        record.candidate = next;
+        layout.add(record);
         continue;
       }
       if (!walk) {
@@ -239,9 +382,14 @@
       walk.current = walk.nodes.nextNode();
       if (!walk.current) walk = null;
     }
-    if (!pending && dirty.size && Date.now() >= retryAt) void matchVisible();
-    if (walk || roots.size || removed.size || changedTargets.size || ready.size
-      || (!pending && dirty.size && Date.now() >= retryAt)) schedule();
+    // Do not interleave placement with candidate parsing or discovery.
+    if (layout.size && !changedTargets.size && !reread.size && !ancestorPass) placeBatch(deadline);
+    if (layer && !layout.size && !scrollPass && !refreshAll) layer.style.removeProperty('visibility');
+    if (!pending && (dirty.size || revalidate) && Date.now() >= retryAt
+      && !changedTargets.size && !reread.size) void matchVisible();
+    if (walk || roots.size || removed.size || changedTargets.size || reread.size || layout.size
+      || layoutRoots.size || ancestorPass || scrollPass || refreshAll
+      || (!pending && (dirty.size || revalidate) && Date.now() >= retryAt)) schedule(0);
   }
 
   async function matchVisible() {
@@ -250,17 +398,23 @@
     const deadline = performance.now() + 5;
     for (const record of dirty) {
       if (performance.now() >= deadline || candidates.length >= 24) break;
-      const candidate = readCandidate(record);
+      const candidate = record.candidate;
       if (candidate && keyCount + candidate.keys.length > MAX_KEYS) break;
       dirty.delete(record);
-      if (record.raw !== (candidate?.raw ?? null) || (record.host && record.host.parentNode !== record.title)) {
-        erase(record);
-      }
-      record.raw = candidate?.raw ?? null;
       if (!candidate) continue;
       keyCount += candidate.keys.length;
       candidates.push({ record, candidate, revision: record.revision });
     }
+    // Reuse one current candidate for the worker's existing minute session
+    // check. The reply version determines whether the other matches expired.
+    if (revalidate && !candidates.length) {
+      for (const record of near) {
+        if (!record.candidate) continue;
+        candidates.push({ record, candidate: record.candidate, revision: record.revision });
+        break;
+      }
+    }
+    revalidate = false;
     if (!candidates.length) return;
     const captured = epoch;
     pending = true;
@@ -268,22 +422,31 @@
     if (captured !== epoch || changeRoute()) return;
     pending = false;
     if (!reply?.available) {
-      ready.clear();
-      for (const record of near) { erase(record); dirty.add(record); }
+      for (const record of near) { record.mark = undefined; layout.add(record); }
       retryAt = reply?.retryAt || Date.now() + 60_000;
       refreshVisible(retryAt - Date.now());
+      schedule(0);
       return;
     }
-    if (snapshot !== undefined && snapshot !== reply.snapshot) {
-      ready.clear();
-      for (const record of near) { erase(record); dirty.add(record); }
+    if (retryAt || (snapshot !== undefined && snapshot !== reply.snapshot)) {
+      for (const record of near) {
+        record.mark = undefined;
+        layout.add(record);
+        if (record.candidate) dirty.add(record);
+      }
     }
+    retryAt = 0;
     snapshot = reply.snapshot;
     for (const [i, { record, candidate, revision }] of candidates.entries()) {
-      ready.set(record, { record, raw: candidate.raw, revision, mark: reply.matches[i] });
+      if (record.revision !== revision || record.candidate?.raw !== candidate.raw || !near.has(record)) continue;
+      const mark = reply.matches[i];
+      if (record.painted?.status !== mark?.status || record.painted?.episode !== mark?.episode) layout.add(record);
+      record.mark = mark;
+      record.matchedSnapshot = snapshot;
+      dirty.delete(record);
     }
     refreshVisible(60_000);
-    schedule();
+    schedule(0);
   }
 
   function changed(mutations) {
@@ -292,16 +455,17 @@
       const target = mutation.target.nodeType === Node.ELEMENT_NODE ? mutation.target : mutation.target.parentElement;
       let changed = mutation.type !== 'childList';
       for (const node of mutation.addedNodes) {
-        if (ownMarks.has(node)) continue;
         changed = true;
         if (node.nodeType === Node.ELEMENT_NODE) roots.add(node);
       }
       for (const node of mutation.removedNodes) {
-        if (ownMarks.has(node)) continue;
         changed = true;
         if (node.nodeType === Node.ELEMENT_NODE && records.size) removed.add(node);
       }
-      if (changed && target) changedTargets.add(target);
+      if (changed && target) {
+        const descendantsChanged = mutation.type === 'attributes' && mutation.attributeName !== 'title';
+        changedTargets.set(target, descendantsChanged || changedTargets.get(target));
+      }
     }
     if (roots.size || removed.size || changedTargets.size) schedule();
   }
@@ -309,24 +473,45 @@
   function start() {
     if (active) return;
     active = true;
+    sizes = new ResizeObserver(entries => {
+      for (const { target } of entries) {
+        const card = records.get(target) || records.get(candidateCards.get(target));
+        if (near.has(card)) layout.add(card);
+      }
+      if (layout.size) schedule(0);
+    });
     viewport = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const record = records.get(entry.target);
         if (!record) continue;
         if (entry.isIntersecting) {
           near.add(record);
-          if (!record.host) dirty.add(record);
+          sizes.observe(record.card);
+          sizes.observe(record.title);
+          if (!record.checked) reread.add(record);
+          else if (record.candidate) {
+            if (record.mark === undefined || record.matchedSnapshot !== snapshot) {
+              record.mark = undefined;
+              dirty.add(record);
+            }
+            layout.add(record);
+          }
         } else {
           near.delete(record);
           dirty.delete(record);
+          reread.delete(record);
+          layout.delete(record);
+          sizes.unobserve(record.card);
+          sizes.unobserve(record.title);
           erase(record);
         }
       }
-      if (dirty.size) schedule();
+      if (reread.size || layout.size || dirty.size) schedule(0);
     }, { rootMargin: '300px' });
     observer = new MutationObserver(changed);
     observer.observe(document.body, { subtree: true, childList: true, characterData: true,
-      attributes: true, attributeFilter: ['title'] });
+      attributes: true, attributeFilter: ['title', 'class', 'style', 'dir', 'hidden'] });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'dir'] });
     roots.add(document.body);
     schedule();
   }
@@ -334,6 +519,9 @@
   function stop() {
     epoch++;
     active = pending = false;
+    revalidate = false;
+    refreshAll = false;
+    ancestorPass = scrollPass = null;
     snapshot = undefined;
     retryAt = 0;
     clearTimeout(scanTimer);
@@ -343,6 +531,7 @@
     walk = null;
     observer?.disconnect();
     viewport?.disconnect();
+    sizes?.disconnect();
     for (const record of records.values()) erase(record);
     records.clear();
     dirty.clear();
@@ -350,7 +539,11 @@
     removed.clear();
     roots.clear();
     changedTargets.clear();
-    ready.clear();
+    layoutRoots.clear();
+    reread.clear();
+    layout.clear();
+    layer?.remove();
+    overlay = layer = null;
   }
 
   function changeRoute() {
@@ -383,8 +576,8 @@
       probeTimer = null;
       if (document.hidden) return;
       if (Date.now() < retryAt) { refreshVisible(retryAt - Date.now()); return; }
-      for (const record of near) dirty.add(record);
-      if (dirty.size) schedule();
+      revalidate = near.size > 0;
+      if (revalidate) schedule(0);
     }, Math.max(0, delay));
   }
 
@@ -399,6 +592,14 @@
   window.addEventListener('popstate', changeRoute);
   window.addEventListener('hashchange', changeRoute);
   window.addEventListener('pagehide', stop);
+  function refreshGeometry() {
+    if (!active || !near.size) return;
+    if (layer) layer.style.setProperty('visibility', 'hidden', 'important');
+    refreshAll = true;
+    schedule(0);
+  }
+  window.addEventListener('resize', refreshGeometry);
+  window.addEventListener('scroll', refreshGeometry, { capture: true, passive: true });
   window.addEventListener('pageshow', event => { if (event.persisted) void probe(); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;

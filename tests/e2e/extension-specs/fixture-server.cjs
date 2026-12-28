@@ -527,11 +527,14 @@ pages['/compact-anime.html'] = [
   pages['/anime.html'][1].replace(/Расхититель гробниц(?: — смотреть аниме онлайн| — аниме| аниме)?/gu, compactTitle),
 ];
 
+const longWatching = 'Watching Title With A Very Long Subtitle About The Adventurers And Their Journey Across The World';
+const longCompleted = 'Completed Title With A Very Long Subtitle About The Adventures And Their Journey Across The World';
+
 function listMarksResponse(user, expected, missing = false) {
   const status = !user ? 401 : expected !== user ? 409 : missing ? 404 : 200;
   const items = user === 18 ? [
-    { anime_id: 1, status: 'completed', episode: null, keys: ['completed title', 'alt completed'] },
-    { anime_id: 2, status: 'watching', episode: 12, keys: ['watching title', 'title tv 2'] },
+    { anime_id: 1, status: 'completed', episode: null, keys: ['completed title', 'alt completed', longCompleted.toLowerCase()] },
+    { anime_id: 2, status: 'watching', episode: 12, keys: ['watching title', 'title tv 2', longWatching.toLowerCase()] },
     { anime_id: 3, status: 'watching', episode: null, keys: ['unknown episode'] },
     { anime_id: 4, status: 'completed', episode: null, keys: ['historic title 2011'] },
     { anime_id: 6, status: 'watching', episode: 9999, keys: ['four digit title'] },
@@ -584,18 +587,33 @@ function createListMarksFixture() {
         '<h2 title="Completed Title">Completed Ti…</h2>', '<h2>Other Account Title</h2>',
         '<h2>Historic Title (2011)</h2><time>2020</time>', '<h2>Title [ТВ-2]</h2><span>ТВ-1</span>',
       ];
-      if (new URL(request.url, 'http://localhost').searchParams.has('tight')) {
-        titles[0] = '<h2 style="padding-inline-start:0">Completed Title</h2>';
+      const params = new URL(request.url, 'http://localhost').searchParams;
+      const representative = params.has('representative');
+      if (representative) {
+        titles[0] = '<button class="thumb" aria-label="Thumbnail"></button><h2>Completed Title</h2><button class="action">More</button>';
+        titles[1] = `<h2 class="clip" title="${longWatching}">${longWatching}</h2>`;
+        titles[5] = `<h2 dir="rtl" class="clip" title="${longCompleted}">${longCompleted}</h2>`;
       }
-      const large = new URL(request.url, 'http://localhost').searchParams.has('large');
+      const large = params.has('large');
       if (large) while (titles.length < 1000) titles.push('<h2>Completed Title</h2>');
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       response.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Anime list</title>
         <style>body {font:16px system-ui} #cards {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
         .card {border:1px solid #ccc;padding:6px;min-height:50px} h2 {font-size:16px;margin:0;padding-inline-start:34px}
         h2[title] {width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-        @media(max-width:600px) {#cards {grid-template-columns:minmax(0,1fr)}}</style>
-        <nav><a>Completed Title</a></nav><main><h1>Completed Title</h1>
+        .representative h2 {padding:0}
+        .representative #card-0 {display:flex;align-items:flex-start;gap:6px}
+        .representative .thumb {flex:0 0 60px;height:32px;background:#ddd}
+        .representative .clip {max-width:100%}
+        .representative [dir=rtl] {margin-left:auto}
+        .representative #card-0 .action {display:none}
+        .representative #card-0.blocked .action {display:block;flex:1}
+        .representative #card-0.blocked {max-width:224px}
+        @media(max-width:600px) {
+          #cards {grid-template-columns:minmax(0,1fr)}
+          .representative .clip {width:100%}
+        }</style>
+        <nav><a>Completed Title</a></nav><main class="${representative ? 'representative' : ''}"><h1>Completed Title</h1>
         <div id="cards">${titles.map((title, i) => `<article class="card" id="card-${i}">${title}</article>`).join('')}</div>
         <div id="noise"></div></main>`);
       return;
