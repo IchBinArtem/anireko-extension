@@ -4937,7 +4937,7 @@ async function seedStaleCache({ context, storage }) {
         expiresAt: Date.now() + 24 * 3600 * 1000,
       },
     },
-    'search-cache-version': 8,
+    'search-cache-version': 9,
   });
   return key;
 }
@@ -4958,6 +4958,97 @@ test('current-title alternatives resolve a missing primary once, without cross-t
   assert.equal(result.animeId, 11758);
   await context.resolveAnimeMatch('Водное поло на грани фола', options);
   assert.deepEqual(queries, ['Водное поло на грани фола', 'Водное поло на грани фола', 'Hantsu x Trash']);
+});
+
+test('ordinary GET keeps CJK titles with the same digit out of each other’s cache and watch uploads', async () => {
+  const wanted = '青空2';
+  const other = '星空2';
+  const queries = [];
+  const posts = [];
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async (url, options) => {
+      const target = new URL(url);
+      assert.equal(target.pathname, '/api/search');
+      assert.equal(options?.method ?? 'GET', 'GET');
+      queries.push(target.searchParams.get('q'));
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 101, title: other }] }) };
+    },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      const request = JSON.parse(options.body);
+      posts.push(request);
+      snapshot.start_state.version++;
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(15, Date.now());
+
+  const correct = await context.resolveAnimeMatch(other);
+  assert.equal(correct.animeId, 101);
+  state.recognition.title = wanted;
+  state.match = await context.resolveAnimeMatch(wanted);
+  const binding = context.captureLocalWrite();
+  if (state.match.status === 'ok') {
+    await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  }
+  await context.maybeSyncProgress(state, true, binding);
+  assert.deepEqual(posts, []);
+  assert.equal(state.match.status, 'ambiguous');
+  assert.equal(state.match.candidates[0].animeId, 101);
+  assert.equal((await context.resolveAnimeMatch(wanted)).status, 'ambiguous');
+  assert.deepEqual(queries, [other, wanted]);
+
+  state.recognition.title = other;
+  state.match = correct;
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  await context.maybeSyncProgress(state, true, binding);
+  assert.deepEqual(posts.map(({ command, anime_id }) => [command, anime_id]), [['progress', 101]]);
+});
+
+test('ordinary GET ignores legacy digit-only cache entries from CJK comparisons', async () => {
+  const { fetchImpl, calls } = searchFetch([{ id: 101, title: '星空2' }]);
+  const { context, storage } = loadServiceWorker({ fetchImpl });
+  await storage.local.set({
+    'search-cache-version': 8,
+    'search-cache': { 2: { match: { ...staleCompletedMatch(), title: '星空2' },
+      expiresAt: Date.now() + 60_000 } },
+  });
+  assert.equal((await context.resolveAnimeMatch('青空2')).status, 'ambiguous');
+  assert.equal(calls.length, 1);
+  const updated = await storage.local.get(['search-cache', 'search-cache-version']);
+  assert.equal(updated['search-cache-version'], 9);
+  assert.equal(updated['search-cache'][2], undefined);
+});
+
+test('ordinary GET preserves numeric, mixed-script, Japanese and exact alias matching', async () => {
+  const rows = {
+    '86': [{ id: 86, title: '86' }],
+    'Project 青空 2': [{ id: 1, title: 'Project 星空 2' }, { id: 2, title: 'PROJECT 青空: 2' }],
+    '青空': [{ id: 3, title: '空色', subtitle: '青空' }],
+    '青空2 Season 2': [{ id: 4, title: '別名', subtitle: '青空2 Season 2' }],
+    '空色': [{ id: 5, title: '空色' }, { id: 6, title: '空色' }],
+    '新作2': [],
+    'New Title': [{ id: 7, title: '新作3', exact_alias_match: true }],
+    '別題2': [],
+    'Translated Title': [{ id: 8, title: 'Translated Title', exact_alias_match: true }],
+  };
+  const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+    const query = new URL(url).searchParams.get('q');
+    assert.ok(Object.hasOwn(rows, query), query);
+    return { ok: true, status: 200, json: async () => ({ data: rows[query] }) };
+  } });
+  for (const [title, id, alternativeTitles] of [
+    ['86', 86], ['Project 青空 2', 2], ['青空', 3], ['青空2 Season 2', 4],
+    ['別題2', 8, ['Translated Title']],
+  ]) {
+    assert.equal((await context.resolveAnimeMatch(title, { alternativeTitles })).animeId, id, title);
+  }
+  assert.equal((await context.resolveAnimeMatch('空色')).status, 'ambiguous');
+  assert.equal((await context.resolveAnimeMatch('新作2', { alternativeTitles: ['New Title'] })).status, 'none');
 });
 
 for (const scenario of [
@@ -6132,7 +6223,7 @@ test('forced refresh makes finished metadata available to the cycle command', as
         expiresAt: Date.now() + 24 * 3600 * 1000,
       },
     },
-    'search-cache-version': 8,
+    'search-cache-version': 9,
   });
   const state = terminalEpisodeState();
   state.match = { ...staleCompletedMatch(), releaseStatus: 'ONGOING' };
@@ -6343,7 +6434,7 @@ test('explicit fourth season resolves through a unique catalog alias probe', asy
   assert.equal(result.seasonAlias, true);
   assert.equal(result.animeId, 13124);
   assert.equal(context.confirmedAnimeMatch(result), true);
-  assert.equal((await storage.local.get('search-cache-version'))['search-cache-version'], 8);
+  assert.equal((await storage.local.get('search-cache-version'))['search-cache-version'], 9);
   assert.equal(calls.length, 2);
   assert.equal(new URL(calls[0]).searchParams.get('limit'), '20');
   assert.equal(new URL(calls[0]).searchParams.get('exact_alias'), '1');
@@ -6518,7 +6609,7 @@ test('cached sole candidate becomes exact when only an intraword hyphen differs'
   const title = 'Мое анти-божественное оружие';
   const wanted = context.titleSearchKey(title);
   await storage.local.set({
-    'search-cache-version': 8,
+    'search-cache-version': 9,
     'search-cache': {
       [wanted]: {
         match: {

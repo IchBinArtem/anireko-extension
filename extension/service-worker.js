@@ -189,7 +189,7 @@ function invalidateActionPresentation(tabId) {
 const SEARCH_CACHE_KEY = 'search-cache';
 const SEARCH_CACHE_MAX = 200;
 // v8 invalidates explicit-season misses that skipped the base-title search.
-const SEARCH_CACHE_VERSION = 8;
+const SEARCH_CACHE_VERSION = 9;
 const SEARCH_TTL_OK_MS = 7 * 24 * 3600 * 1000;
 const SEARCH_TTL_MISS_MS = 24 * 3600 * 1000;
 const SEARCH_TTL_PARTIAL_MS = 5 * 60 * 1000;
@@ -905,11 +905,11 @@ function normalizeRussianNumberWords(tokens) {
   return normalized;
 }
 
-function titleSearchKey(value) {
+function titleSearchKey(value, separators = /[^\p{L}\p{M}0-9]+/gu) {
   const tokens = String(value || '')
     .toLocaleLowerCase('ru')
     .replace(/ё/gu, 'е')
-    .replace(/[^a-zа-я0-9]+/gu, ' ')
+    .replace(separators, ' ')
     .trim()
     .split(/\s+/u)
     .filter(Boolean);
@@ -934,7 +934,8 @@ function lexicallyExactTitle(left, right) {
 }
 
 function titleNumberTokens(value) {
-  return titleSearchKey(value).split(' ').filter((token) => /^\d+$/u.test(token));
+  // Keep the existing numeric evidence rules, including digits next to CJK letters.
+  return titleSearchKey(value, /[^a-zа-я0-9]+/gu).split(' ').filter((token) => /^\d+$/u.test(token));
 }
 
 function numericallyCompatibleCandidate(query, candidate) {
@@ -1329,7 +1330,6 @@ async function searchTitleCandidates(title) {
 // search and one bounded alias probe before it is cached.
 function recognitionSearchIdentity(title, alternativeTitles = []) {
   const alternatives = AniRekoRecognition.normalizeAlternativeTitles(alternativeTitles, title);
-  // Preserve Unicode aliases without changing legacy manual title bindings.
   return alternatives.length ? JSON.stringify([titleSearchKey(title), alternatives]) : titleSearchKey(title);
 }
 
