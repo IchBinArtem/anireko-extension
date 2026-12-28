@@ -666,6 +666,7 @@
     return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`;
   }
   function renderStats(history, accountCache = null, accountUserId = null) {
+    history = AniRekoActivity.browserDays(history, currentUserId ? 'user:' + currentUserId : 'guest');
     const now = new Date();
     const today = history?.days?.[dateKey(now)];
     set('today-time', typeof today?.watchedSeconds === 'number' && Number.isFinite(today.watchedSeconds) && today.watchedSeconds >= 0
@@ -1015,7 +1016,7 @@
   if (animeMissing) reportSection.classList.add('quiet');
   for (const id of animeDetailIds) document.getElementById(id).hidden = false;
   document.getElementById('account-warning').hidden = true;
-  renderStats(stored['watch-history']);
+  if (!stored['watch-history']?.unbound) renderStats(stored['watch-history']);
   const matchConfirmed = match?.status === 'ok' && (match.exact === true || match.manual === true);
 
   setCheck(
@@ -1251,8 +1252,12 @@
   playerFieldsReady = true;
   renderPlayerFields(latestDisplayState);
 
-  await renderResume(false, true);
+  if (!stored['watch-history']?.unbound) await renderResume(false, true);
   await renderAccount();
+  if (stored['watch-history']?.unbound) {
+    renderStats(stored['watch-history']);
+    await renderResume(false, true);
+  }
   void refreshAccountActivity();
   const taste = state.taste;
   const tasteAccountCurrent = Number.isInteger(currentUserId) && currentUserId > 0
@@ -1624,7 +1629,10 @@
     const playing = player?.playing === true;
     const atOpen = state.resumeAtOpen;
     if (playing) {
-      if (atOpen?.navigationToken === state.navigationToken && confirmedAnimeId !== null
+      if (atOpen && atOpen.navigationToken === state.navigationToken
+        && (confirmedAnimeId !== null || atOpen.localOwner)
+        && (!atOpen.localOwner || (state.localSourceKey && atOpen.localSourceKey === state.localSourceKey
+          && atOpen.localOwner === (currentUserId ? 'user:' + currentUserId : 'guest')))
         && atOpen.animeId === confirmedAnimeId && atOpen.position > 0
         && (atOpen.userId == null || (syncAccountActive && atOpen.userId === currentUserId))) {
         resume = { episode: atOpen.episode, position: atOpen.position, voice: atOpen.voice, at: atOpen.at ?? NaN };
@@ -1647,7 +1655,8 @@
       }
       ({ point: resume, lastLaunch, cycleReason } = AniRekoActivity.resolveResume({
         projection, userId: currentUserId, animeId: confirmedAnimeId, progress,
-        records: AniRekoActivity.resumeRecords(stored['watch-history'], confirmedAnimeId, recognition.title),
+        records: AniRekoActivity.resumeRecords(stored['watch-history'], confirmedAnimeId, recognition.title,
+          state.localSourceKey, currentUserId ? 'user:' + currentUserId : 'guest'),
       }));
     }
     const launchAt = lastLaunch?.lastWatchedAt ?? lastLaunch?.at;

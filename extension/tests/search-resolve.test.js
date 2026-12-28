@@ -3859,7 +3859,7 @@ test('local history queue rejects a replacement page or anime before writing', a
   assert.equal((await storage.local.get('watch-history'))['watch-history'], undefined);
 });
 
-test('unmatched video does not enter local history at any duration', async () => {
+test('unmatched metadata without playback does not enter local history', async () => {
   const { context, storage } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_network'); } });
   const state = { tabId: 5, recognition: { title: 'Unresolved Anime' }, match: { status: 'none' },
     player: { episode: 1, currentTime: 10, duration: 1200, observedAt: 1000, reason: 'pause' } };
@@ -3868,6 +3868,65 @@ test('unmatched video does not enter local history at any duration', async () =>
     await context.queueHistoryUpdate(state, state.player, null);
   }
   assert.equal((await storage.local.get('watch-history'))['watch-history'], undefined);
+});
+
+test('unmatched local history resumes only for the same source and owner and counts once after binding', async () => {
+  let requests = 0;
+  const { context, storage, chrome } = loadServiceWorker({ fetchImpl: async () => {
+    requests++;
+    throw Error('unexpected_network');
+  } });
+  const pageUrl = 'https://anime.example/watch?private=secret';
+  const state = { tabId: 5, sourceOrigin: 'https://anime.example', pageUrl, localSourceKey: 'source-a',
+    recognition: { title: 'Unresolved Anime' }, match: { status: 'none' }, navigationToken: 'first',
+    topDocumentId: 'doc', player: { episode: 4, voice: 'Dub', currentTime: 10, duration: 1200,
+      playbackStarted: true, playing: true, observedAt: 1000, reason: 'pause' } };
+  const tabs = vm.runInContext('stateByTab', context);
+  tabs[5] = state;
+  for (let i = 0; i < 7; i++) {
+    const previous = state.player;
+    state.player = { ...previous, currentTime: previous.currentTime + 10, observedAt: previous.observedAt + 10000 };
+    await context.queueHistoryUpdate(state, state.player, previous);
+  }
+  const history = async () => (await storage.local.get('watch-history'))['watch-history'];
+  const saved = await history();
+  await context.maybeSyncProgress(state, true);
+  assert.equal(requests, 0);
+  assert.deepEqual(Object.keys(saved.records), []);
+  assert.equal(JSON.stringify(saved).includes('secret'), false);
+  const activity = context.AniRekoActivity;
+  const day = data => Object.values(activity.browserDays(data, 'guest').days)[0];
+  assert.equal(day(saved).watchedSeconds, 70);
+  assert.equal(day(saved).details[0].voice, 'Dub');
+  assert.equal(Object.keys(activity.browserDays(saved, 'user:12').days).length, 0);
+  const hints = [];
+  chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === 'anireko-detector-status') return { ok: true, documentUrl: pageUrl,
+      documentToken: tabs[id].navigationToken, resumeRoute: 0 };
+    if (message.type === 'anireko-resume-hint') hints.push(message);
+  };
+  async function visit(token, localSourceKey) {
+    tabs[5] = { ...state, player: null, navigationToken: token, localSourceKey };
+    await context.maybeSendResumeHint(5, tabs[5], context.captureLocalWrite());
+  }
+  await visit('other', 'source-b');
+  assert.equal(hints.length, 0);
+  await visit('reload', 'source-a');
+  assert.equal(hints[0]?.position, 80);
+  assert.equal(hints[0].episode, 4);
+  assert.equal(hints[0].voice, 'Dub');
+  assert.equal(hints[0].accountBacked, false);
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 12 } } });
+  await visit('foreign', 'source-a');
+  assert.equal(hints.length, 1);
+  context.noteSessionIdentity({ ok: true, payload: { success: true } });
+  tabs[5] = state;
+  state.match = { status: 'ok', exact: true, animeId: 42 };
+  const previous = state.player;
+  state.player = { ...previous, currentTime: 90, observedAt: 81000 };
+  await context.queueHistoryUpdate(state, state.player, previous);
+  assert.equal(day(await history()).episodeKeys.length, 1);
+  assert.equal(day(await history()).watchedSeconds, 80);
 });
 
 test('metadata response for a replaced player cannot publish or write completion', async () => {

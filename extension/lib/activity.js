@@ -218,11 +218,31 @@
       : unavailable(selected ? 'zero-position' : 'no-completed-point');
   }
 
-  function resumeRecords(history, animeId, title) {
+  function browserDays(history, owner) {
+    const local = history?.unbound?.[owner];
+    if (!local) return history;
+    const days = { ...history.days };
+    for (const [date, extra] of Object.entries(local.days)) {
+      const base = days[date];
+      days[date] = {
+        watchedSeconds: (base?.watchedSeconds || 0) + extra.watchedSeconds,
+        episodeKeys: [...new Set([...(base?.episodeKeys || []), ...extra.episodeKeys.map(key => local.records[key]?.boundKey || key)])],
+        details: [...(base?.details || []), ...extra.details],
+        detailsPartial: extra.detailsPartial || base?.detailsPartial || Boolean(base && !base.details),
+      };
+    }
+    return { days };
+  }
+
+  function resumeRecords(history, animeId, title, sourceKey, owner) {
     const titleKey = String(title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
-    return Object.entries(history?.records || {}).filter(([key, record]) => animeId !== null
+    const scoped = sourceKey ? Object.entries(history?.unbound?.[owner]?.records || {})
+      .filter(([key, record]) => key.startsWith(sourceKey + '::') && (!record.boundId || record.boundId === animeId))
+      .map(([, record]) => record) : [];
+    if (animeId === null && sourceKey) return scoped;
+    return scoped.concat(Object.entries(history?.records || {}).filter(([key, record]) => animeId !== null
       ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string') && Number(record.animeId) === animeId
-      : key.startsWith(`${titleKey}::`)).map(([, record]) => record);
+      : key.startsWith(`${titleKey}::`) && record?.animeId == null).map(([, record]) => record));
   }
 
   function cachedResumeProgress(bulk, userId, animeId) {
@@ -248,7 +268,8 @@
           && Math.floor(at / 1000) * 1000 === point.at;
         if (!point || (!sameObservation && at > (Number.isFinite(point.at) ? point.at : 0))) {
           point = { episode: local.episode ?? null, position: local.position, duration: local.duration,
-            voice: local.voice || null, at, completed: local.completed === true, source: 'browser' };
+            voice: local.voice || null, at, completed: local.completed === true, source: 'browser',
+            ...(record.localOwner ? { localOwner: record.localOwner } : {}) };
         }
       }
     }
@@ -257,5 +278,5 @@
     return { point, lastLaunch, cycleReason: cycle.reason };
   }
 
-  global.AniRekoActivity = Object.freeze({ calendar, dateKey, normalizeProgressMap, accountDays, resumePoint, completedResume, resumeRecords, cachedResumeProgress, resolveResume });
+  global.AniRekoActivity = Object.freeze({ browserDays, calendar, dateKey, normalizeProgressMap, accountDays, resumePoint, completedResume, resumeRecords, cachedResumeProgress, resolveResume });
 })(typeof globalThis !== 'undefined' ? globalThis : window);
