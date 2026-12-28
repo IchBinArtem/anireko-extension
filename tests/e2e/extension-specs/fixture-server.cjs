@@ -673,7 +673,8 @@ function createListMarksFixture() {
         .posters .side > a {float:left}
         .posters .side h2 {width:85px}
         .posters .side {width:215px}
-        .posters .title-space {width:172px}
+        .posters .title-space {width:calc(128px + 36px)}
+        .posters .title-space h2 {padding-inline-start:36px}
         @media(max-width:600px) {
           #cards {grid-template-columns:minmax(0,1fr)}
           .representative .clip {width:100%}

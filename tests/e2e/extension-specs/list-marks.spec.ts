@@ -338,7 +338,7 @@ test('placement survives large cards and same-size movement and suppresses trans
   await expectLabel(0, 'Completed');
 });
 
-test('own portrait fallback keeps the title and linked poster intact', async ({ app }) => {
+test('own portrait fallback keeps the title and linked poster intact', async ({ app }, testInfo) => {
   const { page, worker, list, expectLabel } = app;
   await page.goto(`${list}?posters`);
   const title = page.locator('#card-0 h2');
@@ -397,12 +397,46 @@ test('own portrait fallback keeps the title and linked poster intact', async ({ 
     node.removeAttribute('dir');
     node.classList.add('title-space');
   });
-  await expect.poll(async () => {
-    const mark = (await marksState(page)).marks.find(mark => mark.card === 'card-0');
-    return Boolean(mark && !mark.onControl && mark.y > posterBox.y + posterBox.height);
-  }).toBe(true);
+  const placement = () => card.evaluate(node => {
+    document.dispatchEvent(new Event('test-list-marks-read'));
+    const state = JSON.parse(document.documentElement.dataset.testMarksState!) as { marks: Mark[]; hidden: boolean };
+    const heading = node.querySelector('h2')!;
+    const poster = node.querySelector('img')!.getBoundingClientRect();
+    const headingRect = heading.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(heading);
+    const text = range.getBoundingClientRect();
+    const viewport = { width: document.documentElement.clientWidth, height: innerHeight };
+    const mark = state.marks.find(mark => mark.card === node.id) ?? null;
+    const hit = mark && document.elementFromPoint(mark.x + mark.width / 2, mark.y + mark.height / 2);
+    return {
+      font: getComputedStyle(heading).font,
+      viewport, poster: poster.toJSON(), heading: headingRect.toJSON(), text: text.toJSON(),
+      gutter: text.left - headingRect.left,
+      headingInViewport: headingRect.left >= 0 && headingRect.top >= 0
+        && headingRect.right <= viewport.width && headingRect.bottom <= viewport.height,
+      mark, hidden: state.hidden,
+      hitTitle: hit === heading,
+      belowPoster: mark !== null && mark.y >= poster.bottom,
+      besideText: mark !== null && mark.x >= headingRect.left && mark.x + mark.width <= text.left
+        && mark.y < text.bottom && mark.y + mark.height > text.top,
+    };
+  });
+  const layout = await placement();
+  expect(layout.headingInViewport, JSON.stringify(layout)).toBe(true);
+  expect(layout.gutter, JSON.stringify(layout)).toBeGreaterThanOrEqual(34);
+  try {
+    await expect.poll(placement).toMatchObject({
+      mark: { width: 28, height: 16, label: 'Completed', onControl: false },
+      hidden: false, hitTitle: true, belowPoster: true, besideText: true,
+    });
+  } catch (error) {
+    await testInfo.attach('poster-to-title-geometry', { body: JSON.stringify(await placement(), null, 2), contentType: 'application/json' });
+    throw error;
+  }
   await card.evaluate(node => node.classList.remove('title-space'));
   await ownSlot(0, 'Completed');
+  expect((await marksState(page)).groups).toBe(groups);
   await worker.evaluate(() => chrome.storage.local.remove('sync-account'));
   await markCount(page).toBe(0);
 });
