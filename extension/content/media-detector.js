@@ -17,6 +17,7 @@
   const relayedEpisodes = new WeakMap();
   let lastVoice = '';
   let metadataSignature = '';
+  let resumeTitle = '';
   let observedUrl = '';
   let lastShadowScanAt = 0;
   let shadowPlayer = null;
@@ -1318,6 +1319,13 @@
     const alternativeTitles = recognitionApi.currentTitleAlternatives(document, title);
     const signature = JSON.stringify([location.href, title, alternativeTitles]);
     if (metadataSignature === signature) return;
+    const nextTitle = recognitionApi.normalizeTitle(title);
+    if (resumeTitle && resumeTitle !== nextTitle) {
+      resumeRoute++;
+      revokeResumeHint?.(undefined, true);
+      resumeHintShown = false;
+    }
+    resumeTitle = nextTitle;
     metadataSignature = signature;
     safeSendMessage({
       type: 'recognition',

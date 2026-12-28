@@ -218,17 +218,50 @@
       : unavailable(selected ? 'zero-position' : 'no-completed-point');
   }
 
+  function dayDetails(base, extra) {
+    const rows = new Map();
+    for (const item of [...(Array.isArray(base) ? base : []), ...(Array.isArray(extra) ? extra : [])]) {
+      if (!item || !Number.isFinite(item.watchedSeconds) || item.watchedSeconds < 0) continue;
+      const key = JSON.stringify([item.animeId, item.animeId == null ? item.titleKey : null, item.episode, item.voice]);
+      const old = rows.get(key);
+      rows.set(key, old ? { ...(old.observedAt > item.observedAt ? old : item),
+        watchedSeconds: Math.round((old.watchedSeconds + item.watchedSeconds) * 10) / 10 } : item);
+    }
+    return [...rows.values()];
+  }
+
+  function dayEpisodeKeys(base, extra) {
+    const keys = new Set(Array.isArray(base?.episodeKeys) ? base.episodeKeys : []);
+    for (const detail of Array.isArray(base?.details) ? base.details : []) {
+      if (!Number.isSafeInteger(detail?.animeId) || detail.animeId <= 0) continue;
+      const suffix = '::' + (detail.episode ?? 'full');
+      keys.delete(String(detail.title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim() + suffix);
+      keys.add('anime:' + detail.animeId + suffix);
+    }
+    for (const key of Array.isArray(extra.episodeKeys) ? extra.episodeKeys : []) {
+      if (typeof key !== 'string') continue;
+      const [source, episode] = key.split('::');
+      const id = extra.bindings?.[source];
+      keys.add(Number.isSafeInteger(id) ? 'anime:' + id + '::' + episode : key);
+    }
+    return [...keys];
+  }
+
   function browserDays(history, owner) {
     const local = history?.unbound?.[owner];
-    if (!local) return history;
+    if (!owner || !local?.days) return history;
     const days = { ...history.days };
     for (const [date, extra] of Object.entries(local.days)) {
+      if (!Number.isFinite(extra?.watchedSeconds) || extra.watchedSeconds < 0) continue;
       const base = days[date];
       days[date] = {
         watchedSeconds: (base?.watchedSeconds || 0) + extra.watchedSeconds,
-        episodeKeys: [...new Set([...(base?.episodeKeys || []), ...extra.episodeKeys])],
-        details: [...(base?.details || []), ...extra.details],
-        detailsPartial: extra.detailsPartial || base?.detailsPartial || Boolean(base && !base.details),
+        episodeKeys: dayEpisodeKeys(base, extra),
+        details: dayDetails(base?.details, Array.isArray(extra.details) ? extra.details.map(item => {
+          const id = extra.bindings?.[item?.titleKey];
+          return Number.isSafeInteger(id) ? { ...item, animeId: id, titleKey: null } : item;
+        }) : []),
+        detailsPartial: !Array.isArray(extra.details) || extra.detailsPartial || base?.detailsPartial || Boolean(base && !base.details),
       };
     }
     return { days };
@@ -236,10 +269,12 @@
 
   function resumeRecords(history, animeId, title, sourceKey, owner) {
     const titleKey = String(title).toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
-    const scoped = sourceKey ? Object.entries(history?.unbound?.[owner]?.records || {})
-      .filter(([key, record]) => key.startsWith(sourceKey + '::') && (!record.boundId || record.boundId === animeId))
+    const scoped = sourceKey && owner ? Object.entries(history?.unbound?.[owner]?.records || {})
+      .filter(([key, record]) => record && key.startsWith(sourceKey + '::') && (!record.boundId || record.boundId === animeId))
       .map(([, record]) => record) : [];
-    if (animeId === null && sourceKey) return scoped;
+    // Legacy title-only positions have no source proof. Keep the guest popup fallback,
+    // never send them as page hints or substitute them for scoped observations.
+    if (animeId === null && sourceKey && (scoped.length || owner !== 'guest' || !title)) return scoped;
     return scoped.concat(Object.entries(history?.records || {}).filter(([key, record]) => animeId !== null
       ? (typeof record?.animeId === 'number' || typeof record?.animeId === 'string') && Number(record.animeId) === animeId
       : key.startsWith(`${titleKey}::`) && record?.animeId == null).map(([, record]) => record));

@@ -457,7 +457,7 @@
   let syncAccountActive = false;
   let watchHistoryAuthDenied = false;
   let currentUserId = null;
-  let anonymousOwner = 'offline';
+  let anonymousOwner = null;
   let sessionEpoch = 0;
   chrome.storage.onChanged.addListener((changes, area) => {
     const change = area === 'session' ? changes['popup-session-info-v1'] : null;
@@ -531,7 +531,7 @@
         }
       }
       needsSignIn = response?.status === 401 || (response?.ok && payload && !payload.user);
-      anonymousOwner = needsSignIn || response?.status === 403 ? 'guest' : 'offline';
+      anonymousOwner = needsSignIn || response?.status === 403 ? 'guest' : payload?.offlineOwner || null;
       if (response?.ok && payload?.success && payload.user) {
         currentUserId = Number(payload.user.id);
         const bound = preferences[SYNC_ACCOUNT_KEY];
@@ -669,7 +669,7 @@
     return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`;
   }
   function renderStats(history, accountCache = null, accountUserId = null) {
-    history = AniRekoActivity.browserDays(history, currentUserId ? 'user:' + currentUserId : anonymousOwner);
+    if (history?.unbound) history = AniRekoActivity.browserDays(history, currentUserId ? 'user:' + currentUserId : anonymousOwner);
     const now = new Date();
     const today = history?.days?.[dateKey(now)];
     set('today-time', typeof today?.watchedSeconds === 'number' && Number.isFinite(today.watchedSeconds) && today.watchedSeconds >= 0
