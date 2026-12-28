@@ -226,7 +226,7 @@
       const base = days[date];
       days[date] = {
         watchedSeconds: (base?.watchedSeconds || 0) + extra.watchedSeconds,
-        episodeKeys: [...new Set([...(base?.episodeKeys || []), ...extra.episodeKeys.map(key => local.records[key]?.boundKey || key)])],
+        episodeKeys: [...new Set([...(base?.episodeKeys || []), ...extra.episodeKeys])],
         details: [...(base?.details || []), ...extra.details],
         detailsPartial: extra.detailsPartial || base?.detailsPartial || Boolean(base && !base.details),
       };

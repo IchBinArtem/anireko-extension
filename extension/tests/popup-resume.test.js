@@ -29,6 +29,7 @@ async function render({ match, records, unbound, animeFound = true, playing = fa
     match,
     syncAccountActive,
     currentUserId,
+    anonymousOwner: 'guest',
     watchProjection,
     watchHistoryAuthDenied: false, watchHistoryOffline: historyStatus === 0 || historyStatus === 503,
     recognition: { title: 'Naruto' },

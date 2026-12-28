@@ -283,7 +283,12 @@ function sessionIdentityKey(result) {
     : 'guest';
 }
 
+function localHistoryOwner(session = sessionInfoCache) {
+  return session && !session.ok && ![401, 403].includes(session.status) ? 'offline' : sessionIdentityKey(session);
+}
+
 function noteSessionIdentity(result) {
+  const previousOwner = localHistoryOwner();
   const nextKey = sessionIdentityKey(result);
   const previousKey = sessionInfoCache ? sessionIdentityKey(sessionInfoCache) : null;
   sessionInfoCache = result;
@@ -301,7 +306,7 @@ function noteSessionIdentity(result) {
       state.taste = null;
     }
   }
-  if (previousKey !== nextKey) {
+  if (previousKey !== nextKey || previousOwner !== localHistoryOwner()) {
     dismissForeignResumeHints(nextKey, captureLocalWrite());
     if (previousKey !== null || nextKey === 'guest') refreshActionIcons();
     else {
@@ -321,7 +326,7 @@ function dismissForeignResumeHints(userKey, binding, expectedSession = userKey) 
   // A browser position keeps its place in the popup, but a page hint that also
   // says "finished" belongs to the account.
   const hintOwner = hint => hint?.userId ?? hint?.finishedUserId;
-  const foreign = hint => Boolean((hint?.localOwner && hint.localOwner !== expectedSession)
+  const foreign = hint => Boolean((hint?.localOwner && hint.localOwner !== localHistoryOwner())
     || (hintOwner(hint) && userKey !== 'user:' + hintOwner(hint)));
   async function scrubPersistedHint(key, tabId) {
     const read = { changed: false };
@@ -347,7 +352,7 @@ function dismissForeignResumeHints(userKey, binding, expectedSession = userKey) 
   function dismiss(tabId, state) {
     const hint = state?.resumeAtOpen;
     if (!foreign(hint)) return;
-    if (hint.localOwner && hint.localOwner !== expectedSession) {
+    if (hint.localOwner && hint.localOwner !== localHistoryOwner()) {
       cancelPageHint(tabId, state);
       delete state.resumeAtOpen;
       return;
@@ -1071,7 +1076,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
   const confirmed = confirmedAnimeMatch(state.match);
   const sourceKey = state.localSourceKey;
   if (!token || state.resumeHintToken === token || (!confirmed && !sourceKey)) return;
-  const ownerKey = sessionIdentityKey(sessionInfoCache);
+  const ownerKey = localHistoryOwner();
   state.resumeHintToken = token;
   const documentId = state.topDocumentId;
   const route = state.pageUrl?.split('#', 1)[0];
@@ -1079,7 +1084,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
   const sameTitle = live => confirmed
     ? confirmedAnimeMatch(live.match) && Number(live.match.animeId) === animeId
     : live.match && !confirmedAnimeMatch(live.match) && live.localSourceKey === sourceKey
-      && sessionIdentityKey(sessionInfoCache) === ownerKey;
+      && localHistoryOwner() === ownerKey;
   const journalKey = AniRekoWatchCommandJournal.key;
   const stored = await chrome.storage.local.get(['watch-history', RESUME_BULK_KEY, 'auto-mark',
     SYNC_ACCOUNT_KEY, RESUME_HINT_PREF_KEY, PRIVACY_CONSENT_KEY, journalKey, WATCH_PARKED_KEY]);
@@ -1103,7 +1108,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
     progress: AniRekoActivity.cachedResumeProgress(stored[RESUME_BULK_KEY], accountId, animeId),
   });
   const current = stateByTab[String(tabId)];
-  if (!best || (best.localOwner && best.localOwner !== sessionIdentityKey(sessionInfoCache))
+  if (!best || (best.localOwner && (best.localOwner !== localHistoryOwner() || Date.now() >= sessionInfoExpiresAt))
     || (best.source !== 'browser' && !accountStillCurrent())
     || current?.navigationToken !== token || current.topDocumentId !== documentId
     || !sameTitle(current)
@@ -1144,7 +1149,7 @@ async function maybeSendResumeHint(tabId, state, writeBinding, titleCheck = null
       || reply.documentUrl?.split('#', 1)[0] !== route || !Number.isSafeInteger(reply.resumeRoute)
       || stateByTab[String(tabId)] !== current || current.pageUrl?.split('#', 1)[0] !== route
       || current.navigationToken !== token || watchingPlayer(current.player) || current.hintCancelledToken === token
-      || !sameTitle(current) || (best.localOwner && best.localOwner !== sessionIdentityKey(sessionInfoCache))
+      || !sameTitle(current) || (best.localOwner && (best.localOwner !== localHistoryOwner() || Date.now() >= sessionInfoExpiresAt))
       || (best.source !== 'browser' && !accountStillCurrent())) return;
     const owner = current.resumeAtOpen?.userId ?? current.resumeAtOpen?.finishedUserId;
     const finished = known && owner === known.userId && titleCompleted(current) ? known : null;
@@ -1849,6 +1854,15 @@ async function stopOpenTabs() {
 // нелогично — сам номер серии уже подтверждает, что тайтл смотрят. Серия №1
 // остаётся сценарием «попробовал»; фильм без разметки серий — один полный просмотр.
 const AUTO_MARK_MIN_EPISODES = 2;
+
+function localReleaseKey(pageUrl, origin) {
+  let url;
+  try { url = new URL(pageUrl); } catch { return ''; }
+  if (url.origin !== origin) return '';
+  if (isDreamCastReleaseUrl(pageUrl)) return url.pathname.split('/')[3].split('-')[0];
+  // Stable release segments only. Episode paths, query strings and fragments vary between visits.
+  return /^\/(?:catalog\/item|anime|titles?|release)\/([\p{L}\p{N}._-]+)(?:\/|$)/iu.exec(url.pathname)?.[1] || '';
+}
 
 function historyTitleKey(title) {
   return String(title || '').toLocaleLowerCase().replace(/\s+/gu, ' ').trim();
@@ -4603,18 +4617,33 @@ async function flushHistory(reason, watchedTransition, writeBinding) {
     return;
   }
   const history = historyCache;
-  for (const bucket of [history, ...Object.values(history.unbound || {})]) {
-    bucket.records = Object.fromEntries(Object.entries(bucket.records)
-      .sort(([, left], [, right]) => right.lastWatchedAt - left.lastWatchedAt)
-      .slice(0, 500));
-    bucket.days = Object.fromEntries(Object.entries(bucket.days)
-      .sort(([left], [right]) => right.localeCompare(left))
-      .slice(0, 90));
-  }
+  trimHistory(history, 500);
   history.updatedAt = now;
   await setLocal(writeBinding, { 'watch-history': history });
   historyLastFlushAt = now;
   historyNeedsCheckpoint = false;
+}
+
+function trimHistory(bucket, limit) {
+  if (Object.keys(bucket.records).length > limit) {
+    bucket.records = Object.fromEntries(Object.entries(bucket.records)
+      .sort(([, left], [, right]) => right.lastWatchedAt - left.lastWatchedAt).slice(0, limit));
+  }
+  if (Object.keys(bucket.days).length > 90) {
+    bucket.days = Object.fromEntries(Object.entries(bucket.days).sort(([a], [b]) => b.localeCompare(a)).slice(0, 90));
+  }
+}
+
+function bindLocalDays(bucket, sourceKey, titleKey, animeId) {
+  if (!bucket || !sourceKey) return;
+  const prefix = sourceKey + '::';
+  for (const [key, record] of Object.entries(bucket.records)) {
+    if (key.startsWith(prefix)) record.boundId ??= animeId;
+  }
+  for (const day of Object.values(bucket.days)) {
+    day.episodeKeys = [...new Set(day.episodeKeys.map(key => key.startsWith(prefix)
+      ? titleKey + key.slice(sourceKey.length) : key))];
+  }
 }
 
 function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captureLocalWrite(),
@@ -4625,7 +4654,7 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
   previousPlayer = previousPlayer ? Object.freeze({ ...previousPlayer }) : null;
   const confirmed = confirmedAnimeMatch(event.match);
   const sourceKey = state.localSourceKey;
-  const owner = sessionIdentityKey(sessionInfoCache);
+  const owner = localHistoryOwner();
   if ((!confirmed && (!event.matchReference || !sourceKey || !player.playbackStarted))
     || !recognition?.title || !Number.isFinite(player?.currentTime)) {
     return Promise.resolve();
@@ -4645,14 +4674,27 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
     const root = await loadHistory(writeBinding);
     requireLocalWrite(writeBinding);
     if (!progressEventCurrent(event, writeBinding, true) || sourceKey !== state.localSourceKey
-      || owner !== sessionIdentityKey(sessionInfoCache) || confirmed !== confirmedAnimeMatch(state.match)) return;
+      || (!confirmed && (owner !== localHistoryOwner() || Date.now() >= sessionInfoExpiresAt))
+      || confirmed !== confirmedAnimeMatch(state.match)) return;
     const history = confirmed ? root : ((root.unbound ??= {})[owner] ??= { records: {}, days: {} });
     const titleKey = confirmed ? historyTitleKey(recognition.title) : sourceKey;
     const recordKey = `${titleKey}::${player.episode ?? 'full'}`;
-    const prior = confirmed && sourceKey && root.unbound?.[owner]?.records?.[`${sourceKey}::${player.episode ?? 'full'}`];
-    if (prior && (!prior.boundId || prior.boundId === Number(event.match.animeId))) {
-      prior.boundId = Number(event.match.animeId);
-      prior.boundKey = recordKey;
+    if (!confirmed) {
+      history.updatedAt = player.observedAt;
+      const owners = Object.keys(root.unbound);
+      if (owners.length > 4) {
+        const oldest = owners.filter(key => key !== owner)
+          .sort((a, b) => root.unbound[a].updatedAt - root.unbound[b].updatedAt)[0];
+        delete root.unbound[oldest];
+      }
+    } else if (sourceKey && state.boundHistoryKey !== sourceKey && Date.now() < sessionInfoExpiresAt) {
+      bindLocalDays(root.unbound?.[owner], sourceKey, titleKey, Number(event.match.animeId));
+      state.boundHistoryKey = sourceKey;
+    }
+    if (!confirmed) {
+      const scope = owner + ':' + sourceKey;
+      if (previousPlayer?.historyScope !== scope) previousPlayer = null;
+      event.playerReference.historyScope = scope;
     }
     const previousObservedAt = Number(previousPlayer?.observedAt);
     const wallDelta = (player.observedAt - previousObservedAt) / 1000;
@@ -4717,6 +4759,7 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
         ? { ...observation, navigationToken: event.navigationToken } : existing.lastLaunch,
     };
     const dateKey = localDateKey(player.observedAt);
+    if (!confirmed && !storedRecord) trimHistory(history, 125);
     // The day counts what was actually watched: opening an episode page, a
     // loaded player or a seek keeps the resume record above, but adds no
     // episode to today's activity until playback time accrues (or it finishes).
@@ -4731,6 +4774,7 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
     const day = existingDay || { watchedSeconds: 0, episodeKeys: [] };
     day.watchedSeconds = Math.round((day.watchedSeconds + watchedDelta) * 10) / 10;
     if (!day.episodeKeys.includes(recordKey)) day.episodeKeys.push(recordKey);
+    if (!confirmed && day.episodeKeys.length > 500) day.episodeKeys.shift();
     // Day snapshots are observations, not references to the mutable resume record.
     if (!Array.isArray(day.details)) {
       day.details = [];
@@ -4762,6 +4806,7 @@ function queueHistoryUpdate(state, player, previousPlayer, writeBinding = captur
       }
     }
     history.days[dateKey] = day;
+    if (!confirmed && !existingDay) trimHistory(history, 125);
 
     historyNeedsCheckpoint = true;
     await flushHistory(checkpointedSinceReceipt ? 'tab-checkpoint' : player.reason, watchedTransition, writeBinding);
@@ -4924,7 +4969,10 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     }
     const nextSearchIdentity = recognitionSearchIdentity(message.title, message.alternativeTitles);
     const previousSearchIdentity = recognitionSearchIdentity(current.recognition?.title, current.recognition?.alternativeTitles);
-    if (nextSearchIdentity !== previousSearchIdentity) {
+    if (nextSearchIdentity !== previousSearchIdentity || current.pageUrl !== message.url) {
+      delete current.boundHistoryKey;
+      delete current.resumeHintToken;
+      delete current.resumeAtOpen;
       delete current.localSourceKey;
       invalidateWatchController();
       invalidateActionPresentation(tabId);
@@ -5164,6 +5212,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.players[playerKey] = {
       ...previous,
       ...message,
+      historyScope: undefined,
       frameRouteRevision: routeRevision,
       frameRouteEpisode,
       frameRoutePending,
@@ -5217,7 +5266,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     requireLocalWrite(writeBinding);
   }
   if (current.recognition?.title && current.sourceOrigin && !current.localSourceKey && current.match) {
-    const bytes = new TextEncoder().encode(JSON.stringify([current.sourceOrigin, historyTitleKey(current.recognition.title)]));
+    const bytes = new TextEncoder().encode(JSON.stringify([current.sourceOrigin,
+      localReleaseKey(current.pageUrl, current.sourceOrigin), historyTitleKey(current.recognition.title)]));
     const recognition = current.recognition;
     const digest = await crypto.subtle.digest('SHA-256', bytes);
     requireLocalWrite(writeBinding);
@@ -5225,9 +5275,13 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
     current.localSourceKey = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   }
   if (current.localSourceKey && !confirmedAnimeMatch(current.match)
-    && (!sessionInfoCache || (message.type === 'recognition' && Date.now() >= sessionInfoExpiresAt))) {
-    await currentSessionInfo(false, writeBinding, POPUP_SESSION_TTL_MS);
+    && (!sessionInfoCache || Date.now() >= sessionInfoExpiresAt)) {
+    const recognition = current.recognition;
+    const match = current.match;
+    const session = await currentSessionInfo(false, writeBinding);
     requireLocalWrite(writeBinding);
+    if (session !== sessionInfoCache || current.match !== match || current.recognition !== recognition
+      || !stateMatchesLatestReceipt(tabId, current)) return;
   }
   if (current.match?.status === 'ok' && current.match.animeId) {
     const tasteMatch = current.match;
@@ -5488,6 +5542,20 @@ async function bindPopupAnime(message, writeBinding = captureLocalWrite()) {
   state.taste = freshTaste;
   const tabExists = await popupTabExists(tabId);
   if (pageChanged()) return changed;
+  if (state.localSourceKey) {
+    historyQueue = historyQueue.catch(() => {}).then(async () => {
+      const history = await loadHistory(writeBinding);
+      requireLocalWrite(writeBinding);
+      if (pageChanged() || state.match?.animeId !== candidate.animeId || Date.now() >= sessionInfoExpiresAt) return;
+      const bucket = history.unbound?.[localHistoryOwner()];
+      if (!bucket) return;
+      bindLocalDays(bucket, state.localSourceKey, historyTitleKey(recognizedTitle), candidate.animeId);
+      historyNeedsCheckpoint = true;
+      await flushHistory('bind', false, writeBinding);
+    });
+    await historyQueue;
+    if (pageChanged()) return changed;
+  }
   if (tabExists) {
     await syncCurrentOrHistoryFromPopup(state, { confirmLegacyHistory: true }, writeBinding);
   }
@@ -5705,7 +5773,8 @@ async function handlePopupRequest(message, writeBinding = captureLocalWrite()) {
           localWriteRevision },
       };
     case 'popup-session-info': {
-      const session = await currentSessionInfo(false, writeBinding, POPUP_SESSION_TTL_MS);
+      const session = await currentSessionInfo(false, writeBinding,
+        message.localHistory === true ? SESSION_INFO_TTL_MS : POPUP_SESSION_TTL_MS);
       // The read itself may observe an account transition. Pair exactly this
       // rendered account with a fresh capability, never rebind an old command.
       if (sessionInfoCache !== session) throw new Error('write_binding_changed');

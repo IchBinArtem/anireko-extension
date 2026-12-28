@@ -3877,12 +3877,14 @@ test('unmatched local history resumes only for the same source and owner and cou
     throw Error('unexpected_network');
   } });
   const pageUrl = 'https://anime.example/watch?private=secret';
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
   const state = { tabId: 5, sourceOrigin: 'https://anime.example', pageUrl, localSourceKey: 'source-a',
     recognition: { title: 'Unresolved Anime' }, match: { status: 'none' }, navigationToken: 'first',
     topDocumentId: 'doc', player: { episode: 4, voice: 'Dub', currentTime: 10, duration: 1200,
       playbackStarted: true, playing: true, observedAt: 1000, reason: 'pause' } };
   const tabs = vm.runInContext('stateByTab', context);
   tabs[5] = state;
+  await context.queueHistoryUpdate(state, state.player, null);
   for (let i = 0; i < 7; i++) {
     const previous = state.player;
     state.player = { ...previous, currentTime: previous.currentTime + 10, observedAt: previous.observedAt + 10000 };
@@ -3911,6 +3913,11 @@ test('unmatched local history resumes only for the same source and owner and cou
   }
   await visit('other', 'source-b');
   assert.equal(hints.length, 0);
+  await storage.local.set({ 'resume-hint': false });
+  await visit('disabled', 'source-a');
+  assert.equal(tabs[5].resumeAtOpen.position, 80);
+  assert.equal(hints.length, 0);
+  await storage.local.set({ 'resume-hint': true });
   await visit('reload', 'source-a');
   assert.equal(hints[0]?.position, 80);
   assert.equal(hints[0].episode, 4);
@@ -3927,6 +3934,97 @@ test('unmatched local history resumes only for the same source and owner and cou
   await context.queueHistoryUpdate(state, state.player, previous);
   assert.equal(day(await history()).episodeKeys.length, 1);
   assert.equal(day(await history()).watchedSeconds, 80);
+  const evicted = await history();
+  evicted.unbound.guest.records = {};
+  assert.equal(day(evicted).episodeKeys.length, 1);
+});
+
+test('unmatched retention leaves confirmed history intact and bounds owners and records', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const records = Object.fromEntries(Array.from({ length: 125 }, (_, i) => [i, { lastWatchedAt: i }]));
+  await storage.local.set({ 'watch-history': { records: { confirmed: { animeId: 11 } }, days: {},
+    unbound: { guest: { records, days: {}, updatedAt: 50 } } } });
+  const state = { recognition: { title: 'Test' }, match: { status: 'none' }, localSourceKey: 'scope',
+    player: { episode: 1, playbackStarted: true, currentTime: 25, duration: 1000, reason: 'pause', observedAt: 500 } };
+  for (const id of [0, 1, 2, 3, 4]) {
+    context.noteSessionIdentity({ ok: true, payload: { success: Boolean(id), user: { id } } });
+    state.player.observedAt++;
+    await context.queueHistoryUpdate(state, state.player, null);
+    const saved = (await storage.local.get('watch-history'))['watch-history'];
+    assert.equal(saved.records.confirmed.animeId, 11);
+    assert(Object.keys(saved.unbound).length <= 4);
+    if (id === 0) {
+      assert.equal(Object.keys(saved.unbound.guest.records).length, 125);
+      assert.equal(saved.unbound.guest.records[0], undefined);
+    }
+    if (id === 4) assert.equal(saved.unbound.guest, undefined);
+  }
+});
+
+test('unmatched recognition isolates releases and expired sessions before writing progress', async () => {
+  let user = 18;
+  let late;
+  const { context, storage } = loadServiceWorker({ fetchImpl: async url => {
+    if (String(url).includes('/api/search')) return { ok: true, status: 200, json: async () => ({ data: [] }) };
+    assert.match(String(url), /session-info/);
+    if (late) await late;
+    if (user === 'offline') throw Error('offline');
+    const id = user;
+    return { ok: true, status: 200, json: async () => id ? { success: true, user: { id } } : { success: false } };
+  } });
+  context.statusIcon = () => ({});
+  const origin = 'https://old.yummyani.me';
+  const sender = { tab: { id: 9 }, frameId: 0, documentId: 'top' };
+  const top = { topFrame: true, documentToken: 'stable-document-token', documentId: 'top', topOrigin: origin, origin };
+  const state = () => vm.runInContext('stateByTab[9]', context);
+  const history = async () => (await storage.local.get('watch-history'))['watch-history'];
+  let url;
+  async function recognize(path) {
+    url = origin + '/catalog/item/' + path;
+    top.documentUrl = url;
+    await context.updateTabState({ type: 'recognition', title: 'Same Name', url, observedAt: Date.now() }, sender, top);
+    return state().localSourceKey;
+  }
+  const tick = currentTime => context.updateTabState({ type: 'player-progress', playerInstanceId: 'video-1',
+    episode: 4, voice: 'Dub', playing: true, playbackStarted: true, locallyVisible: true, mediaGeneration: 1,
+    currentTime, duration: 1200, frameUrl: url, observedAt: Date.now(), reason: 'pause' }, sender, top);
+  const expire = () => vm.runInContext('sessionInfoExpiresAt = 0', context);
+  const key = await recognize('first?secret=ignore');
+  assert.match(key, /^[a-f0-9]{64}$/);
+  assert.equal(await recognize('first/episode/4#new'), key);
+  await tick(10);
+  await tick(69);
+  assert.equal((await history()).unbound['user:18'].records[key + '::4'].resumePoint, null);
+  await tick(70);
+  assert.equal((await history()).unbound['user:18'].records[key + '::4'].resumePoint.position, 70);
+  const other = await recognize('second');
+  assert.notEqual(other, key);
+  await tick(150);
+  assert.equal((await history()).unbound['user:18'].records[other + '::4'].resumePoint, null);
+  for (const next of [19, null]) {
+    user = next;
+    expire();
+    await assert.rejects(tick(200), /write_binding_changed/);
+    await tick(201);
+    assert.equal((await history()).unbound[next ? 'user:19' : 'guest'].records[other + '::4'].resumePoint, null);
+  }
+  user = 'offline';
+  expire();
+  await tick(300);
+  const buckets = (await history()).unbound;
+  assert.equal(buckets.guest.records[other + '::4'].position, 201);
+  assert.equal(buckets.offline.records[other + '::4'].position, 300);
+  assert.equal(buckets['user:18'].records[other + '::4'].position, 150);
+  let release;
+  late = new Promise(resolve => { release = resolve; });
+  expire();
+  const pending = tick(400);
+  await new Promise(resolve => setImmediate(resolve));
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 22 } } });
+  release();
+  await assert.rejects(pending, /write_binding_changed/);
+  assert.equal((await history()).unbound.offline.records[other + '::4'].position, 300);
+  assert.equal(JSON.stringify(await history()).includes('secret'), false);
 });
 
 test('metadata response for a replaced player cannot publish or write completion', async () => {
