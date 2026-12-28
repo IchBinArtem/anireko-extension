@@ -5231,7 +5231,7 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
             Object.assign(player, {
               currentTime: null, progress: null, playing: false, paused: true,
               ended: false, watched: false, playbackStarted: false,
-              lastAdvancedAt: null, resumeSession: null, kodikRelaySince: message.observedAt,
+              lastAdvancedAt: null, resumeSession: null, localResumeSession: null, kodikRelaySince: message.observedAt,
             });
           }
         }
@@ -5367,7 +5367,8 @@ async function updateTabState(message, sender, messageContext, writeBinding = ca
       kodikObservedRelay: observedRelay,
       frameMediaHadClock: slotKey ? message.currentTime > 0 || (sameLogicalMedia && previous?.frameMediaHadClock === true) : undefined,
       ...(unavailableKodikClock ? {
-        currentTime: null, progress: null, playing: false, paused: true, ended: false, watched: false, resumeSession: null,
+        currentTime: null, progress: null, playing: false, paused: true, ended: false, watched: false,
+        resumeSession: null, localResumeSession: null,
       } : {}),
       playbackStarted: !unavailableKodikClock && !frameRoutePending
         && Boolean((sameMedia && !previous?.frameRoutePending && previous?.playbackStarted) || message.playbackStarted),
