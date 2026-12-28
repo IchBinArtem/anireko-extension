@@ -601,7 +601,7 @@ function createListMarksFixture() {
                 <a href="#title">${['Completed Title', 'Watching Title', underTitle ? 'Long Episode Title' : 'Four Digit Title'][index]}</a>
               </h3><div class="icon-watch"><a href="#watch" aria-label="Watch">▷</a></div></div>
               <div class="information">2020${underTitle ? ' <a href="#store">Store</a>' : ''}</div></div>
-            </td><td class="score"><button>Rate</button></td><td class="status"><button>Add to list</button></td>
+            </td><td class="score"><button>Rate</button>${underTitle ? '<i class="icon-score-star fa-solid fa-star" aria-hidden="true"></i>' : ''}</td><td class="status"><button>Add to list</button></td>
           </tr>`).join('');
         response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         response.end(`<!doctype html><meta charset="utf-8"><title>Ranking rows</title>
@@ -621,6 +621,10 @@ function createListMarksFixture() {
           .hoverinfo{display:none;position:absolute;top:18px;inset-inline:30px;height:55px;background:#884e4e;pointer-events:none}
           .detail:has(h3 a:hover) .hoverinfo{display:block}
           .no-gap .information{margin-top:0}
+          .icon-score-star{display:inline-block;color:#fc0;text-shadow:0 0 2px #c40}
+          .icon-score-star::before{content:"\\f005"}
+          .crossing-shadow .icon-score-star{position:absolute;left:var(--star-x);top:var(--star-y);pointer-events:none}
+          .unsupported-shadow .icon-score-star{text-shadow:0 0 2px #c40,0 0 1px #000}
           #card-1 h3{width:82px;direction:rtl}` : ''}</style>
           <table><tbody>${rows(true, true, [0, 1, 2])}</tbody></table>
           <table><tbody>${rows(false, true, [3, 4, 5])}</tbody></table>

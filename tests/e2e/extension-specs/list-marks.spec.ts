@@ -493,6 +493,7 @@ test('ranking marks use a clear line below the title and yield to row controls',
     scrollWidth: document.documentElement.scrollWidth,
   }), { ...slots[0], selectors });
   const baseline = await hitAndGeometry();
+  expect(baseline.scrollWidth).toBe(1280);
 
   await enableMarks(worker);
   const labels = ['Completed', 'Episode 12', 'Episode 1099'];
@@ -529,6 +530,25 @@ test('ranking marks use a clear line below the title and yield to row controls',
   }, slots[0]);
   await expectLabel(0, null);
   await row.evaluate(node => node.classList.remove('with-score-decoration'));
+  await expectLabel(0, 'Completed');
+
+  await row.evaluate((node, { x, y }) => {
+    const score = node.querySelector('.score')!;
+    const star = score.querySelector('.icon-score-star')!;
+    const origin = score.getBoundingClientRect();
+    const font = Number.parseFloat(getComputedStyle(star, '::before').fontSize);
+    // The glyph allowance misses by 3px. Its 2px blur safety extent still reaches the badge.
+    node.style.setProperty('--star-x', `${x + 28 + 2 * font + 3 - origin.left}px`);
+    node.style.setProperty('--star-y', `${y - origin.top}px`);
+    node.classList.add('crossing-shadow');
+  }, slots[0]);
+  await expectLabel(0, null);
+  await row.evaluate(node => {
+    node.classList.remove('crossing-shadow');
+    node.classList.add('unsupported-shadow');
+  });
+  await expectLabel(0, null);
+  await row.evaluate(node => node.classList.remove('unsupported-shadow'));
   await expectLabel(0, 'Completed');
 
   await row.evaluate((node, parts) => parts.forEach((selector, index) => {

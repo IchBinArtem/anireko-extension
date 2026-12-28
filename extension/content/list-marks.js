@@ -151,14 +151,33 @@
       style.backdropFilter].some(value => value !== 'none') || style.zoom !== '1';
   }
 
-  function pseudoClear(element, style, styles, x, y, insideRankingRow = false) {
+  function scoreShadowClear(element, style, styles, shadowFlow) {
+    if (!shadowFlow || style.content !== '"\uf005"'
+      || !element.matches('i.icon-score-star.fa-solid.fa-star')
+      || !element.closest('td.score,td.your-score')
+      || !/^rgba?\(\d{1,3}, \d{1,3}, \d{1,3}(?:, (?:0(?:\.\d+)?|1))?\) 0px 0px 2px$/u.test(style.textShadow)) return false;
+    const ancestors = [];
+    let allowed = false;
+    for (let node = element; node && ancestors.length < 24; node = node.parentElement) {
+      if (shadowFlow.has(node)) { allowed = shadowFlow.get(node); break; }
+      ancestors.push(node);
+      const owner = styles.get(node) ?? getComputedStyle(node);
+      if (transformed(owner)) break;
+      if (!node.parentElement) allowed = true;
+    }
+    if (allowed) for (const ancestor of ancestors) shadowFlow.set(ancestor, true);
+    return allowed;
+  }
+
+  function pseudoClear(element, style, styles, x, y, insideRankingRow = false, beforeScore = null) {
     if (!style.content || style.content === 'none' || style.content === 'normal'
       || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return true;
     if (transformed(style) || style.animationName !== 'none' || style.transitionDuration !== '0s'
-      || style.boxShadow !== 'none' || style.textShadow !== 'none' || style.outlineStyle !== 'none'
+      || style.boxShadow !== 'none' || style.outlineStyle !== 'none'
       || style.textIndent !== '0px' || !/^"[^"]*"$/u.test(style.content)) return false;
+    const hasShadow = style.textShadow !== 'none';
     const glyphs = [...style.content.slice(1, -1)].length;
-    if (!glyphs && style.backgroundImage === 'none' && style.borderImageSource === 'none'
+    if (!hasShadow && !glyphs && style.backgroundImage === 'none' && style.borderImageSource === 'none'
       && style.backgroundColor === 'rgba(0, 0, 0, 0)'
       && [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
         .every(value => value === '0px')) return true;
@@ -167,14 +186,15 @@
     if (insideRankingRow && style.position === 'static' && style.display === 'inline' && glyphs === 1
       && !transformed(styles.get(element))
       && [style.marginLeft, style.marginRight, style.marginTop, style.marginBottom].every(value => value === '0px')) {
-      // Native inline score icons use their owner's flow box. Only rule
-      // them out when the complete box and ink allowance miss the slot.
+      if (hasShadow && !scoreShadowClear(element, style, styles, beforeScore)) return false;
+      // Allow the full glyph envelope plus three times the observed 2px blur.
+      const extent = ink + (hasShadow ? 6 : 0);
       const rect = element.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && !intersects(x, y, {
-        left: rect.left - ink, right: rect.right + ink, top: rect.top - ink, bottom: rect.bottom + ink,
+      return Number.isFinite(extent) && rect.width > 0 && rect.height > 0 && !intersects(x, y, {
+        left: rect.left - extent, right: rect.right + extent, top: rect.top - extent, bottom: rect.bottom + extent,
       });
     }
-    if (style.position !== 'absolute') return false;
+    if (hasShadow || style.position !== 'absolute') return false;
 
     let anchor = element;
     for (; styles.has(anchor); anchor = anchor.parentElement) {
@@ -208,14 +228,15 @@
       || separated('Top', 'Bottom', 'height', rect.top, rect.bottom, y, HEIGHT);
   }
 
-  function rankingSlotClear(styles, area, x, y) {
+  function rankingSlotClear(styles, area, x, y, view) {
     for (const [element, style] of styles) {
       if (area.contains(element) || style.display === 'none') continue;
       if (!element.contains(area) && style.visibility === 'visible' && style.opacity !== '0'
         && (style.position !== 'static' || style.backgroundImage !== 'none' || style.backgroundColor !== 'rgba(0, 0, 0, 0)')
         && intersects(x, y, element.getBoundingClientRect())) return false;
       for (const pseudo of ['::before', '::after']) {
-        if (!pseudoClear(element, getComputedStyle(element, pseudo), styles, x, y, true)) return false;
+        if (!pseudoClear(element, getComputedStyle(element, pseudo), styles, x, y, true,
+          pseudo === '::before' ? (view.scoreShadowFlow ??= new WeakMap()) : null)) return false;
       }
     }
     return true;
@@ -296,7 +317,7 @@
         if (!clearHitPoints(x, y, title, area)) continue;
         if (card !== area) {
           styles ??= new Map(elements.map(element => [element, getComputedStyle(element)]));
-          if (!rankingSlotClear(styles, area, x, y)) continue;
+          if (!rankingSlotClear(styles, area, x, y, view)) continue;
         }
         return { x, y };
       }
@@ -312,7 +333,7 @@
             return style.visibility === 'visible' && style.opacity !== '0';
           }) && clearHitPoints(x, y, title, area)) {
           styles ??= new Map(elements.map(element => [element, getComputedStyle(element)]));
-          if (rankingSlotClear(styles, area, x, y)) return { x, y };
+          if (rankingSlotClear(styles, area, x, y, view)) return { x, y };
         }
       }
     }
@@ -1002,6 +1023,9 @@
     if (!viewportSlots.size || !(event.target instanceof Element)) return;
     const record = enclosingRecord(event.target);
     if (!viewportSlots.has(record)) return;
+    // Pointerout already queues this row when the matching pointerover stays inside it.
+    if (event.type === 'pointerover' && event.relatedTarget instanceof Element
+      && enclosingRecord(event.relatedTarget) === record) return;
     layout.add(record);
     schedule(0);
   }
