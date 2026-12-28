@@ -3,6 +3,8 @@
 
   const { titleKeys, MAX_KEYS } = AniRekoListMarks;
   const TITLE = 'h2,h3,h4,a,.title,.name,[class$="-title"],[class*="-title "],[class$="_title"],[class$="-name"]';
+  const RANKING_ROW = 'tr.ranking-list';
+  const RANKING_TITLE = 'td.title .detail .di-ib h3 > a[href]';
   const EXCLUDED = 'nav,header,footer,form,h1,textarea,input,[contenteditable]:not([contenteditable="false"]),'
     + '[role="navigation"],[role="banner"],[role="contentinfo"],[role="form"],[role="textbox"],'
     + '.comments,.comment,#comments,[class*="comment-"],[class*="-comment"]';
@@ -122,9 +124,9 @@
     return /^-?(?:\d*\.)?\d+px$/u.test(value) ? Number.parseFloat(value) : NaN;
   }
 
-  function clearPosterPseudos(poster, card, x, y) {
+  function posterClipsClear(poster, card, x, y, styles) {
     for (let element = poster; element && card.contains(element); element = element.parentElement) {
-      const owner = getComputedStyle(element);
+      const owner = styles.get(element);
       if (owner.opacity === '0' || owner.clipPath !== 'none' || owner.maskImage !== 'none') return false;
       if (element !== poster && (owner.overflowX !== 'visible' || owner.overflowY !== 'visible')) {
         const bounds = element.getBoundingClientRect();
@@ -133,46 +135,73 @@
         if (owner.overflowY !== 'visible' && (y < bounds.top + pixels(owner.borderTopWidth)
           || y + HEIGHT > bounds.bottom - pixels(owner.borderBottomWidth))) return false;
       }
-      for (const name of ['::before', '::after']) {
-        const style = getComputedStyle(element, name);
-        if (!style.content || ['none', 'normal'].includes(style.content) || style.display === 'none'
-          || style.visibility === 'hidden') continue;
-        // Only resolve a simple, completely anchored box whose owner is its
-        // containing block. Empty CSS strings can still paint backgrounds.
-        if (style.position !== 'absolute' || !['relative', 'absolute'].includes(owner.position)
-          || [owner.transform, owner.translate, owner.rotate, owner.scale].some(value => value !== 'none')
-          || style.animationName !== 'none' || style.transitionDuration !== '0s'
-          || [style.transform, style.translate, style.rotate, style.scale, style.filter].some(value => value !== 'none')
-          || style.boxShadow !== 'none' || style.textShadow !== 'none' || style.outlineStyle !== 'none'
-          || style.textIndent !== '0px' || !/^"[^"]*"$/u.test(style.content)) return false;
-        const glyphs = [...style.content.slice(1, -1)].length;
-        if (glyphs > 1) return false;
-        const ink = glyphs ? 2 * pixels(style.fontSize) : 0;
-        const rect = element.getBoundingClientRect();
-        const box = (size, extra) => pixels(size) + (style.boxSizing === 'border-box'
-          ? 0 : extra.map(pixels).reduce((sum, value) => sum + value, 0));
-        const left = rect.right - pixels(owner.borderRightWidth) - pixels(style.right) - pixels(style.marginRight)
-          - box(style.width, [style.paddingLeft, style.paddingRight, style.borderLeftWidth, style.borderRightWidth]) - ink;
-        const top = rect.bottom - pixels(owner.borderBottomWidth) - pixels(style.bottom) - pixels(style.marginBottom)
-          - box(style.height, [style.paddingTop, style.paddingBottom, style.borderTopWidth, style.borderBottomWidth]) - ink;
-        if (!(style.left === 'auto' && left >= x + WIDTH || style.top === 'auto' && top >= y + HEIGHT)) return false;
-      }
     }
     return true;
   }
 
+  function transformed(style) {
+    return [style.transform, style.translate, style.rotate, style.scale, style.perspective, style.offsetPath, style.filter,
+      style.backdropFilter].some(value => value !== 'none') || style.zoom !== '1';
+  }
+
+  function pseudoClear(element, style, styles, x, y) {
+    if (!style.content || style.content === 'none' || style.content === 'normal'
+      || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return true;
+    if (transformed(style) || style.animationName !== 'none' || style.transitionDuration !== '0s'
+      || style.boxShadow !== 'none' || style.textShadow !== 'none' || style.outlineStyle !== 'none'
+      || style.textIndent !== '0px' || !/^"[^"]*"$/u.test(style.content)) return false;
+    const glyphs = [...style.content.slice(1, -1)].length;
+    if (!glyphs && style.backgroundImage === 'none' && style.borderImageSource === 'none'
+      && style.backgroundColor === 'rgba(0, 0, 0, 0)'
+      && [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
+        .every(value => value === '0px')) return true;
+    if (glyphs > 1 || style.position !== 'absolute') return false;
+
+    let anchor = element;
+    for (; styles.has(anchor); anchor = anchor.parentElement) {
+      const owner = styles.get(anchor);
+      if (transformed(owner) || owner.contain !== 'none' || owner.containerType !== 'normal'
+        || owner.willChange !== 'auto' || owner.contentVisibility !== 'visible') return false;
+      if (owner.position !== 'static') break;
+    }
+    const owner = styles.get(anchor);
+    if (!owner || !['relative', 'absolute'].includes(owner.position) || owner.display.startsWith('inline')
+      || anchor.getClientRects().length !== 1) return false;
+    for (let parent = anchor.parentElement; parent; parent = parent.parentElement) {
+      if (transformed(styles.get(parent) ?? getComputedStyle(parent))) return false;
+    }
+    const rect = anchor.getBoundingClientRect();
+    const ink = glyphs ? 2 * pixels(style.fontSize) : 0;
+    // Use both resolved insets when exposed. An unresolved opposite inset
+    // contributes no estimate, and two conflicting finite estimates must both be safe.
+    const separated = (start, end, size, low, high, minimum) => {
+      const endSize = pixels(style[size]) + (style.boxSizing === 'border-box' ? 0 :
+        pixels(style['padding' + start]) + pixels(style['padding' + end])
+        + pixels(style['border' + start + 'Width']) + pixels(style['border' + end + 'Width']));
+      const fromStart = low + pixels(owner['border' + start + 'Width'])
+        + pixels(style[start.toLowerCase()]) + pixels(style['margin' + start]);
+      const fromEnd = high - pixels(owner['border' + end + 'Width'])
+        - pixels(style[end.toLowerCase()]) - pixels(style['margin' + end]) - endSize;
+      const estimates = [fromStart, fromEnd].filter(Number.isFinite);
+      return estimates.length > 0 && estimates.every(origin => origin - ink >= minimum);
+    };
+    return separated('Left', 'Right', 'width', rect.left, rect.right, x + WIDTH)
+      || separated('Top', 'Bottom', 'height', rect.top, rect.bottom, y + HEIGHT);
+  }
+
   function positionFor(record, view) {
     const { title, card } = record;
-    if (!title.isConnected || !card.contains(title) || !documentPositioned(title, view)) return null;
+    const area = card.matches(RANKING_ROW) ? title.closest('td.title') : card;
+    if (!title.isConnected || !area || !card.contains(title) || !documentPositioned(title, view)) return null;
     const style = getComputedStyle(title);
     if (style.visibility !== 'visible') return null;
     const rtl = style.direction === 'rtl';
     const bounds = title.getBoundingClientRect();
-    const container = card.getBoundingClientRect();
-    const tree = document.createTreeWalker(card, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const container = area.getBoundingClientRect();
+    const tree = document.createTreeWalker(area, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     const occupied = [];
-    const elements = [];
+    const elements = [area];
     let poster;
     let multipleImages = false;
     let line;
@@ -225,7 +254,7 @@
       for (const x of rtl ? [trailing, leading] : [leading, trailing]) {
         if (!fits(x, y, container) || !fits(x, y, viewportBounds)
           || occupied.some(({ rect }) => intersects(x, y, rect))) continue;
-        if (clearHitPoints(x, y, title, card)) return { x, y };
+        if (clearHitPoints(x, y, title, area)) return { x, y };
       }
     }
     if (!poster || multipleImages) return null;
@@ -243,11 +272,20 @@
     // even if the enclosing card remains inside both observer thresholds.
     const inView = fits(x, top, viewportBounds);
     posterSlots.set(record, { x: x + window.scrollX, y: top + window.scrollY, inView });
-    if (!inView || !clearHitPoints(x, top, title, card, node) || !clearPosterPseudos(node, card, x, top)) return null;
+    if (!inView || !clearHitPoints(x, top, title, area, node)) return null;
+    const styles = new Map(elements.map(element => [element, getComputedStyle(element)]));
+    if (!posterClipsClear(node, area, x, top, styles)) return null;
+    // Generated content can extend outside its host and be pointer-transparent.
+    for (const [element, owner] of styles) {
+      if (owner.display === 'none') continue;
+      for (const pseudo of ['::before', '::after']) {
+        if (!pseudoClear(element, getComputedStyle(element, pseudo), styles, x, top)) return null;
+      }
+    }
     // Pointer-transparent positioned overlays may be absent from hit tests.
     if (elements.some(element => {
       if (element.contains(node) || node.contains(element) || !intersects(x, top, element.getBoundingClientRect())) return false;
-      const style = getComputedStyle(element);
+      const style = styles.get(element);
       return style.visibility === 'visible' && style.opacity !== '0' && (style.position !== 'static'
         || style.backgroundImage !== 'none' || style.backgroundColor !== 'rgba(0, 0, 0, 0)');
     })) return null;
@@ -309,6 +347,7 @@
       }
       if (record.poster !== oldPoster) {
         if (oldPoster) { sizes.unobserve(oldPoster); paintViewport.unobserve(oldPoster); }
+        record.posterPaintable = undefined;
         if (record.poster) { sizes.observe(record.poster); paintViewport.observe(record.poster); }
       }
       measured.push({ record, point });
@@ -366,12 +405,12 @@
       && (!left.classList.length || [...left.classList].some(name => right.classList.contains(name)));
   }
 
-  function repeated(card) {
+  function repeated(card, selector) {
     let matches = 1;
     for (const direction of ['previousElementSibling', 'nextElementSibling']) {
       let sibling = card[direction];
       for (let i = 0; sibling && i < 8; i++, sibling = sibling[direction]) {
-        if (similarCard(card, sibling) && ++matches >= 3) return true;
+        if ((!selector || sibling.matches(selector)) && similarCard(card, sibling) && ++matches >= 3) return true;
       }
     }
     return false;
@@ -388,6 +427,13 @@
     }
     // An image-only poster link must not claim the repeated card before its title.
     if (imageLink && !boundedText(title, null, 360).trim()) return null;
+    const row = title.closest('tr');
+    if (row?.matches(RANKING_ROW)) {
+      if (!title.matches(RANKING_TITLE) || title.closest('td.title')?.parentElement !== row
+        || !row.parentElement.matches('tbody') || !repeated(row, RANKING_ROW)) return null;
+      if (remember) candidateByContainer.set(row, title);
+      return row;
+    }
     for (let card = title, depth = 0; card && depth < 6; card = card.parentElement, depth++) {
       if (card.matches('main,body,html,h1')) return null;
       // A card is a repeated container or a link, rather than repeated fields
@@ -706,13 +752,20 @@
       for (const entry of entries) {
         const record = records.get(entry.target) || records.get(candidateCards.get(entry.target)) || enclosingRecord(entry.target);
         if (!record || !near.has(record)) continue;
-        if (entry.target === record.poster) { layout.add(record); continue; }
+        if (entry.target === record.poster) {
+          if (record.mark && record.posterPaintable !== undefined && record.posterPaintable !== entry.isIntersecting) {
+            layout.add(record);
+          }
+          record.posterPaintable = entry.isIntersecting;
+          continue;
+        }
         if (entry.target !== record.title && entry.target !== record.card) continue;
         const field = entry.target === record.title ? 'titlePaintable' : 'paintable';
         const changed = record[field] !== entry.isIntersecting;
         record[field] = entry.isIntersecting;
         if (record.card === record.title) record.paintable = entry.isIntersecting;
-        if (record.mark && (changed || entry.isIntersecting && (!record.host || posterSlots.has(record)))) layout.add(record);
+        if (record.mark && (changed || entry.target === record.title && entry.isIntersecting
+          && (!record.host || posterSlots.has(record)))) layout.add(record);
       }
       if (layout.size) schedule(0);
     }, { threshold: [0, 0.5, 1] });

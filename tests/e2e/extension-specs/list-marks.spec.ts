@@ -174,6 +174,27 @@ async function marksState(page: Page): Promise<{
 }
 const markCount = (page: Page) => expect.poll(async () => (await marksState(page)).marks.length);
 
+async function matchingPixels(page: Page, png: Buffer, slots: { x: number; y: number; rgb: number[] }[]) {
+  return page.evaluate(async ({ base64, slots }) => {
+    const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
+    const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const canvas = document.createElement('canvas');
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext('2d')!;
+    context.drawImage(image, 0, 0);
+    image.close();
+    return slots.map(({ x, y, rgb }) => {
+      const { data } = context.getImageData(Math.ceil(x), Math.ceil(y), 28, 16);
+      let count = 0;
+      for (let offset = 0; offset < data.length; offset += 4) {
+        if (rgb.every((channel, i) => channel === data[offset + i])) count++;
+      }
+      return count;
+    });
+  }, { base64: png.toString('base64'), slots });
+}
+
 test('render and layout preserve titles at 1280 and 390 pixels', async ({ app }, info) => {
   const { page, worker, fixture, list, expectLabel } = app;
   const ellipsis = page.locator('#card-5 h2');
@@ -322,6 +343,7 @@ test('own portrait fallback keeps the title and linked poster intact', async ({ 
   await page.goto(`${list}?posters`);
   const title = page.locator('#card-0 h2');
   const titleBox = await title.boundingBox();
+  const off = await page.screenshot();
   await enableMarks(worker);
   const ownSlot = async (index: number, label: string) => {
     const box = await page.locator(`#card-${index} img`).boundingBox();
@@ -331,7 +353,11 @@ test('own portrait fallback keeps the title and linked poster intact', async ({ 
     return box!;
   };
   const posterBox = await ownSlot(0, 'Completed');
-  await ownSlot(1, 'Episode 12');
+  const watching = await ownSlot(1, 'Episode 12');
+  const slots = [{ x: posterBox.x + 6, y: posterBox.y + 6, rgb: [21, 128, 61] },
+    { x: watching.x + 6, y: watching.y + 6, rgb: [79, 70, 229] }];
+  expect(await matchingPixels(page, off, slots)).toEqual([0, 0]);
+  for (const count of await matchingPixels(page, await page.screenshot(), slots)) expect(count).toBeGreaterThan(40);
   expect(await title.boundingBox()).toEqual(titleBox);
   expect((await marksState(page)).private).toBe(true);
   await page.locator('#card-0 a').evaluate(link => link.addEventListener('click', event => {
@@ -344,7 +370,7 @@ test('own portrait fallback keeps the title and linked poster intact', async ({ 
   const card = page.locator('#card-0');
   await card.evaluate(node => node.setAttribute('dir', 'rtl'));
   await ownSlot(0, 'Completed');
-  for (const variant of ['covered', 'uncertain', 'clipped', 'side']) {
+  for (const variant of ['covered', 'sibling', 'uncertain', 'clipped', 'side']) {
     await card.evaluate((node, variant) => node.classList.add(variant), variant);
     await expectLabel(0, null);
     await card.evaluate((node, variant) => node.classList.remove(variant), variant);
@@ -379,6 +405,26 @@ test('own portrait fallback keeps the title and linked poster intact', async ({ 
   await ownSlot(0, 'Completed');
   await worker.evaluate(() => chrome.storage.local.remove('sync-account'));
   await markCount(page).toBe(0);
+});
+
+test('only repeated catalogue ranking rows place marks, inside the title cell', async ({ app }) => {
+  const { page, worker, list, expectLabel } = app;
+  await enableMarks(worker);
+  await page.goto(`${list}?ranking`);
+  await expectLabel(0, 'Completed');
+  await expectLabel(1, 'Episode 12');
+  await expectLabel(2, 'Episode 9999');
+  await markCount(page).toBe(3);
+  const state = await marksState(page);
+  for (const mark of state.marks) {
+    const cell = (await page.locator(`#${mark.card} td.title`).boundingBox())!;
+    expect(mark).toMatchObject({ onControl: false, width: 28, height: 16 });
+    expect(mark.x).toBeGreaterThanOrEqual(cell.x);
+    expect(mark.x + mark.width).toBeLessThanOrEqual(cell.x + cell.width);
+    expect(mark.y).toBeGreaterThanOrEqual(cell.y);
+    expect(mark.y + mark.height).toBeLessThanOrEqual(cell.y + cell.height);
+  }
+  expect((await marksState(page)).groups).toBe(3);
 });
 
 test('poster-only and title-only viewport edges recheck placement, motion and expiry', async ({ app }) => {

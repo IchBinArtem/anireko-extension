@@ -590,6 +590,29 @@ function createListMarksFixture() {
       const params = new URL(request.url, 'http://localhost').searchParams;
       const representative = params.has('representative');
       const posters = params.has('posters');
+      if (params.has('ranking')) {
+        const rows = (ranking, titleCell, ids) => ids.map((id, index) =>
+          `<tr class="card ${ranking ? 'ranking-list' : ''}" id="card-${id}">
+            <td class="rank">${index + 1}</td><td class="${titleCell ? 'title' : 'description'}">
+              <a href="#thumbnail"><img width="50" height="70" alt=""></a>
+              <div class="detail"><div class="tooltip"></div><div class="di-ib"><h3>
+                <a href="#title">${['Completed Title', 'Watching Title', 'Four Digit Title'][index]}</a>
+              </h3><div class="icon-watch"><a href="#watch" aria-label="Watch">▷</a></div></div>
+              <div class="information">2020</div></div>
+            </td><td class="score"><button>Rate</button></td><td class="status"><button>Add to list</button></td>
+          </tr>`).join('');
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        response.end(`<!doctype html><meta charset="utf-8"><title>Ranking rows</title>
+          <style>table{border-collapse:collapse;margin-bottom:16px}
+          td{border:1px solid #aaa;vertical-align:top;padding:8px}
+          td.title,td.description{width:330px}
+          td > a{float:left;margin-right:8px}.detail{margin-left:58px}
+          h3{font:16px system-ui;margin:0}.icon-watch{margin-top:8px}</style>
+          <table><tbody>${rows(true, true, [0, 1, 2])}</tbody></table>
+          <table><tbody>${rows(false, true, [3, 4, 5])}</tbody></table>
+          <table><tbody>${rows(true, false, [6, 7, 8])}</tbody></table>`);
+        return;
+      }
       if (representative) {
         titles[0] = '<button class="thumb" aria-label="Thumbnail"></button><h2>Completed Title</h2><button class="action">More</button>';
         titles[1] = `<h2 class="clip" title="${longWatching}">${longWatching}</h2>`;
@@ -598,7 +621,7 @@ function createListMarksFixture() {
       if (posters) {
         const art = color => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="128" height="180"><path fill="${color}" d="M0 0h128v180H0z"/></svg>`);
         const image = (color, state) => `<span class="poster ${state}"><img src="${art(color)}" alt=""></span>`;
-        titles[0] = `<a href="#poster">${image('coral', 'completed')}</a><h2>Completed Title</h2>`;
+        titles[0] = `<a href="#poster">${image('coral', 'completed')}</a><h2>Completed Title</h2><span class="sibling-badge"></span>`;
         titles[1] = `<a href="#poster">${image('teal', 'watching')}<h2>Watching Title</h2></a>`;
       }
       const large = params.has('large');
@@ -617,7 +640,7 @@ function createListMarksFixture() {
         .representative #card-0.blocked .action {display:block;flex:1}
         .representative #card-0.blocked {max-width:224px}
         .posters {padding:20px 0 810px}
-        .posters .card {width:128px;min-width:0;padding:0;background:linear-gradient(white,#ddd)}
+        .posters .card {position:relative;width:128px;min-width:0;padding:0;background:linear-gradient(white,#ddd)}
         .posters .card > a {display:block}
         .posters h2 {padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
         .posters .poster {display:block;position:relative;width:128px;height:180px}
@@ -627,6 +650,7 @@ function createListMarksFixture() {
         .posters .watching::after {content:"▶"}
         .posters .uncertain .poster::after {right:auto;left:6px;transform:rotate(2deg)}
         .posters .covered .poster::before {right:auto;left:6px}
+        .posters .sibling .sibling-badge::before {content:"";position:absolute;top:6px;left:6px;width:28px;height:16px;background:red;pointer-events:none}
         .posters .clipped .poster {height:18px;overflow:hidden}
         .posters .side > a {float:left}
         .posters .side h2 {width:85px}
