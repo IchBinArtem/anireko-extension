@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 require('../lib/activity.js');
 
-async function render({ match, records, animeFound = true, playing = false, livePlayer = { playing }, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, historyStatus = 200, transition = null, duringLoad = null }) {
+async function render({ match, records, unbound, animeFound = true, playing = false, livePlayer = { playing }, tabState = { navigationToken: 'nav-1' }, bulk = {}, syncAccountActive = false, currentUserId = 18, watchProjection = null, historyStatus = 200, transition = null, duringLoad = null }) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
   const start = source.indexOf('  async function renderResume(force, localOnly = false) {');
   const end = source.indexOf('  if (!syncAccountActive) renderResume(false);', start);
@@ -29,10 +29,11 @@ async function render({ match, records, animeFound = true, playing = false, live
     match,
     syncAccountActive,
     currentUserId,
+    anonymousOwner: 'guest',
     watchProjection,
     watchHistoryAuthDenied: false, watchHistoryOffline: historyStatus === 0 || historyStatus === 503,
     recognition: { title: 'Naruto' },
-    stored: { 'watch-history': { records } },
+    stored: { 'watch-history': { records, unbound } },
     dateLocale: 'en-US',
     t: (key, value) => value === undefined ? key : `${key}:${value}`,
     loadResumeBulk: async () => {
@@ -784,6 +785,14 @@ test('same-ID local progress wins over newer same-title foreign history', async 
     'naruto::4': { ...history(999), lastWatchedAt: 2 },
   } });
   assert.ok(result.textContent.includes('5:00'));
+});
+
+test('unmatched popup reads the signed-in owner and source only', async () => {
+  const input = { match: { status: 'none' }, tabState: { localSourceKey: 'a' },
+    unbound: { 'user:18': { records: { 'a::3': history(null) } } } };
+  assert.equal((await render(input)).hidden, false);
+  assert.equal((await render({ ...input, currentUserId: 19 })).hidden, true);
+  assert.equal((await render({ ...input, tabState: { localSourceKey: 'b' } })).hidden, true);
 });
 
 test('unconfirmed guest retains title-bound browser-only legacy progress', async () => {

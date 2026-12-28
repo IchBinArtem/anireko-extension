@@ -3859,7 +3859,7 @@ test('local history queue rejects a replacement page or anime before writing', a
   assert.equal((await storage.local.get('watch-history'))['watch-history'], undefined);
 });
 
-test('unmatched video does not enter local history at any duration', async () => {
+test('unmatched metadata without playback does not enter local history', async () => {
   const { context, storage } = loadServiceWorker({ fetchImpl: async () => { throw Error('unexpected_network'); } });
   const state = { tabId: 5, recognition: { title: 'Unresolved Anime' }, match: { status: 'none' },
     player: { episode: 1, currentTime: 10, duration: 1200, observedAt: 1000, reason: 'pause' } };
@@ -3868,6 +3868,440 @@ test('unmatched video does not enter local history at any duration', async () =>
     await context.queueHistoryUpdate(state, state.player, null);
   }
   assert.equal((await storage.local.get('watch-history'))['watch-history'], undefined);
+});
+
+test('unmatched local history resumes only for the same source and owner and counts once after binding', async () => {
+  let requests = 0;
+  const { context, storage, chrome } = loadServiceWorker({ fetchImpl: async () => {
+    requests++;
+    throw Error('unexpected_network');
+  } });
+  const pageUrl = 'https://anime.example/watch?private=secret';
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  const state = { tabId: 5, sourceOrigin: 'https://anime.example', pageUrl, localSourceKey: 'source-a',
+    recognition: { title: 'Unresolved Anime' }, match: { status: 'none' }, navigationToken: 'first',
+    topDocumentId: 'doc', player: { episode: 4, voice: 'Dub', currentTime: 10, duration: 1200,
+      playbackStarted: true, playing: true, observedAt: 1000, reason: 'pause' } };
+  const tabs = vm.runInContext('stateByTab', context);
+  tabs[5] = state;
+  await context.queueHistoryUpdate(state, state.player, null);
+  for (let i = 0; i < 7; i++) {
+    const previous = state.player;
+    state.player = { ...previous, currentTime: previous.currentTime + 10, observedAt: previous.observedAt + 10000 };
+    await context.queueHistoryUpdate(state, state.player, previous);
+  }
+  const history = async () => (await storage.local.get('watch-history'))['watch-history'];
+  const saved = await history();
+  await context.maybeSyncProgress(state, true);
+  assert.equal(requests, 0);
+  assert.deepEqual(Object.keys(saved.records), []);
+  assert.equal(JSON.stringify(saved).includes('secret'), false);
+  const activity = context.AniRekoActivity;
+  const day = data => Object.values(activity.browserDays(data, 'guest').days)[0];
+  assert.equal(day(saved).watchedSeconds, 70);
+  assert.equal(day(saved).details[0].voice, 'Dub');
+  assert.equal(Object.keys(activity.browserDays(saved, 'user:12').days).length, 0);
+  const hints = [];
+  chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === 'anireko-detector-status') return { ok: true, documentUrl: pageUrl,
+      documentToken: tabs[id].navigationToken, resumeRoute: 0 };
+    if (message.type === 'anireko-resume-hint') hints.push(message);
+  };
+  async function visit(token, localSourceKey) {
+    tabs[5] = { ...state, player: null, navigationToken: token, localSourceKey };
+    await context.maybeSendResumeHint(5, tabs[5], context.captureLocalWrite());
+  }
+  await visit('other', 'source-b');
+  assert.equal(hints.length, 0);
+  await storage.local.set({ 'resume-hint': false });
+  await visit('disabled', 'source-a');
+  assert.equal(tabs[5].resumeAtOpen.position, 80);
+  assert.equal(hints.length, 0);
+  await storage.local.set({ 'resume-hint': true });
+  await visit('reload', 'source-a');
+  assert.equal(hints[0]?.position, 80);
+  assert.equal(hints[0].episode, 4);
+  assert.equal(hints[0].voice, 'Dub');
+  assert.equal(hints[0].accountBacked, false);
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 12 } } });
+  await visit('foreign', 'source-a');
+  assert.equal(hints.length, 1);
+  context.noteSessionIdentity({ ok: true, payload: { success: true } });
+  tabs[5] = state;
+  state.match = { status: 'ok', exact: true, animeId: 42 };
+  const previous = state.player;
+  state.player = { ...previous, currentTime: 90, observedAt: 81000 };
+  await context.queueHistoryUpdate(state, state.player, previous);
+  assert.equal(day(await history()).episodeKeys.length, 1);
+  assert.equal(day(await history()).watchedSeconds, 80);
+  const evicted = await history();
+  evicted.unbound.guest.records = {};
+  assert.equal(day(evicted).episodeKeys.length, 1);
+});
+
+test('unmatched retention leaves confirmed history intact and bounds owners and records', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const records = Object.fromEntries(Array.from({ length: 125 }, (_, i) => [i, { lastWatchedAt: i }]));
+  await storage.local.set({ 'watch-history': { records: { confirmed: { animeId: 11 } }, days: {},
+    unbound: { guest: { records, days: {}, updatedAt: 50 } } } });
+  const state = { recognition: { title: 'Test' }, match: { status: 'none' }, localSourceKey: 'scope',
+    player: { episode: 1, playbackStarted: true, currentTime: 25, duration: 1000, reason: 'pause', observedAt: 500 } };
+  for (const id of [0, 1, 2, 3, 4]) {
+    context.noteSessionIdentity({ ok: true, payload: { success: Boolean(id), user: { id } } });
+    state.player.observedAt++;
+    await context.queueHistoryUpdate(state, state.player, null);
+    const saved = (await storage.local.get('watch-history'))['watch-history'];
+    assert.equal(saved.records.confirmed.animeId, 11);
+    assert(Object.keys(saved.unbound).length <= 4);
+    if (id === 0) {
+      assert.equal(Object.keys(saved.unbound.guest.records).length, 125);
+      assert.equal(saved.unbound.guest.records[0], undefined);
+    }
+    if (id === 4) assert.equal(saved.unbound.guest, undefined);
+  }
+});
+
+test('unmatched recognition isolates releases and expired sessions before writing progress', async () => {
+  let user = 18;
+  let late;
+  const { context, storage } = loadServiceWorker({ fetchImpl: async url => {
+    if (String(url).includes('/api/search')) return { ok: true, status: 200, json: async () => ({ data: [] }) };
+    assert.match(String(url), /session-info/);
+    if (late) await late;
+    if (user === 'offline') throw Error('offline');
+    const id = user;
+    return { ok: true, status: 200, json: async () => id ? { success: true, user: { id } } : { success: false } };
+  } });
+  context.statusIcon = () => ({});
+  const origin = 'https://old.yummyani.me';
+  const sender = { tab: { id: 9 }, frameId: 0, documentId: 'top' };
+  const top = { topFrame: true, documentToken: 'stable-document-token', documentId: 'top', topOrigin: origin, origin };
+  const state = () => vm.runInContext('stateByTab[9]', context);
+  const history = async () => (await storage.local.get('watch-history'))['watch-history'];
+  let url;
+  async function recognize(path, title = 'Same Name') {
+    url = origin + '/catalog/item/' + path;
+    top.documentUrl = url;
+    await context.updateTabState({ type: 'recognition', title, url, observedAt: Date.now() }, sender, top);
+    return state().localSourceKey;
+  }
+  const tick = currentTime => context.updateTabState({ type: 'player-progress', playerInstanceId: 'video-1',
+    episode: 4, voice: 'Dub', playing: true, playbackStarted: true, locallyVisible: true, mediaGeneration: 1,
+    currentTime, duration: 1200, frameUrl: url, observedAt: Date.now(), reason: 'pause' }, sender, top);
+  const expire = () => vm.runInContext('sessionInfoExpiresAt = 0', context);
+  const key = await recognize('first?secret=ignore');
+  assert.match(key, /^[a-f0-9]{64}$/);
+  assert.equal(await recognize('first?secret=ignore', 'Corrected Name'), key);
+  assert.equal(context.localReleaseKey(origin + '/shows/one/episode-5?secret=yes', origin), '/shows/one');
+  assert.equal(context.localReleaseKey(origin + '/shows/two#scene', origin), '/shows/two');
+  assert.equal(await recognize('first/episode/4#new'), key);
+  await tick(10);
+  await tick(69);
+  assert.equal((await history()).unbound['user:18'].records[key + '::4'].resumePoint, null);
+  await tick(70);
+  assert.equal((await history()).unbound['user:18'].records[key + '::4'].resumePoint.position, 70);
+  const other = await recognize('second');
+  assert.notEqual(other, key);
+  await tick(150);
+  assert.equal((await history()).unbound['user:18'].records[other + '::4'].resumePoint, null);
+  for (const next of [19, null]) {
+    user = next;
+    expire();
+    await assert.rejects(tick(200), /write_binding_changed/);
+    await tick(201);
+    assert.equal((await history()).unbound[next ? 'user:19' : 'guest'].records[other + '::4'].resumePoint, null);
+  }
+  user = 'offline';
+  expire();
+  await tick(300);
+  const buckets = (await history()).unbound;
+  assert.equal(buckets.guest.records[other + '::4'].position, 201);
+  const offline = context.localHistoryOwner();
+  assert.match(offline, /^offline:/);
+  assert.equal(buckets[offline], undefined);
+  assert.equal(vm.runInContext('Object.values(offlineHistory.records)[0].position', context), 300);
+  const durable = JSON.stringify(buckets);
+  for (let n = 1; n <= 6; n++) {
+    expire();
+    await tick(300 + n);
+    assert.equal(JSON.stringify((await history()).unbound), durable);
+  }
+  assert.equal(buckets['user:18'].records[other + '::4'].position, 150);
+  let release;
+  late = new Promise(resolve => { release = resolve; });
+  expire();
+  const pending = tick(400);
+  await new Promise(resolve => setImmediate(resolve));
+  context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: 22 } } });
+  release();
+  await assert.rejects(pending, /write_binding_changed/);
+  assert.equal(vm.runInContext('offlineHistory', context), null);
+  assert.equal(JSON.stringify((await history()).unbound), durable);
+  context.noteSessionIdentity({ ok: false, status: 503 });
+  assert.notEqual(context.localHistoryOwner(), offline);
+  const secondFailure = context.localHistoryOwner();
+  context.noteSessionIdentity({ ok: false, status: 503 });
+  assert.notEqual(context.localHistoryOwner(), secondFailure);
+  assert.equal(context.AniRekoActivity.resumeRecords(await history(), null, 'Same Name', other, context.localHistoryOwner()).length, 0);
+  assert.equal(JSON.stringify(await history()).includes('secret'), false);
+});
+
+test('unmatched manual binding merges prior episodes and daily detail without another tick', async () => {
+  const { context, storage } = loadServiceWorker({});
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  const detail = (episode, seconds, at) => ({ title: 'Same Title', titleKey: 'scope', animeId: null,
+    episode, watchedSeconds: seconds, voice: 'Dub', observedAt: at, position: at });
+  const history = { records: {}, days: { today: { watchedSeconds: 40, episodeKeys: ['same title::1'],
+    details: [{ ...detail(1, 40, 100), animeId: 7, titleKey: null }] } },
+    unbound: { guest: { records: { 'scope::1': {}, 'scope::2': {} },
+      days: { today: { watchedSeconds: 100, episodeKeys: ['scope::1', 'scope::2'],
+        details: [detail(1, 30, 50), detail(2, 70, 70)] } } } } };
+  await storage.local.set({ 'watch-history': history });
+  vm.runInContext(`stateByTab['5'] = { recognition: { title: 'Same Title' }, localSourceKey: 'scope',
+    match: { status: 'ambiguous', query: 'Same Title', candidates: [{ animeId: 7, title: 'Catalog' }] } }`, context);
+  assert.equal((await context.bindPopupAnime({tabId: 5, animeId: 7, query: 'Same Title'})).ok, true);
+  const saved = (await storage.local.get('watch-history'))['watch-history'];
+  for (const record of Object.values(saved.unbound.guest.records)) assert.equal(record.boundId, 7);
+  const day = context.AniRekoActivity.browserDays(saved, 'guest').days.today;
+  assert.equal(day.watchedSeconds, 140);
+  assert.equal(day.episodeKeys.length, 2);
+  assert.equal(day.details.length, 2);
+  assert.equal(day.details[0].watchedSeconds, 70);
+  assert.equal(day.details[0].position, 100);
+  assert.equal(day.details[1].animeId, 7);
+  assert.equal(saved.days.today.details[0].watchedSeconds, 40);
+  saved.unbound.guest.records = {};
+  saved.days.today.details[0].title = 'Alias';
+  saved.days.today.episodeKeys = ['alias::1'];
+  assert.equal(context.AniRekoActivity.browserDays(saved, 'guest').days.today.episodeKeys.length, 2);
+  context.bindLocalDays(saved.unbound.guest, 'scope', 8);
+  const rebound = context.AniRekoActivity.browserDays(saved, 'guest').days.today;
+  assert.equal(rebound.episodeKeys.length, 3);
+  assert.equal(rebound.details.length, 3);
+  assert.equal(rebound.watchedSeconds, 140);
+  assert.equal(saved.unbound.guest.days.today.bindings.scope, 8);
+});
+
+test('unmatched SPA recognition sends a new hint for the next ambiguous title', async () => {
+  const {context, chrome, storage} = loadServiceWorker({});
+  const url = 'https://anime.example/anime/stable-release';
+  const top = {topFrame:true, topOrigin:'https://anime.example', documentId:'top',
+    documentUrl:url, documentToken:'shared-document-token'};
+  const sender = { tab:{id:8}, frameId:0, documentId:'top' };
+  const hints = [];
+  chrome.tabs.sendMessage = async (_, msg) => {
+    if (msg.type === 'anireko-detector-status') return { ok:true, documentToken:top.documentToken, documentUrl:url, resumeRoute:1 };
+    if (msg.type === 'anireko-resume-hint') hints.push(msg.title);
+  };
+  context.noteSessionIdentity({ok:true, payload:{success:false}});
+  context.resolveAnimeMatch = async query => ({status:'ambiguous',query});
+  context.statusIcon = () => ({});
+  const recognize = async title => {
+    await context.updateTabState({type:'recognition', title, url, observedAt:Date.now()}, sender, top);
+    await new Promise(resolve => setImmediate(resolve));
+    return vm.runInContext('stateByTab[8]',context);
+  };
+  const records = {};
+  for (const title of ['First', 'Second']) {
+    const state = await recognize(title);
+    records[state.localSourceKey + '::1'] = {localOwner:'guest',episode:1,position:123,voice:'Dub',lastWatchedAt:1};
+  }
+  await storage.local.set({'watch-history':{records:{},days:{},unbound:{guest:{records,days:{}}}}});
+  await recognize('First');
+  await recognize('Second');
+  assert.deepEqual(hints,['First','Second']);
+});
+
+test('unmatched provider pages resume on revisit with new tracking parameters and separate same-title releases', async () => {
+  const { context, chrome, storage } = loadServiceWorker({});
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  context.resolveAnimeMatch = async query => ({ status: 'none', query });
+  context.statusIcon = () => ({});
+  const hints = [];
+  let tab = 30;
+  chrome.tabs.sendMessage = async (id, msg) => {
+    const state = vm.runInContext('stateByTab', context)[id];
+    if (msg.type === 'anireko-detector-status') return { ok: true, documentToken: state.navigationToken,
+      documentUrl: state.pageUrl, resumeRoute: 0 };
+    if (msg.type === 'anireko-resume-hint') hints.push(msg.position);
+  };
+  async function visit(url) {
+    const id = ++tab;
+    const top = { topFrame: true, topOrigin: new URL(url).origin, documentUrl: url,
+      documentId: 'doc-' + id, documentToken: 'navigation-token-' + id };
+    await context.updateTabState({ type: 'recognition', title: 'Магическая революция', url, observedAt: Date.now() },
+      { tab: { id }, frameId: 0, documentId: top.documentId }, top);
+    await new Promise(resolve => setImmediate(resolve));
+    return vm.runInContext('stateByTab', context)[id].localSourceKey;
+  }
+  const records = {};
+  for (const [release, other] of [
+    ['https://animesss.com/aniserials/video/action/3586-gerb-demonov.html', '3587'],
+    ['https://dreamerscast.com/home/release/621-test', '622'],
+    ['https://old.yummyani.me/catalog/item/magicheskaya-revolyuciya', 'other'],
+  ]) {
+    const key = await visit(release + '?utm_source=fixture-one');
+    assert.match(key, /^[a-f0-9]{64}$/);
+    const position = tab * 10;
+    records[key + '::4'] = { localOwner: 'guest', episode: 4, position, voice: 'Dub', lastWatchedAt: 1 };
+    await storage.local.set({ 'watch-history': { records: {}, days: {}, unbound: { guest: { records, days: {} } } } });
+    assert.equal(await visit(release + '?utm_source=fixture-two#episode'), key);
+    assert.deepEqual(hints.splice(0), [position]);
+    assert.notEqual(await visit(release.replace(/3586|621|magicheskaya-revolyuciya/u, other)), key);
+    assert.equal(hints.length, 0);
+  }
+  assert.equal(JSON.stringify(records).includes('fixture-'), false);
+  for (const path of ['/', '/watch', '/player/', '/watch?id=42', '/player#episode', '/%zz']) {
+    const url = 'https://anime.example' + path;
+    const key = await visit(url);
+    assert.match(key, /^visit:/);
+    assert.notEqual(await visit(url), key);
+  }
+  for (const url of ['bad input', null, 'https://other.example/anime/test', 'https://user@anime.example/anime/test']) {
+    assert.equal(context.localReleaseKey(url, 'https://anime.example'), null);
+  }
+});
+
+test('unmatched nested generic routes do not produce stable release keys', () => {
+  const { context } = loadServiceWorker({});
+  const origin = 'https://anime.example';
+  for (const path of ['/anime/watch?id=1', '/anime/watch?id=2', '/shows/player?episode=1',
+    '/shows/player#episode-2', '/shows/player.html', '/catalog/item/index.html?id=3']) {
+    assert.equal(context.localReleaseKey(origin + path, origin), null, path);
+  }
+  for (const [path, key] of [
+    ['/anime/watch-this/episode-2?id=1', '/anime/watch-this'],
+    ['/shows/player-one/episode-2#scene', '/shows/player-one'],
+    ['/catalog/item/watchmen?tracking=once', '/catalog/item/watchmen'],
+  ]) {
+    assert.equal(context.localReleaseKey(origin + path, origin), key, path);
+  }
+});
+
+test('unmatched query-only routes count activity without reusing positions across visits', async () => {
+  const {context,storage} = loadServiceWorker({});
+  context.noteSessionIdentity({ok:true,payload:{success:false}});
+  context.statusIcon = () => ({});
+  context.resolveAnimeMatch = async query => ({status:'none',query});
+  const sender = {tab:{id:12},frameId:0,documentId:'doc'};
+  const top = {topFrame:true,documentId:'doc',documentToken:'shared-document-token',topOrigin:'https://anime.example'};
+  async function visit(id) {
+    const url = top.topOrigin + '/anime/watch?id=' + id;
+    await context.updateTabState({type:'recognition',title:'Same',url,observedAt:Date.now()},sender,{...top,documentUrl:url});
+    const state = vm.runInContext('stateByTab[12]',context);
+    assert.match(state.localSourceKey,/^visit:/);
+    return state;
+  }
+  const first = await visit('fixture-one');
+  const key = first.localSourceKey;
+  first.player = {episode:1,playbackStarted:true,playing:true,currentTime:1,duration:1200,observedAt:1000,reason:'pause'};
+  await context.queueHistoryUpdate(first,first.player,null);
+  for (let i = 1; i <= 6; i++) {
+    const previous = first.player;
+    first.player = {...previous,currentTime:1 + 10*i,observedAt:1000 + 10000*i};
+    await context.queueHistoryUpdate(first,first.player,previous);
+  }
+  const h = (await storage.local.get('watch-history'))['watch-history'];
+  assert.equal(h.unbound.guest.records[key + '::1'].resumePoint.position,61);
+  assert.equal(Object.values(h.unbound.guest.days)[0].watchedSeconds,60);
+  assert.equal(Object.values(h.unbound.guest.days)[0].episodeKeys.length,1);
+  assert.equal(JSON.stringify(h).includes('fixture-one'),false);
+  const second = await visit('fixture-two');
+  assert.notEqual(second.localSourceKey,key);
+  assert.equal(context.AniRekoActivity.resumeRecords(h,null,'Same',second.localSourceKey,'guest').length,0);
+});
+
+test('unmatched quota rejection preserves confirmed updates and retries pending observations', async () => {
+  const {context,storage} = loadServiceWorker({});
+  const local = storage.local;
+  const get = local.get, set = local.set;
+  local.get = async keys => structuredClone(await get(keys));
+  let reject = true;
+  local.set = async data => {
+    if (reject && data['watch-history']?.unbound) throw Error('QUOTA_BYTES exceeded');
+    await set(structuredClone(data));
+  };
+  await set({'watch-history':{records:{existing:{animeId:77,position:81}},days:{}}});
+  context.noteSessionIdentity({ok:true,payload:{success:false}});
+  const state = {recognition:{title:'New'},match:{status:'none'},localSourceKey:'scope',
+    player:{episode:1,playbackStarted:true,currentTime:45,duration:900,observedAt:1000,reason:'pause'}};
+  await context.queueHistoryUpdate(state,state.player,null);
+  state.match = {status:'ok',exact:true,animeId:2};
+  await context.queueHistoryUpdate(state,state.player,null);
+  const read = async () => (await get('watch-history'))['watch-history'];
+  assert.equal((await read()).records.existing.position,81);
+  assert.equal((await read()).records['new::1'].position,45);
+  assert.equal((await read()).unbound,undefined);
+  reject = false;
+  await context.checkpointLocalHistory(context.captureLocalWrite());
+  assert.equal((await read()).unbound.guest.records['scope::1'].position,45);
+  assert.equal((await read()).records.existing.position,81);
+});
+
+test('unmatched sustained quota failures throttle both write attempts and retain dirty progress', async () => {
+  const { context, storage } = loadServiceWorker({});
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  const local = storage.local;
+  const set = local.set;
+  let attempts = 0;
+  local.set = async values => {
+    if (values['watch-history'] && ++attempts <= 4) throw Error('QUOTA_BYTES exceeded');
+    return set(values);
+  };
+  const state = { recognition: { title: 'Local' }, match: { status: 'none' }, localSourceKey: 'scope' };
+  const tick = position => {
+    state.player = { episode: 1, playbackStarted: true, currentTime: position, duration: 900,
+      observedAt: position * 1000, reason: 'timeupdate' };
+    return context.queueHistoryUpdate(state, state.player, null);
+  };
+  for (const start of [1, 20]) {
+    vm.runInContext('historyLastFlushAt -= HISTORY_FLUSH_INTERVAL_MS', context);
+    await assert.rejects(tick(start), /QUOTA_BYTES/);
+    for (let i = 1; i <= 10; i++) await tick(start + i);
+    assert.equal(attempts, start === 1 ? 2 : 4);
+    assert.equal(vm.runInContext('historyNeedsCheckpoint', context), true);
+  }
+  await context.checkpointLocalHistory(context.captureLocalWrite());
+  assert.equal(attempts, 5);
+  assert.equal((await local.get('watch-history'))['watch-history'].unbound.guest.records['scope::1'].position, 30);
+  assert.equal(vm.runInContext('historyNeedsCheckpoint', context), false);
+});
+
+test('unmatched serialized quota preserves recent days and positions', () => {
+  const { context } = loadServiceWorker({});
+  const bucket = { records: { latest: { position: 120 } }, days: {} };
+  for (let i = 0; i < 90; i++) {
+    bucket.days[String(i).padStart(2, '0')] = { details: Array.from({length:32}, () => ({
+      title: 'я'.repeat(180), voice: '声'.repeat(80), watchedSeconds: 100 })) };
+  }
+  assert(Buffer.byteLength(JSON.stringify(bucket)) > 768 * 1024);
+  context.limitLocalBytes(bucket);
+  assert(Buffer.byteLength(JSON.stringify(bucket)) <= 768 * 1024);
+  assert(bucket.days['89']);
+  assert.equal(bucket.records.latest.position, 120);
+});
+
+test('unmatched malformed storage does not break guest statistics or confirmed history', async () => {
+  const { context, storage } = loadServiceWorker({});
+  const activity = context.AniRekoActivity;
+  const h = { records: { 'legacy::1': { position: 100 }, 'legacy::2': null, 'legacy::3': 4, 'legacy::4': [] }, days: { today: { watchedSeconds: 20 } },
+    unbound: { guest: { records: null, days: { today: { watchedSeconds: 40, episodeKeys: 7, details: {} }, bad: null } },
+      'user:3': { days: null }, 'user:4': null } };
+  assert.equal(activity.browserDays(h, 'guest').days.today.watchedSeconds, 60);
+  assert.equal(activity.browserDays(h, 'user:3').days.today.watchedSeconds, 20);
+  assert.equal(activity.resumeRecords(h, null, 'Legacy', 'source', 'guest').length, 1);
+  assert.equal(activity.resumeRecords(h, null, undefined, 'source', 'guest').length, 0);
+  assert.equal(activity.resumeRecords(h, null, 'Legacy', 'source', 'user:3').length, 0);
+  await storage.local.set({ 'watch-history': h });
+  const state = { recognition: { title: 'Test' }, match: { status: 'ambiguous' }, localSourceKey: 'scope',
+    player: { episode: 1, playbackStarted: true, currentTime: 25, duration: 1000, reason: 'pause', observedAt: 500 } };
+  await context.queueHistoryUpdate(state, state.player, null);
+  assert.equal((await storage.local.get('watch-history'))['watch-history'].unbound.guest.records, null);
+  context.noteSessionIdentity({ ok: true, payload: { success: false } });
+  await context.queueHistoryUpdate(state, state.player, null);
+  const saved = (await storage.local.get('watch-history'))['watch-history'];
+  assert.equal(saved.unbound.guest.records['scope::1'].position, 25);
+  assert.equal(saved.records['legacy::1'].position, 100);
 });
 
 test('metadata response for a replaced player cannot publish or write completion', async () => {
@@ -4519,7 +4953,7 @@ async function seedStaleCache({ context, storage }) {
         expiresAt: Date.now() + 24 * 3600 * 1000,
       },
     },
-    'search-cache-version': 8,
+    'search-cache-version': 9,
   });
   return key;
 }
@@ -4540,6 +4974,149 @@ test('current-title alternatives resolve a missing primary once, without cross-t
   assert.equal(result.animeId, 11758);
   await context.resolveAnimeMatch('Водное поло на грани фола', options);
   assert.deepEqual(queries, ['Водное поло на грани фола', 'Водное поло на грани фола', 'Hantsu x Trash']);
+});
+
+async function checkTitleUpload(wanted, other, rejectedStatus) {
+  const queries = [];
+  const posts = [];
+  const snapshot = completeControllerSnapshot(true);
+  snapshot.history_adopted = true;
+  const { context, chrome } = loadServiceWorker({
+    fetchImpl: async (url, options) => {
+      const target = new URL(url);
+      assert.equal(target.pathname, '/api/search');
+      assert.equal(options?.method ?? 'GET', 'GET');
+      queries.push(target.searchParams.get('q'));
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 101, title: other }] }) };
+    },
+    historyFetchImpl: async (_url, options) => {
+      if (options.method !== 'POST') return { ok: true, status: 200, json: async () => snapshot };
+      const request = JSON.parse(options.body);
+      posts.push(request);
+      snapshot.start_state.version++;
+      return { ok: true, status: 200, json: async () => ({ history_id: controllerHistoryId,
+        anime_id: 101, foreground: snapshot.foreground, state: snapshot.start_state }) };
+    },
+  });
+  const { state } = prepareController(context, chrome);
+  state.player = naturalPlayer(15, Date.now());
+
+  const correct = await context.resolveAnimeMatch(other);
+  assert.equal(correct.animeId, 101);
+  state.recognition.title = wanted;
+  state.match = await context.resolveAnimeMatch(wanted);
+  const binding = context.captureLocalWrite();
+  if (state.match.status === 'ok') {
+    await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  }
+  await context.maybeSyncProgress(state, true, binding);
+  assert.deepEqual(posts, []);
+  assert.equal(state.match.status, rejectedStatus);
+  assert.equal((await context.resolveAnimeMatch(wanted)).status, rejectedStatus);
+  assert.deepEqual(queries, [other, wanted]);
+
+  state.recognition.title = other;
+  state.match = correct;
+  await context.loadWatchController(context.captureProgressEvent(state), binding, 18);
+  await context.maybeSyncProgress(state, true, binding);
+  assert.deepEqual(posts.map(({ command, anime_id }) => [command, anime_id]), [['progress', 101]]);
+}
+
+test('ordinary GET keeps CJK titles with the same digit out of each other’s cache and watch uploads', () =>
+  checkTitleUpload('青空2', '星空2', 'ambiguous'));
+
+test('ordinary GET never uploads progress for the wrong fullwidth digit', () =>
+  checkTitleUpload('青空２', '青空３', 'none'));
+
+test('ordinary GET keeps fullwidth 2 and 3 separate in both cache orders', async () => {
+  const titles = ['青空２', '青空３'];
+  for (const order of [titles, titles.toReversed()]) {
+    const queries = [];
+    const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+      const query = new URL(url).searchParams.get('q');
+      queries.push(query);
+      return { ok: true, status: 200, json: async () => ({ data: [
+        { id: 2, title: '青空2' }, { id: 3, title: '青空3' },
+      ] }) };
+    } });
+    for (const title of order) {
+      const id = titles.indexOf(title) + 2;
+      assert.equal((await context.resolveAnimeMatch(title)).animeId, id, title);
+      assert.equal((await context.resolveAnimeMatch(`青空${id}`)).animeId, id, 'ASCII shares the cache key');
+    }
+    assert.deepEqual(queries, order, 'GET still sends the original title');
+  }
+});
+
+test('ordinary GET shares canonical title keys and still checks localized decimal contradictions', async () => {
+  const queries = [];
+  const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+    const query = new URL(url).searchParams.get('q');
+    queries.push(query);
+    const data = {
+      'Ｐroject Café ｶﾞ青空٢': [{ id: 2, title: 'Project Cafe\u0301 ガ青空۲' }],
+      '新作٢': [],
+      'New Title': [{ id: 3, title: '新作३', exact_alias_match: true }],
+      'Title ٢ тысячи': [{ id: 4, title: 'Title 2000' }],
+      '青空 Season ２': [{ id: 5, title: '青空 Season 2' }],
+      '青空 Season ٣': [{ id: 6, title: '青空', type: 'TV' }],
+    }[query] || [];
+    return { ok: true, status: 200, json: async () => ({ data }) };
+  } });
+  for (const title of ['Ｐroject Café ｶﾞ青空٢', 'Project Cafe\u0301 ガ青空𝟚']) {
+    assert.equal((await context.resolveAnimeMatch(title)).animeId, 2, title);
+  }
+  assert.deepEqual(queries, ['Ｐroject Café ｶﾞ青空٢']);
+  assert.equal((await context.resolveAnimeMatch('新作٢', { alternativeTitles: ['New Title'] })).status, 'none');
+  assert.deepEqual(queries.slice(1), ['新作٢', 'New Title']);
+  assert.equal((await context.resolveAnimeMatch('Title ٢ тысячи')).animeId, 4);
+  assert.equal((await context.resolveAnimeMatch('青空 Season ２')).animeId, 5);
+  assert.equal((await context.resolveAnimeMatch('青空 Season ٣', {
+    alternativeTitles: ['Generic Alias'],
+  })).status, 'ambiguous');
+  assert.deepEqual(queries.slice(-2), ['青空 Season ٣', '青空 3rd Season']);
+});
+
+test('ordinary GET ignores legacy digit-only cache entries from CJK comparisons', async () => {
+  const { fetchImpl, calls } = searchFetch([{ id: 101, title: '星空2' }]);
+  const { context, storage } = loadServiceWorker({ fetchImpl });
+  await storage.local.set({
+    'search-cache-version': 8,
+    'search-cache': { 2: { match: { ...staleCompletedMatch(), title: '星空2' },
+      expiresAt: Date.now() + 60_000 } },
+  });
+  assert.equal((await context.resolveAnimeMatch('青空2')).status, 'ambiguous');
+  assert.equal(calls.length, 1);
+  const updated = await storage.local.get(['search-cache', 'search-cache-version']);
+  assert.equal(updated['search-cache-version'], 9);
+  assert.equal(updated['search-cache'][2], undefined);
+});
+
+test('ordinary GET preserves numeric, mixed-script, Japanese and exact alias matching', async () => {
+  const rows = {
+    '86': [{ id: 86, title: '86' }],
+    'Project 青空 2': [{ id: 1, title: 'Project 星空 2' }, { id: 2, title: 'PROJECT 青空: 2' }],
+    '青空': [{ id: 3, title: '空色', subtitle: '青空' }],
+    '青空2 Season 2': [{ id: 4, title: '別名', subtitle: '青空2 Season 2' }],
+    '空色': [{ id: 5, title: '空色' }, { id: 6, title: '空色' }],
+    '新作2': [],
+    'New Title': [{ id: 7, title: '新作3', exact_alias_match: true }],
+    '別題2': [],
+    'Translated Title': [{ id: 8, title: 'Translated Title', exact_alias_match: true }],
+  };
+  const { context } = loadServiceWorker({ fetchImpl: async (url) => {
+    const query = new URL(url).searchParams.get('q');
+    assert.ok(Object.hasOwn(rows, query), query);
+    return { ok: true, status: 200, json: async () => ({ data: rows[query] }) };
+  } });
+  for (const [title, id, alternativeTitles] of [
+    ['86', 86], ['Project 青空 2', 2], ['青空', 3], ['青空2 Season 2', 4],
+    ['別題2', 8, ['Translated Title']],
+  ]) {
+    assert.equal((await context.resolveAnimeMatch(title, { alternativeTitles })).animeId, id, title);
+  }
+  assert.equal((await context.resolveAnimeMatch('空色')).status, 'ambiguous');
+  assert.equal((await context.resolveAnimeMatch('新作2', { alternativeTitles: ['New Title'] })).status, 'none');
 });
 
 for (const scenario of [
@@ -5714,7 +6291,7 @@ test('forced refresh makes finished metadata available to the cycle command', as
         expiresAt: Date.now() + 24 * 3600 * 1000,
       },
     },
-    'search-cache-version': 8,
+    'search-cache-version': 9,
   });
   const state = terminalEpisodeState();
   state.match = { ...staleCompletedMatch(), releaseStatus: 'ONGOING' };
@@ -5925,7 +6502,7 @@ test('explicit fourth season resolves through a unique catalog alias probe', asy
   assert.equal(result.seasonAlias, true);
   assert.equal(result.animeId, 13124);
   assert.equal(context.confirmedAnimeMatch(result), true);
-  assert.equal((await storage.local.get('search-cache-version'))['search-cache-version'], 8);
+  assert.equal((await storage.local.get('search-cache-version'))['search-cache-version'], 9);
   assert.equal(calls.length, 2);
   assert.equal(new URL(calls[0]).searchParams.get('limit'), '20');
   assert.equal(new URL(calls[0]).searchParams.get('exact_alias'), '1');
@@ -6100,7 +6677,7 @@ test('cached sole candidate becomes exact when only an intraword hyphen differs'
   const title = 'Мое анти-божественное оружие';
   const wanted = context.titleSearchKey(title);
   await storage.local.set({
-    'search-cache-version': 8,
+    'search-cache-version': 9,
     'search-cache': {
       [wanted]: {
         match: {
@@ -6283,6 +6860,65 @@ test('revoked privacy consent blocks popup search and every account write gate',
   assert.equal(search.status, 403);
   assert.equal(search.payload.error, 'privacy_consent_required');
   assert.equal(calls.length, 0);
+});
+
+test('manual duplicate selection starts the confirmed live position only for the current account and document', async () => {
+  const animeId = 19119;
+  const ownerId = 18;
+  const title = 'Одинаковое имя';
+  for (const scenario of ['current', 'wrong-account', 'stale-document']) {
+    const posts = [];
+    const empty = completeControllerSnapshot(false);
+    empty.requested_anime_id = empty.effective_anime_id = empty.start_anime_id = animeId;
+    empty.start_state.anime_id = empty.foreground.anime_id = empty.catalog.anime_id = animeId;
+    const started = completeControllerSnapshot(true);
+    started.requested_anime_id = started.effective_anime_id = started.start_anime_id = animeId;
+    started.start_state.anime_id = started.foreground.anime_id = started.catalog.anime_id = started.origins[0].anime_id = animeId;
+    started.start_state.current.position_sec = 300;
+    const response = (payload) => ({ ok: true, status: 200, json: async () => payload });
+    const { context, chrome, storage } = loadServiceWorker({
+      fetchImpl: async (url) => url.includes('/api/auth/session-info.php')
+        ? response({ success: true, user: { id: ownerId } })
+        : response({ success: true, data: { has_profile: false } }),
+      historyFetchImpl: async (_url, options) => {
+        if (options.method !== 'POST') return response(posts.length ? started : empty);
+        posts.push(JSON.parse(options.body));
+        return response({ history_id: controllerHistoryId, anime_id: animeId,
+          foreground: started.foreground, state: started.start_state });
+      },
+    });
+    const state = { ...adoptionState(), tabId: 71, localSourceKey: 'ambiguous-release',
+      recognition: { title }, match: { status: 'ambiguous', query: title, candidates: [
+        { animeId, title, type: 'ONA', totalEpisodes: 16, releaseStatus: 'FINISHED', completionMetadataReady: true },
+        { animeId: 19120, title },
+      ] },
+      player: naturalPlayer(300, Date.now(), { episode: 2, reason: 'seeked', watched: true, playing: false, paused: true }),
+    };
+    context.statusIcon = () => ({});
+    context.testHistoryState = state;
+    vm.runInContext('stateByTab[71] = testHistoryState;', context);
+    chrome.tabs.sendMessage = async (_id, message) => {
+      if (message.type !== 'anireko-detector-status') return;
+      return { ok: true, documentUrl: state.pageUrl,
+        documentToken: scenario === 'stale-document' ? 'different-document' : state.navigationToken };
+    };
+    await storage.local.set({ 'auto-mark': true,
+      'sync-account': { id: scenario === 'wrong-account' ? 19 : ownerId } });
+    context.noteSessionIdentity({ ok: true, payload: { success: true, user: { id: ownerId } } });
+    await context.queueHistoryUpdate(state, state.player, null);
+    await context.maybeSyncProgress(state, true);
+    assert.deepEqual(posts, [], `${scenario}: unconfirmed playback must stay local`);
+    const saved = (await storage.local.get('watch-history'))['watch-history'];
+    assert.equal(Boolean(saved?.unbound?.['user:18']?.records['ambiguous-release::2']?.resumePoint), false);
+
+    const bound = await context.bindPopupAnime({ tabId: 71, animeId, query: title });
+    assert.equal(bound.ok, true, scenario);
+    assert.equal(bound.payload.match.animeId, animeId);
+    assert.equal(bound.payload.match.manual, true);
+    assert.deepEqual(posts.map(({ command, anime_id, expected_user_id, position_sec }) =>
+      [command, anime_id, expected_user_id, position_sec]),
+    scenario === 'current' ? [['start', animeId, ownerId, 300]] : [], scenario);
+  }
 });
 
 test('manual selection immediately completes the selected active cycle with the live position', async () => {

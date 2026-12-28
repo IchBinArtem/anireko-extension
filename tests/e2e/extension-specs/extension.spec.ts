@@ -4761,7 +4761,7 @@ test('refreshes stale metadata and completes the active cycle once on episode 12
     await chrome.storage.local.set({
       'auto-mark': true,
       'sync-account': { id: 18, name: 'TestUser' },
-      'search-cache-version': 8,
+      'search-cache-version': 9,
       'search-cache': {
         'расхититель гробниц': {
           match: {
