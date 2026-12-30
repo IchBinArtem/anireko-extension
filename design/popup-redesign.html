@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AniReko popup redesign</title>
+<style>
+/* ============ Design tokens (popup) ============ */
+:root {
+  color-scheme: dark;
+  --bg: #0c111d;
+  --surface: #141b2b;
+  --surface-2: #1a2337;
+  --surface-3: #222c43;
+  --line: rgba(148, 163, 184, .14);
+  --line-strong: rgba(148, 163, 184, .26);
+  --text: #f1f5f9;
+  --text-2: #a9b4c6;
+  --text-3: #6d7a90;
+  --accent: #ff4757;
+  --accent-2: #ff6b81;
+  --accent-soft: rgba(255, 71, 87, .12);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, .12);
+  --warn: #f5a524;
+  --warn-soft: rgba(245, 165, 36, .12);
+  --info: #7cc4ff;
+  --info-soft: rgba(124, 196, 255, .12);
+  --heat-0: #1c2537;
+  --heat-1: #14513f;
+  --heat-2: #1f7d5c;
+  --heat-3: #2bab7c;
+  --heat-4: #34d399;
+  --r-lg: 14px;
+  --r-md: 10px;
+  --r-sm: 7px;
+  --font: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* page chrome (not part of popup) */
+  --page-bg: #070a12;
+  --page-text: #cfd6e2;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page-bg); color: var(--page-text); font: 14px/1.5 var(--font); }
+button { font: inherit; color: inherit; }
+
+/* ============ Page chrome ============ */
+.page { max-width: 1320px; margin: 0 auto; padding: 32px 16px 64px; }
+.page h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -.02em; color: #fff; }
+.page > p.lead { margin: 0 0 24px; color: #8a95a8; max-width: 760px; }
+.audit { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin-bottom: 36px; }
+.audit div { padding: 12px 14px; border: 1px solid #1c2436; border-radius: 12px; background: #0d1321; font-size: 13px; }
+.audit b { display: block; color: #fff; margin-bottom: 3px; font-size: 13.5px; }
+.audit .fix { display: block; margin-top: 6px; color: var(--ok); font-size: 12.5px; }
+.section-title { margin: 40px 0 14px; font-size: 18px; color: #fff; }
+.gallery { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; }
+.frame { flex: 0 0 auto; max-width: 100%; }
+.frame-label { margin: 0 0 8px; font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: #6e7a8f; }
+.frame-label b { color: #cfd6e2; }
+.compare { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; }
+.compare img { width: 300px; max-width: 100%; border-radius: 10px; border: 1px solid #1c2436; display: block; }
+.compare figcaption { margin-top: 6px; font-size: 12px; color: #6e7a8f; }
+
+/* ============ Popup shell ============ */
+.popup {
+  position: relative;
+  width: 360px;
+  max-width: 100%;
+  min-height: 200px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.4;
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px #1c2436, 0 24px 60px rgba(0,0,0,.45);
+}
+.popup-body { padding: 12px; display: grid; gap: 8px; }
+
+/* top bar */
+.topbar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.topbar .logo { width: 22px; height: 22px; flex: none; }
+.topbar .name { font-weight: 700; font-size: 14px; letter-spacing: -.01em; }
+.topbar .spacer { flex: 1; }
+.acct-chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px 0 4px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text-2);
+  font-size: 12px; cursor: pointer;
+}
+.acct-chip .avatar { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(135deg, #6d5dfc, #ff6b81); color: #fff; font-size: 10px; font-weight: 700; }
+.acct-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+.acct-chip.guest { padding: 0 10px; color: #fff; background: var(--accent); border-color: transparent; font-weight: 600; }
+.icon-btn {
+  width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface); color: var(--text-2); cursor: pointer;
+}
+.icon-btn:hover, .acct-chip:hover { border-color: var(--line-strong); color: var(--text); }
+.icon-btn svg { width: 15px; height: 15px; }
+
+/* card */
+.card { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); }
+.card-pad { padding: 12px; }
+
+/* status line */
+.status { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+.status .pip { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex: none; }
+.status.ok { color: var(--ok); } .status.ok .pip { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); animation: pulse 2s infinite; }
+.status.warn { color: var(--warn); } .status.warn .pip { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.status.idle .pip { background: var(--text-3); }
+@keyframes pulse { 50% { box-shadow: 0 0 0 5px rgba(52, 211, 153, .04); } }
+@media (prefers-reduced-motion: reduce) { .status.ok .pip { animation: none; } }
+.status .tech { margin-left: auto; font-weight: 500; color: var(--text-3); font-size: 11px; }
+
+/* hero */
+.hero { position: relative; overflow: hidden; }
+.hero::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 90px; background: radial-gradient(120% 100% at 0% 0%, rgba(255,71,87,.10), transparent 60%); pointer-events: none; }
+.hero > * { position: relative; }
+.hero-title { margin: 8px 0 0; font-size: 19px; line-height: 1.2; letter-spacing: -.02em; font-weight: 750; overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11.5px; white-space: nowrap; }
+.chip.strong { color: var(--text); font-weight: 600; }
+.match { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 8px 10px; border-radius: var(--r-md); background: var(--surface-2); }
+.ring { --p: 87; width: 34px; height: 34px; flex: none; border-radius: 50%; display: grid; place-items: center;
+  background: conic-gradient(var(--ok) calc(var(--p) * 1%), var(--surface-3) 0); }
+.ring span { width: 26px; height: 26px; border-radius: 50%; background: var(--surface-2); display: grid; place-items: center; font-size: 10.5px; font-weight: 750; color: var(--ok); }
+.match-copy { font-size: 12px; color: var(--text-2); line-height: 1.3; }
+.match-copy b { display: block; color: var(--text); font-size: 13px; }
+.match.locked .ring { background: var(--surface-3); }
+.match.locked .ring span { color: var(--text-3); }
+
+.progress { margin-top: 12px; }
+.progress-row { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.progress-row b { color: var(--text); font-weight: 650; }
+.bar { position: relative; height: 6px; margin-top: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.bar i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+.bar.done i { background: var(--ok); }
+.bar.idle i { background: var(--text-3); }
+
+.actions { display: flex; gap: 6px; margin-top: 12px; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 14px;
+  border: 1px solid transparent; border-radius: var(--r-md); font-size: 13px; font-weight: 650; cursor: pointer; text-decoration: none; white-space: nowrap;
+}
+.btn-primary { flex: 1; background: var(--accent); color: #fff; }
+.btn-primary:hover { background: #ff5a68; }
+.btn-ghost { background: transparent; border-color: var(--line-strong); color: var(--text-2); }
+.btn-ghost:hover { color: var(--text); border-color: var(--text-3); }
+.btn-sm { min-height: 30px; padding: 0 10px; font-size: 12px; border-radius: 8px; }
+.btn-block { width: 100%; }
+.btn:focus-visible, .icon-btn:focus-visible, .acct-chip:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+
+/* resume strip */
+.resume { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.resume .ic { width: 30px; height: 30px; flex: none; display: grid; place-items: center; border-radius: 9px; background: var(--info-soft); color: var(--info); }
+.resume .ic svg { width: 15px; height: 15px; }
+.resume-copy { min-width: 0; flex: 1; }
+.resume-copy small { display: block; font-size: 11px; color: var(--text-3); }
+.resume-copy b { font-size: 13px; font-variant-numeric: tabular-nums; }
+.resume-copy span { color: var(--text-2); font-size: 12px; }
+
+/* watch cycle */
+.cycle-head { display: flex; align-items: center; gap: 8px; }
+.cycle-head .badge { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--ok-soft); color: var(--ok); font-size: 11.5px; font-weight: 650; white-space: nowrap; }
+.cycle-head .meta { white-space: nowrap; }
+.cycle-head .meta { color: var(--text-2); font-size: 12px; }
+.disclosure { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px; border: 0; border-radius: 6px; background: none; color: var(--text-3); font-size: 11.5px; cursor: pointer; }
+.disclosure:hover { color: var(--text); background: var(--surface-2); }
+.disclosure svg { width: 12px; height: 12px; transition: transform .15s; }
+.disclosure[aria-expanded="true"] svg { transform: rotate(180deg); }
+.cycle-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
+.cycle-actions .btn { flex-direction: column; gap: 3px; min-height: 52px; padding: 6px; font-size: 11.5px; font-weight: 600; }
+.cycle-actions .btn svg { width: 16px; height: 16px; }
+.cycle-actions .btn.danger:hover { color: var(--accent-2); border-color: rgba(255,107,129,.4); }
+.cycle-note { margin: 8px 0 0; font-size: 11px; color: var(--text-3); }
+
+/* reconcile */
+.notice { display: flex; gap: 9px; padding: 10px 11px; border-radius: var(--r-md); background: var(--warn-soft); color: #fcd9a0; font-size: 12px; line-height: 1.4; }
+.notice svg { width: 16px; height: 16px; flex: none; margin-top: 1px; color: var(--warn); }
+.group { margin-top: 10px; }
+.group-title { margin: 0 0 6px; font-size: 11px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: var(--text-3); }
+.option {
+  display: grid; grid-template-columns: 18px 1fr auto; align-items: center; gap: 9px; padding: 9px 10px; margin-top: 5px;
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); cursor: pointer;
+}
+.option:hover { border-color: var(--line-strong); }
+.option input { appearance: none; width: 16px; height: 16px; margin: 0; border: 2px solid var(--text-3); border-radius: 50%; display: grid; place-items: center; }
+.option input:checked { border-color: var(--ok); }
+.option input:checked::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+.option:has(input:checked) { border-color: rgba(52,211,153,.45); background: rgba(52,211,153,.06); }
+.option b { display: block; font-size: 12.5px; }
+.option small { color: var(--text-3); font-size: 11px; }
+.option .ep { font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+
+/* candidates */
+.cand { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px; margin-top: 6px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); text-align: left; cursor: pointer; }
+.cand:hover { border-color: var(--accent-2); }
+.cand .poster { width: 32px; height: 44px; flex: none; border-radius: 5px; background: linear-gradient(160deg, #39466a, #1b2438); }
+.cand .poster.b { background: linear-gradient(160deg, #5a3f6b, #1b2438); }
+.cand-copy { flex: 1; min-width: 0; }
+.cand-copy b { display: block; font-size: 12.5px; }
+.cand-copy small { color: var(--text-3); font-size: 11px; }
+.cand .pick { color: var(--accent-2); font-size: 12px; font-weight: 650; }
+.search { display: flex; gap: 6px; margin-top: 8px; }
+.search input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--bg); color: var(--text); font: inherit; font-size: 12.5px; }
+.search input:focus { outline: none; border-color: var(--accent-2); }
+
+/* activity */
+.act-head { display: flex; align-items: baseline; gap: 14px; }
+.kpi small { display: block; font-size: 11px; color: var(--text-3); }
+.kpi b { font-size: 15px; font-variant-numeric: tabular-nums; }
+.kpi b span { font-size: 12px; font-weight: 500; color: var(--text-2); }
+.act-head .disclosure { align-self: center; }
+.heat { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 1fr); grid-template-columns: repeat(12, 1fr); gap: 3px; margin-top: 10px; }
+.heat i { aspect-ratio: 1; border-radius: 3px; background: var(--heat-0); }
+.heat i.u { background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
+.heat i.l1 { background: var(--heat-1); } .heat i.l2 { background: var(--heat-2); } .heat i.l3 { background: var(--heat-3); } .heat i.l4 { background: var(--heat-4); }
+.heat i.acc { background: #274863; }
+.heat i.today { box-shadow: 0 0 0 1.5px var(--text); }
+.heat i.sel { box-shadow: 0 0 0 1.5px var(--info); }
+.legend { display: flex; align-items: center; gap: 4px; margin-top: 8px; font-size: 11px; color: var(--text-3); }
+.legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.legend .gap { flex: 1; }
+.day { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.day-title { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+.day-title b { color: var(--text); }
+.ep-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; margin-top: 8px; font-size: 12px; }
+.ep-row b { font-weight: 600; }
+.ep-row span { color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; }
+.ep-row small { grid-column: 1 / -1; color: var(--text-3); font-size: 11px; }
+.ep-row .mini { grid-column: 1 / -1; height: 3px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
+.ep-row .mini i { display: block; height: 100%; background: var(--ok); }
+
+/* footer */
+.foot { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--text-3); }
+.foot .sync-state { display: inline-flex; align-items: center; gap: 6px; }
+.foot .sync-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+.foot .sync-state.off i { background: var(--text-3); }
+.foot button { margin-left: auto; border: 0; background: none; color: var(--text-2); font-size: 11.5px; cursor: pointer; padding: 3px 4px; border-radius: 5px; }
+.foot button:hover { color: var(--text); background: var(--surface-2); }
+
+/* settings sheet */
+.sheet { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--bg); transform: translateX(100%); transition: transform .2s ease; visibility: hidden; }
+.popup.settings-open .sheet { transform: none; visibility: visible; }
+.popup.settings-open { min-height: 600px; }
+.acct-chip { text-decoration: none; }
+.sheet-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); font-weight: 700; }
+.sheet-body { padding: 12px; display: grid; gap: 8px; overflow: auto; }
+.row { display: flex; align-items: flex-start; gap: 12px; padding: 11px 12px; }
+.row + .row { border-top: 1px solid var(--line); }
+.row-copy { flex: 1; min-width: 0; }
+.row-copy b { display: block; font-size: 13px; font-weight: 600; }
+.row-copy small { display: block; margin-top: 2px; color: var(--text-3); font-size: 11.5px; line-height: 1.4; }
+.switch { position: relative; width: 34px; height: 20px; flex: none; margin-top: 1px; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
+.switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--surface-3); transition: background .15s; }
+.switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: #cbd5e1; transition: transform .15s; }
+.switch input:checked + span { background: var(--accent); }
+.switch input:checked + span::after { transform: translateX(14px); background: #fff; }
+.switch input:focus-visible + span { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.linkrow { display: flex; justify-content: space-between; align-items: center; padding: 11px 12px; font-size: 12.5px; color: var(--text-2); text-decoration: none; }
+.linkrow + .linkrow { border-top: 1px solid var(--line); }
+.linkrow.danger { color: var(--accent-2); }
+.linkrow:hover { background: var(--surface-2); }
+.tech-list { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; padding: 11px 12px; font-size: 11.5px; color: var(--text-3); }
+.tech-list span:nth-child(even) { color: var(--text-2); text-align: right; }
+
+/* empty / error states */
+.empty { text-align: center; padding: 22px 16px 16px; }
+.empty .big-ic { width: 44px; height: 44px; margin: 0 auto 10px; display: grid; place-items: center; border-radius: 14px; background: var(--surface-2); color: var(--text-2); }
+.empty .big-ic svg { width: 22px; height: 22px; }
+.empty h3 { margin: 0; font-size: 15px; }
+.empty p { margin: 6px 0 14px; color: var(--text-2); font-size: 12px; }
+.empty .fine { margin: 10px 0 0; color: var(--text-3); font-size: 11px; }
+
+/* onboarding */
+.ob-list { display: grid; gap: 8px; margin: 12px 0; padding: 0; list-style: none; }
+.ob-list li { display: grid; grid-template-columns: 26px 1fr; gap: 9px; font-size: 12px; color: var(--text-2); line-height: 1.4; }
+.ob-list .n { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; background: var(--surface-2); color: var(--text); }
+.ob-list .n svg { width: 14px; height: 14px; }
+.ob-list b { color: var(--text); font-weight: 600; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4757"/><stop offset="1" stop-color="#ff6b81"/></linearGradient>
+    <symbol id="logo" viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#0a0a0f"/><circle cx="32" cy="32" r="28" fill="none" stroke="url(#g)" stroke-width="3"/><path d="M32 12 L18 48 L24 48 L27 40 L37 40 L40 48 L46 48 Z M32 22 L35 34 L29 34 Z" fill="url(#g)"/><polygon points="28,26 28,38 38,32" fill="#0a0a0f"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l9.5 17H2.5z" stroke-linejoin="round"/><path d="M12 10v4M12 17.5v.01"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8"/><path d="M21 4v5h-5M3 20v-5h5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  </defs>
+</svg>
+
+<div class="page">
+  <h1>AniReko popup — редизайн</h1>
+  <p class="lead">Концепт на основе текущего попапа 0.3.27 (скриншоты из e2e-прогона <code>test-results-release-final</code>). Ширина 360 px, тёмная тема, все тексты — реальные строки из <code>_locales/ru</code>, где это возможно. Шестерёнка в каждом макете открывает экран настроек; «Управление» и календарь раскрываются.</p>
+
+  <div class="audit">
+    <div><b>Пять одинаковых карточек подряд</b>Аниме, «Где остановился», плеер, цикл просмотра и статистика — одинаковые рамки и вес. Глазу не за что зацепиться, главное (что смотрю, где я) не выделено.<span class="fix">→ Один герой-блок «Сейчас смотрю», остальное вторично.</span></div>
+    <div><b>Календарь занимает ~40% высоты</b>84 клетки, почти все со штриховкой «нет записи» — самый «шумный» элемент попапа, хотя данных в нём меньше всего.<span class="fix">→ Свёрнут по умолчанию, пустые дни — тихий контур вместо штриховки.</span></div>
+    <div><b>Шрифты 8.5–10.5 px</b>«локально», легенда, тех-строка плеера, кандидаты в поиске — ниже порога читаемости.<span class="fix">→ Минимум 11 px, основной текст 12–13 px.</span></div>
+    <div><b>Дубли информации</b>«Серия 2» в карточке аниме и в карточке плеера; «Серия 1 · 22:51» отдельно от прогресса; процент 0.3% без времени.<span class="fix">→ Прогресс-бар «05:12 / 24:00» прямо под тайтлом.</span></div>
+    <div><b>Внутренний жаргон в UI</b>«Цикл 2 с начала учёта», «Завершено с начала учёта: 1», «serial-html5 · 2 плеера», кнопки переносятся на две строки.<span class="fix">→ «Пересмотр #2 · досмотрено 1 раз», тех-детали — в настройках.</span></div>
+    <div><b>Настройки в основном экране</b>Длинные чекбоксы синхронизации и диагностики, «Конфиденциальность», «Удалить данные» — каждый раз, хотя меняются раз в жизни.<span class="fix">→ Экран настроек за шестерёнкой, в футере — одна строка статуса.</span></div>
+    <div><b>Логотип прибит absolute поверх карточки</b><code>main:has(#privacy-disclosure[hidden]) &gt; .brand {position:absolute}</code> + <code>padding-right:100px</code> у заголовка — хрупко, на длинных заголовках налезает.<span class="fix">→ Обычный top bar с аккаунтом.</span></div>
+    <div><b>Состояния «ошибка» оставляют пустоту</b>«Нет подключения» — две карточки и 60% пустого чёрного попапа.<span class="fix">→ Центрированный empty-state с одним действием.</span></div>
+  </div>
+
+  <h2 class="section-title">Было → стало</h2>
+  <div class="compare">
+    <figure style="margin:0"><img src="assets/popup-current-cycle.png" alt="Текущий попап: аниме найдено, плеер подключён"><figcaption>Сейчас: «смотрю», аккаунт</figcaption></figure>
+    <figure style="margin:0"><img src="assets/popup-manual-controls.png" alt="Текущий попап: ручное управление циклом"><figcaption>Сейчас: ручное управление</figcaption></figure>
+  </div>
+
+  <h2 class="section-title">Новые макеты</h2>
+  <div class="gallery">
+
+    <!-- ===== 1. Playing ===== -->
+    <div class="frame">
+      <p class="frame-label"><b>1.</b> Смотрю · аккаунт</p>
+      <div class="popup">
+        <div class="topbar">
+          <svg class="logo"><use href="#logo"/></svg><span class="name">AniReko</span><span class="spacer"></span>
+          <button class="acct-chip" title="Синхронизировано · TestUser"><span class="avatar">TU</span>TestUser<span class="dot"></span></button>
+          <button class="icon-btn js-settings" aria-label="Настройки"><svg><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="popup-body">
+          <section class="card card-pad hero">
+            <div class="status ok"><span class="pip"></span>Смотрю · плеер подключён<span class="tech">2 плеера</span></div>
+            <h2 class="hero-title">Расхититель гробниц</h2>
+            <div class="chips"><span class="chip strong">Серия 2</span><span class="chip">AniTime Voice</span><span class="chip">2024</span></div>
+            <div class="match"><div class="ring" style="--p:87"><span>87%</span></div><div class="match-copy"><b>Очень подходит</b>совместимость с вашим вкусом</div></div>
+            <div class="progress"><div class="progress-row"><span><b>05:12</b> / 24:00</span><span>22%</span></div><div class="bar"><i style="width:22%"></i></div></div>
+            <div class="actions"><a class="btn btn-primary" href="#">Открыть в AniReko →</a><button class="btn btn-ghost btn-sm" style="min-height:36px">Не то аниме?</button></div>
+          </section>
+
+          <section class="card resume">
+            <span class="ic"><svg><use href="#i-play"/></svg></span>
+            <div class="resume-copy"><small>Где остановился · обновлено 5 окт</small><b>Серия 1 · 22:51</b> <span>· Dream Cast</span></div>
+          </section>
+
+          <section class="card card-pad">
+            <div class="cycle-head"><span class="badge"><svg width="12" height="12"><use href="#i-check"/></svg>Досмотрено 1 раз</span><span class="meta">Пересмотр #2</span>
+              <button class="disclosure js-toggle" aria-expanded="false" data-target="cyc1">Управление<svg><use href="#i-chev"/></svg></button></div>
+            <div id="cyc1" hidden>
+              <div class="cycle-actions">
+                <button class="btn btn-ghost"><svg><use href="#i-pause"/></svg>Пауза</button>
+                <button class="btn btn-ghost"><svg><use href="#i-check"/></svg>Завершить</button>
+                <button class="btn btn-ghost danger"><svg><use href="#i-x"/></svg>Отменить</button>
+              </div>
+              <p class="cycle-note">Действия относятся к текущему пересмотру. Прежние завершения сохраняются.</p>
+            </div>
+          </section>
+
+          <section class="card card-pad">
+            <div class="act-head">
+              <div class="kpi"><small>Сегодня</small><b>10 <span>мин</span> · 1 <span>серия</span></b></div>
+              <div class="kpi"><small>7 дней</small><b>1 ч 20 <span>мин</span></b></div>
+              <button class="disclosure js-toggle" aria-expanded="false" data-target="heat1" style="margin-left:auto">Календарь<svg><use href="#i-chev"/></svg></button>
+            </div>
+            <div id="heat1" hidden>
+              <div class="heat js-heat" data-seed="1"></div>
+              <div class="legend"><span>меньше</span><i style="background:var(--heat-1)"></i><i style="background:var(--heat-2)"></i><i style="background:var(--heat-3)"></i><i style="background:var(--heat-4)"></i><span>больше</span><span class="gap"></span><i style="box-shadow:inset 0 0 0 1px var(--line-strong)"></i><span>нет записи</span></div>
+            </div>
+          </section>
+        </div>
+        <div class="foot"><span class="sync-state"><i></i>Синхронизация вкл · обновлено только что</span></div>
+        <!-- settings sheet -->
+        <div class="sheet" aria-label="Настройки"></div>
+      </div>
+    </div>
+
+    <!-- ===== 2. Waiting + guest ===== -->
+    <div class="frame">
+      <p class="frame-label"><b>2.</b> Ждём видео · гость · день открыт</p>
+      <div class="popup">
+        <div class="topbar">
+          <svg class="logo"><use href="#logo"/></svg><span class="name">AniReko</span><span class="spacer"></span>
+          <a class="acct-chip guest" href="#">Войти</a>
+          <button class="icon-btn js-settings" aria-label="Настройки"><svg><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="popup-body">
+          <section class="card card-pad hero">
+            <div class="status warn"><span class="pip"></span>Плеер найден — запустите видео</div>
+            <h2 class="hero-title">Расхититель гробниц</h2>
+            <div class="chips"><span class="chip strong">Серия 2</span><span class="chip">AniTime Voice</span><span class="chip">2024</span></div>
+            <div class="match locked"><div class="ring"><span><svg width="12" height="12"><use href="#i-lock"/></svg></span></div><div class="match-copy"><b>Совместимость скрыта</b>войдите на сайт, чтобы увидеть %</div></div>
+            <div class="progress"><div class="progress-row"><span><b>—</b> / —</span><span>ждём запуск</span></div><div class="bar idle"><i style="width:0"></i></div></div>
+            <div class="actions"><a class="btn btn-primary" href="#">Открыть в AniReko →</a><button class="btn btn-ghost btn-sm" style="min-height:36px">Не то аниме?</button></div>
+          </section>
+
+          <section class="card card-pad">
+            <div class="act-head">
+              <div class="kpi"><small>Сегодня</small><b>60 <span>мин</span> · 3 <span>серии</span></b></div>
+              <div class="kpi"><small>7 дней</small><b>3 ч 05 <span>мин</span></b></div>
+              <button class="disclosure js-toggle" aria-expanded="true" data-target="heat2" style="margin-left:auto">Календарь<svg><use href="#i-chev"/></svg></button>
+            </div>
+            <div id="heat2">
+              <div class="heat js-heat" data-seed="2"></div>
+              <div class="legend"><span>меньше</span><i style="background:var(--heat-1)"></i><i style="background:var(--heat-2)"></i><i style="background:var(--heat-3)"></i><i style="background:var(--heat-4)"></i><span>больше</span><span class="gap"></span><i style="box-shadow:inset 0 0 0 1px var(--line-strong)"></i><span>нет записи</span></div>
+              <div class="day">
+                <div class="day-title"><b>25 ноября, среда</b><span>60 мин · подробности неполные</span></div>
+                <div class="ep-row"><b>Первое аниме · Серия 1</b><span>5 мин</span><small>Озвучка A · остановились на 2:00 из 20:00</small><div class="mini"><i style="width:10%"></i></div></div>
+                <div class="ep-row"><b>Первое аниме · Серия 3</b><span>1 мин</span><small>Озвучка B · остановились на 1:20 из 20:00</small><div class="mini"><i style="width:7%"></i></div></div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="foot"><span class="sync-state off"><i></i>Без аккаунта · история только в браузере</span></div>
+        <div class="sheet" aria-label="Настройки"></div>
+      </div>
+    </div>
+
+    <!-- ===== 3. Ambiguous ===== -->
+    <div class="frame">
+      <p class="frame-label"><b>3.</b> Нужно подтвердить аниме</p>
+      <div class="popup">
+        <div class="topbar">
+          <svg class="logo"><use href="#logo"/></svg><span class="name">AniReko</span><span class="spacer"></span>
+          <button class="acct-chip"><span class="avatar">TU</span>TestUser<span class="dot"></span></button>
+          <button class="icon-btn js-settings" aria-label="Настройки"><svg><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="popup-body">
+          <section class="card card-pad">
+            <div class="status warn"><span class="pip"></span>Какое аниме вы смотрите?</div>
+            <p style="margin:6px 0 0;font-size:12px;color:var(--text-2)">«Одинаковое имя» совпадает с несколькими тайтлами. Выбор сохранится только в этом браузере.</p>
+            <button class="cand"><span class="poster"></span><span class="cand-copy"><b>Одинаковое имя</b><small>Same Name A · 2022 · ONA</small></span><span class="pick">Это оно</span></button>
+            <button class="cand"><span class="poster b"></span><span class="cand-copy"><b>Одинаковое имя</b><small>Same Name B · 2024 · TV</small></span><span class="pick">Это оно</span></button>
+            <form class="search" onsubmit="return false"><input value="Одинаковое имя" aria-label="Название в AniReko"><button class="btn btn-ghost btn-sm" style="min-height:34px"><svg width="14" height="14"><use href="#i-search"/></svg>Найти</button></form>
+          </section>
+          <section class="card card-pad">
+            <div class="status ok"><span class="pip"></span>Плеер подключён · Серия 2</div>
+            <div class="progress"><div class="progress-row"><span><b>04:50</b> / 05:00</span><span>просмотрено</span></div><div class="bar done"><i style="width:96.8%"></i></div></div>
+            <p class="cycle-note">Прогресс сохранится в аккаунт, как только вы выберете тайтл.</p>
+          </section>
+        </div>
+        <div class="foot"><span class="sync-state"><i></i>Синхронизация вкл</span></div>
+        <div class="sheet" aria-label="Настройки"></div>
+      </div>
+    </div>
+
+    <!-- ===== 4. Reconcile ===== -->
+    <div class="frame">
+      <p class="frame-label"><b>4.</b> Выбор истории просмотра</p>
+      <div class="popup">
+        <div class="topbar">
+          <svg class="logo"><use href="#logo"/></svg><span class="name">AniReko</span><span class="spacer"></span>
+          <button class="acct-chip"><span class="avatar">TU</span>TestUser<span class="dot"></span></button>
+          <button class="icon-btn js-settings" aria-label="Настройки"><svg><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="popup-body">
+          <section class="card card-pad hero">
+            <div class="status warn"><span class="pip"></span>Плеер найден — запустите видео</div>
+            <h2 class="hero-title">Расхититель гробниц</h2>
+            <div class="chips"><span class="chip strong">Серия 2</span><span class="chip">AniTime Voice</span><span class="chip">87% подходит</span></div>
+          </section>
+          <section class="card card-pad">
+            <div class="notice"><svg><use href="#i-alert"/></svg><span>Найдено несколько активных просмотров. Выберите текущий в каждой группе — остальные встанут на паузу, ничего не удалится.</span></div>
+            <div class="group">
+              <p class="group-title">Этот тайтл</p>
+              <label class="option"><input type="radio" name="g1"><span><b>Пересмотр #1</b><small>обновлён 2 окт</small></span><span class="ep">Серия 1</span></label>
+              <label class="option"><input type="radio" name="g1" checked><span><b>Пересмотр #2</b><small>обновлён 5 окт</small></span><span class="ep">Серия 2</span></label>
+            </div>
+            <div class="group">
+              <p class="group-title">Связанный тайтл</p>
+              <label class="option"><input type="radio" name="g2" checked><span><b>Пересмотр #1</b><small>обновлён 1 окт</small></span><span class="ep">Серия 5</span></label>
+              <label class="option"><input type="radio" name="g2"><span><b>Пересмотр #2</b><small>обновлён 3 окт</small></span><span class="ep">Серия 6</span></label>
+            </div>
+            <button class="btn btn-primary btn-block" style="margin-top:12px">Применить выбор</button>
+          </section>
+        </div>
+        <div class="foot"><span class="sync-state"><i></i>Синхронизация вкл</span></div>
+        <div class="sheet" aria-label="Настройки"></div>
+      </div>
+    </div>
+
+    <!-- ===== 5. Disconnected ===== -->
+    <div class="frame">
+      <p class="frame-label"><b>5.</b> Нет подключения к странице</p>
+      <div class="popup">
+        <div class="topbar">
+          <svg class="logo"><use href="#logo"/></svg><span class="name">AniReko</span><span class="spacer"></span>
+          <button class="icon-btn js-settings" aria-label="Настройки"><svg><use href="#i-gear"/></svg></button>
+        </div>
+        <div class="popup-body">
+          <section class="card empty">
+            <div class="big-ic"><svg><use href="#i-plug"/></svg></div>
+            <h3>Нет подключения к странице</h3>
+            <p>Детектор AniReko не отвечает. Обычно помогает перезагрузка после обновления расширения.</p>
+            <button class="btn btn-primary btn-block">Перезагрузить страницу</button>
+            <p class="fine">Не помогло — откройте страницу в новой вкладке или проверьте доступ к сайту в меню Chrome.</p>
+          </section>
+        </div>
+        <div class="sheet" aria-label="Настройки"></div>
+      </div>
+    </div>
+
+    <!-- ===== 6. Onboarding ===== -->
+    <div class="frame">
+      <p class="frame-label"><b>6.</b> Первый запуск</p>
+      <div class="popup">
+        <div class="popup-body" style="padding:18px 16px">
+          <div style="display:flex;align-items:center;gap:10px"><svg width="36" height="36"><use href="#logo"/></svg><div><b style="font-size:16px">Как работает AniReko</b><div style="font-size:12px;color:var(--text-3)">Трекер просмотра аниме</div></div></div>
+          <ul class="ob-list">
+            <li><span class="n"><svg><use href="#i-eye"/></svg></span><span><b>Читает страницу локально.</b> Название, серия и состояние плеера — только на разрешённых сайтах.</span></li>
+            <li><span class="n"><svg><use href="#i-search"/></svg></span><span><b>Ищет совпадение.</b> В AniReko уходит только очищенное название.</span></li>
+            <li><span class="n"><svg><use href="#i-sync"/></svg></span><span><b>Синхронизирует по желанию.</b> Статус, серия, позиция и озвучка — только после включения.</span></li>
+          </ul>
+          <label class="card row" style="cursor:pointer"><span class="row-copy"><b>Помогать с новыми плеерами</b><small>Обезличенная диагностика: hostname и структура, без адреса и истории</small></span><span class="switch"><input type="checkbox"><span></span></span></label>
+          <button class="btn btn-primary btn-block" style="margin-top:4px">Понятно, включить</button>
+          <div style="display:flex;justify-content:space-between;font-size:12px"><button class="btn btn-sm" style="background:none;color:var(--text-3);padding:0">Не использовать</button><a href="#" style="color:var(--text-2);align-self:center">Политика конфиденциальности</a></div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- settings sheet template -->
+<template id="sheet-tpl">
+  <div class="sheet-head"><button class="icon-btn js-close" aria-label="Назад"><svg><use href="#i-back"/></svg></button>Настройки</div>
+  <div class="sheet-body">
+    <div class="card">
+      <div class="row"><span class="row-copy"><b>Аккаунт</b><small>TestUser · привязан к расширению</small></span><button class="btn btn-ghost btn-sm"><svg width="13" height="13"><use href="#i-sync"/></svg>Синхр.</button></div>
+      <label class="row" style="cursor:pointer"><span class="row-copy"><b>Синхронизация с AniReko</b><small>Статус «смотрю» и прогресс серий: серия, позиция, озвучка</small></span><span class="switch"><input type="checkbox" checked><span></span></span></label>
+      <label class="row" style="cursor:pointer"><span class="row-copy"><b>Диагностика плееров</b><small>Обезличенно: hostname и структура, без path/query</small></span><span class="switch"><input type="checkbox"><span></span></span></label>
+    </div>
+    <div class="card">
+      <div class="tech-list"><span>Плеер</span><span>serial-html5</span><span>Найдено плееров</span><span>2</span><span>Версия</span><span>0.3.27</span></div>
+    </div>
+    <div class="card">
+      <a class="linkrow" href="#">Политика конфиденциальности <span>↗</span></a>
+      <a class="linkrow danger" href="#">Удалить локальные данные</a>
+    </div>
+    <p style="margin:0;font-size:11px;color:var(--text-3)">История просмотра хранится локально. Для распознавания AniReko получает очищенное название, но не полный адрес страницы.</p>
+  </div>
+</template>
+
+<script>
+// Fill settings sheets
+const tpl = document.getElementById('sheet-tpl');
+document.querySelectorAll('.sheet').forEach(s => s.appendChild(tpl.content.cloneNode(true)));
+document.addEventListener('click', e => {
+  const open = e.target.closest('.js-settings');
+  if (open) open.closest('.popup').classList.add('settings-open');
+  const close = e.target.closest('.js-close');
+  if (close) close.closest('.popup').classList.remove('settings-open');
+  const tog = e.target.closest('.js-toggle');
+  if (tog) {
+    const el = document.getElementById(tog.dataset.target);
+    const exp = tog.getAttribute('aria-expanded') === 'true';
+    tog.setAttribute('aria-expanded', String(!exp));
+    el.hidden = exp;
+  }
+  const cell = e.target.closest('.heat i');
+  if (cell) {
+    cell.parentElement.querySelectorAll('.sel').forEach(c => c.classList.remove('sel'));
+    cell.classList.add('sel');
+  }
+});
+// Heatmaps: deterministic fake data, mostly "no record" like real early-use state
+document.querySelectorAll('.js-heat').forEach(h => {
+  let s = Number(h.dataset.seed) * 9301 + 49297;
+  const rnd = () => (s = (s * 9301 + 49297) % 233280) / 233280;
+  for (let i = 0; i < 84; i++) {
+    const c = document.createElement('i');
+    const recent = i > 60;
+    const r = rnd();
+    if (!recent || r < .35) c.className = 'u';
+    else if (r < .5) c.className = '';
+    else if (r < .65) c.className = 'l1';
+    else if (r < .78) c.className = 'l2';
+    else if (r < .9) c.className = 'l3';
+    else c.className = 'l4';
+    if (h.dataset.seed === '2' && i === 70) c.className = 'acc';
+    if (i === 83) c.classList.add('today', 'l3');
+    c.tabIndex = 0;
+    h.appendChild(c);
+  }
+});
+</script>
+</body>
+</html>
