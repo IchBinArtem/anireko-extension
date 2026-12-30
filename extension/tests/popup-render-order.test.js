@@ -23,7 +23,8 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
   consentState = { version: 1, acceptedAt: 1 }, startScreen = { version: 1 }, detectorReply = null,
   preferenceReply = null, privacyRead = null, playing = false, resumeAtOpen = null,
   runtimeRevision = () => 'initial', popupSession = null, pageUrl = 'https://example.test/anime',
-  statePatch = {}, sentReports = [], reportReply = null, searchReply = null, timers = [] } = {}) {
+  statePatch = {}, sentReports = [], reportReply = null, searchReply = null, timers = [],
+  reloadTab = () => {}, closePopup = () => {} } = {}) {
   const elements = new Map();
   function element(id) {
     const node = { textContent: '', hidden: ['resume', 'resume-label', 'watch-cycle-card', 'taste-match'].includes(id),
@@ -63,7 +64,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
       setItem: (key, value) => sessionValues.set(key, value),
       removeItem: key => sessionValues.delete(key),
     },
-    window: { close() {} }, confirm,
+    window: { close: closePopup }, confirm,
     setTimeout: (callback, delay) => { timers.push({ callback, delay }); if (delay === 100) queueMicrotask(callback); return timers.length; },
     clearTimeout() {}, AniRekoPageReport: globalThis.AniRekoPageReport,
     AniRekoActivity: { ...activity, calendar: () => [], accountDays: () => ({}) },
@@ -71,7 +72,7 @@ function popup({ account, projection, syncReply, confirm = () => false, staleDoc
     document: { documentElement: {}, querySelectorAll: () => [], getElementById: get, createElement: element },
     chrome: {
       i18n: { getMessage: (key, value) => key + (value === undefined ? '' : ':' + value), getUILanguage: () => 'en' },
-      tabs: { get: async () => ({ id: 1, url: state.pageUrl }), reload: async () => { videoReloads++; },
+      tabs: { get: async () => ({ id: 1, url: state.pageUrl }), reload: async id => { videoReloads++; await reloadTab(id); },
         sendMessage: async () => detectorReply ? detectorReply() : ({ ok: true, documentUrl: state.pageUrl, documentToken: 'current' }) },
       storage: { local: { get: async keys => {
         const snapshot = structuredClone(stored);
@@ -139,6 +140,68 @@ const authorized = id => ({ ok: true, payload: {
 const history = adopted => ({ ok: true, payload: {
   snapshot: { history_adopted: adopted, requested_anime_id: 1, readiness: 'ready',
     origins: [], foreground: { cycle_id: null } }, actions: [] } });
+
+test('disconnected popup reloads the tab only on click without prompting and closes on success', async () => {
+  const reload = deferred();
+  const events = [];
+  const ui = popup({
+    detectorReply: () => ({ ok: false }),
+    confirm: () => assert.fail('reload must not ask for confirmation'),
+    reloadTab: id => { events.push(['reload', id]); return reload.promise; },
+    closePopup: () => events.push(['close']),
+  });
+  await ui.done;
+  assert.equal(ui.get('page-recovery').hidden, false);
+  assert.deepEqual(events, []);
+
+  const click = ui.get('reload-page').events.click();
+  try {
+    assert.deepEqual(events, [['reload', 1]]);
+  } finally {
+    reload.resolve();
+    await click;
+  }
+  assert.deepEqual(events, [['reload', 1], ['close']]);
+});
+
+test('disconnected popup ignores a second click during reload and can retry after failure', async () => {
+  const firstReload = deferred();
+  let attempts = 0;
+  let closed = false;
+  const ui = popup({
+    detectorReply: () => ({ ok: false }),
+    reloadTab: async () => {
+      if (++attempts === 1) {
+        await firstReload.promise;
+        throw new Error('test reload failure');
+      }
+    },
+    closePopup: () => { closed = true; },
+  });
+  await ui.done;
+  assert.equal(ui.videoReloads(), 0);
+
+  const button = ui.get('reload-page');
+  const click = button.events.click();
+  const doubleClick = button.events.click();
+  try {
+    assert.equal(ui.videoReloads(), 1);
+    assert.equal(button.disabled, true);
+    assert.equal(closed, false);
+  } finally {
+    firstReload.resolve();
+    await Promise.all([click, doubleClick]);
+  }
+
+  assert.equal(ui.videoReloads(), 1);
+  assert.equal(button.disabled, false);
+  assert.equal(ui.get('page-recovery-detail').textContent, 'reloadPageFailed');
+  assert.equal(closed, false);
+
+  await button.events.click();
+  assert.equal(ui.videoReloads(), 2);
+  assert.equal(closed, true);
+});
 
 test('player refresh restores settings once after the current account and route are confirmed', async () => {
   const popupSession = new Map();

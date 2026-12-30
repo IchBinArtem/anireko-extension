@@ -3578,7 +3578,7 @@ test('one click reports a recognized page without a player and keeps secrets out
   await page.close();
 });
 
-test('detects a disconnected old document despite saved recognition and recovers only after confirmation', async ({}, testInfo) => {
+test('detects a disconnected old document despite saved recognition and recovers on one reload click', async ({}, testInfo) => {
   const page = await context.newPage();
   await page.goto(`${siteBase}/anime.html`);
   const tabId = await extensionTabId(`${siteBase}/anime.html`);
@@ -3605,20 +3605,17 @@ test('detects a disconnected old document despite saved recognition and recovers
   expect((await storedTabState(tabId)).recognition.title).toBe(savedTitle);
   expect(navigations).toBe(0);
 
-  const cancelDialog = new Promise<void>((resolve) => popup.once('dialog', async (dialog) => {
-    expect(dialog.message()).toContain('прервёт воспроизведение');
-    await dialog.dismiss();
-    resolve();
-  }));
-  await popup.locator('#reload-page').click();
-  await cancelDialog;
-  expect(navigations).toBe(0);
   const counts = await worker.evaluate(async () =>
     (await (await fetch((globalThis as any).AniRekoRuntimeConfig.apiBase + '/__test/request-counts')).json()));
   expect(counts.diagnostics).toBe(0);
 
+  let dialogs = 0;
+  popup.on('dialog', async (dialog) => {
+    dialogs += 1;
+    await dialog.dismiss();
+  });
+  expect(navigations).toBe(0);
   const navigation = page.waitForEvent('framenavigated', (frame) => frame === page.mainFrame());
-  popup.once('dialog', (dialog) => void dialog.accept());
   await popup.locator('#reload-page').click();
   await navigation;
   await expect.poll(() => worker.evaluate(async (id) => {
@@ -3629,6 +3626,8 @@ test('detects a disconnected old document despite saved recognition and recovers
   const recoveredPopup = await openPopup(tabId);
   await expect(recoveredPopup.locator('#anime-check-title')).toHaveText('Аниме найдено');
   await expect(recoveredPopup.locator('#page-recovery')).toBeHidden();
+  expect(navigations).toBe(1);
+  expect(dialogs).toBe(0);
   await recoveredPopup.close();
   if (!popup.isClosed()) await popup.close();
   await page.close();
