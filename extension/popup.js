@@ -921,11 +921,15 @@
     reportButton.disabled = true;
     const recovery = document.getElementById('page-recovery');
     recovery.hidden = !canReload;
-    document.getElementById('reload-page').addEventListener('click', async () => {
+    const reloadButton = document.getElementById('reload-page');
+    reloadButton.addEventListener('click', async () => {
+      if (reloadButton.disabled) return;
+      reloadButton.disabled = true;
       try {
         await chrome.tabs.reload(tab.id);
         window.close();
       } catch {
+        reloadButton.disabled = false;
         document.getElementById('page-recovery-detail').textContent = t('reloadPageFailed');
       }
     });

@@ -164,20 +164,43 @@ test('disconnected popup reloads the tab only on click without prompting and clo
   assert.deepEqual(events, [['reload', 1], ['close']]);
 });
 
-test('disconnected popup keeps reload failure feedback visible and stays open', async () => {
+test('disconnected popup ignores a second click during reload and can retry after failure', async () => {
+  const firstReload = deferred();
+  let attempts = 0;
   let closed = false;
   const ui = popup({
     detectorReply: () => ({ ok: false }),
-    reloadTab: () => { throw new Error('test reload failure'); },
+    reloadTab: async () => {
+      if (++attempts === 1) {
+        await firstReload.promise;
+        throw new Error('test reload failure');
+      }
+    },
     closePopup: () => { closed = true; },
   });
   await ui.done;
   assert.equal(ui.videoReloads(), 0);
 
-  await ui.get('reload-page').events.click();
+  const button = ui.get('reload-page');
+  const click = button.events.click();
+  const doubleClick = button.events.click();
+  try {
+    assert.equal(ui.videoReloads(), 1);
+    assert.equal(button.disabled, true);
+    assert.equal(closed, false);
+  } finally {
+    firstReload.resolve();
+    await Promise.all([click, doubleClick]);
+  }
+
   assert.equal(ui.videoReloads(), 1);
+  assert.equal(button.disabled, false);
   assert.equal(ui.get('page-recovery-detail').textContent, 'reloadPageFailed');
   assert.equal(closed, false);
+
+  await button.events.click();
+  assert.equal(ui.videoReloads(), 2);
+  assert.equal(closed, true);
 });
 
 test('player refresh restores settings once after the current account and route are confirmed', async () => {
