@@ -922,7 +922,6 @@
     const recovery = document.getElementById('page-recovery');
     recovery.hidden = !canReload;
     document.getElementById('reload-page').addEventListener('click', async () => {
-      if (!confirm(t('confirmReloadPage'))) return;
       try {
         await chrome.tabs.reload(tab.id);
         window.close();
